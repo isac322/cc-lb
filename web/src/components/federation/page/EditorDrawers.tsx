@@ -1,12 +1,15 @@
-import { type ReactNode, useRef } from 'react';
+import { type ReactNode, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { FederationIssuer, FederationRule } from '../../../lib/api';
+import { useNumbers } from '../../../lib/numbers';
 import {
   useCreateFederationRule,
   useUpdateFederationIssuer,
   useUpdateFederationRule,
 } from '../../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
+import { ImpactDialog } from '../../kit/ImpactDialog';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import { filledCaps } from '../../principals/LimitsEditor';
 import { useZeroCapConfirm } from '../../principals/ZeroCapConfirm';
 import { Button, Drawer } from '../../ui/primitives';
@@ -27,11 +30,12 @@ import {
   ttlSecs,
   updateRuleBody,
 } from './drafts';
+import { TAKEN_TEXT, type TakenField, takenField } from './errors';
 import { IssuerFields } from './IssuerFields';
 import { focusFirstError, useShownErrors } from './parts';
 import { newRuleFor } from './presets';
 import { RuleFields } from './RuleFields';
-import { RuleSentence } from './ruleWords';
+import { RuleSentence, ruleNotes, usageSentence } from './ruleWords';
 import type { FederationData } from './useFederationData';
 import { useRecordDraft } from './useRecordDraft';
 
@@ -53,6 +57,7 @@ function EditorFrame({
   onSave,
   preview,
   notice,
+  editing,
   children,
 }: {
   open: boolean;
@@ -67,44 +72,57 @@ function EditorFrame({
   /** Resolves to true once saved. */
   onSave: (form: HTMLElement | null) => Promise<boolean>;
   preview?: ReactNode;
+  /** A problem with saving; it stands beside the buttons, always in view. */
   notice: ReactNode;
+  /** Off while something new is added: that form starts at its first field. */
+  editing: boolean;
   children: ReactNode;
 }) {
+  const formId = useId();
   const formRef = useRef<HTMLFormElement>(null);
   const guard = useDirtyGuard({
     dirty: open && dirty,
     searchKeys: GUARDED_SEARCH,
   });
+  // The pending state arrives a render late; a double click is faster.
+  const saving = useRef(false);
+  const idle = editing && !dirty;
   const save = async () => {
-    if (pending || blocked) return;
-    if (await onSave(formRef.current)) {
-      guard.release();
-      onClose();
-    } else {
-      formRef.current
-        ?.closest('[role="dialog"]')
-        ?.querySelector('[data-editor-notice]')
-        ?.scrollIntoView({ block: 'nearest' });
+    if (pending || blocked || idle || saving.current) return;
+    saving.current = true;
+    try {
+      if (await onSave(formRef.current)) {
+        guard.release();
+        onClose();
+      }
+    } finally {
+      saving.current = false;
     }
   };
+  const requestClose = () => {
+    if (!pending) guard.guardClose(onClose);
+  };
+  useOverlayHistory(open, requestClose);
   return (
     <>
       <Drawer
         open={open}
         width="lg"
+        opening={editing ? 'title' : 'field'}
         title={title}
         description={description}
         onOpenChange={(next, details) => {
           if (next) return;
-          if (pending) details.cancel();
-          else if (dirty) {
-            details.cancel();
-            guard.guardClose(onClose);
-          } else onClose();
+          if (pending || dirty) details.cancel();
+          requestClose();
         }}
         footer={
           <>
-            {preview ? (
+            {notice ? (
+              <div className="mb-1 max-h-[40dvh] w-full overflow-y-auto">
+                {notice}
+              </div>
+            ) : preview ? (
               <div
                 className="mb-1 max-h-28 w-full overflow-y-auto"
                 aria-live="polite"
@@ -112,17 +130,15 @@ function EditorFrame({
                 {preview}
               </div>
             ) : null}
-            <Button
-              disabled={pending}
-              onClick={() => guard.guardClose(onClose)}
-            >
+            <Button disabled={pending} onClick={onClose}>
               Cancel
             </Button>
             <Button
+              type="submit"
+              form={formId}
               variant="primary"
               loading={pending}
-              disabled={blocked}
-              onClick={() => void save()}
+              disabled={blocked || idle}
             >
               {saveLabel}
             </Button>
@@ -130,6 +146,7 @@ function EditorFrame({
         }
       >
         <form
+          id={formId}
           ref={formRef}
           noValidate
           onSubmit={(event) => {
@@ -138,13 +155,34 @@ function EditorFrame({
           }}
           className="flex flex-col gap-6 px-4 py-5"
         >
-          {notice ? <div data-editor-notice="">{notice}</div> : null}
           {children}
         </form>
       </Drawer>
       <DirtyGuardDialog guard={guard} subject={subject} />
     </>
   );
+}
+
+/** A value the server refused as taken stays marked until it is changed. */
+export function useTaken<D extends { name: string }>(draft: D) {
+  const [taken, setTaken] = useState<{
+    field: TakenField & keyof D;
+    value: unknown;
+  } | null>(null);
+  return {
+    errors:
+      taken && draft[taken.field] === taken.value
+        ? { [taken.field]: TAKEN_TEXT[taken.field] }
+        : {},
+    /** Whether the failure is about one field, which then says so. */
+    note: (error: unknown): boolean => {
+      const field = takenField(error);
+      if (!field || !(field in draft)) return false;
+      const key = field as TakenField & keyof D;
+      setTaken({ field: key, value: draft[key] });
+      return true;
+    },
+  };
 }
 
 export function IssuerDrawer({
@@ -173,7 +211,32 @@ export function IssuerDrawer({
     },
   });
   const { draft, record } = form;
-  const errors = issuerErrors(draft);
+  const taken = useTaken(draft);
+  const errors = { ...issuerErrors(draft), ...taken.errors };
+  const { context } = useNumbers();
+  // Sign-ins are matched by this address, so another one starts over.
+  const [question, setQuestion] = useState<((yes: boolean) => void) | null>(
+    null,
+  );
+  const answer = (yes: boolean) => {
+    setQuestion(null);
+    question?.(yes);
+  };
+  const saved = (record ?? issuer).issuer_url;
+  const linked = data.identitiesByIssuer
+    ? (data.identitiesByIssuer.get(issuer.id) ?? [])
+    : null;
+  const mayCutOff = async () => {
+    if (
+      draft.issuerUrl.trim() === saved ||
+      (linked?.length === 0 && !data.identitiesCapped)
+    ) {
+      return true;
+    }
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    setQuestion(() => resolve);
+    return promise;
+  };
   return (
     <EditorFrame
       open={open}
@@ -184,6 +247,7 @@ export function IssuerDrawer({
       pending={update.isPending}
       blocked={form.blocked}
       saveLabel="Save changes"
+      editing
       notice={form.notice}
       onSave={async (root) => {
         shown.showAll();
@@ -191,6 +255,7 @@ export function IssuerDrawer({
           focusFirstError(root);
           return false;
         }
+        if (!(await mayCutOff())) return false;
         form.clearProblem();
         try {
           await update.mutateAsync({
@@ -198,10 +263,11 @@ export function IssuerDrawer({
             revision: (record ?? issuer).revision,
             body: issuerBody(draft),
           });
-          toast.success(`Saved ${draft.name.trim()}`);
+          toast.success(`${draft.name.trim()} saved`);
           return true;
         } catch (error) {
-          await form.fail(error);
+          if (taken.note(error)) focusFirstError(root);
+          else await form.fail(error);
           return false;
         }
       }}
@@ -212,6 +278,22 @@ export function IssuerDrawer({
         errors={errors}
         shown={shown}
         disabled={update.isPending}
+      />
+      <ImpactDialog
+        open={question !== null}
+        title={`Change the issuer URL of ${issuer.name}?`}
+        stops={[
+          usageSentence(
+            linked,
+            data.identitiesCapped,
+            data.nowUnixSecs,
+            context,
+          ),
+          'Linked identities move to “Unmatched identities”. If they sign in again and a rule matches, they may get new principals.',
+        ]}
+        confirmLabel="Change issuer URL"
+        onCancel={() => answer(false)}
+        onConfirm={() => answer(true)}
       />
     </EditorFrame>
   );
@@ -225,16 +307,35 @@ export function RulePreview({
   draft: RuleDraft;
   data: FederationData;
 }) {
+  const claims = claimsOf(draft, '…');
+  const template = templateOf(draft);
+  const { limits, warnings } = ruleNotes(
+    claims,
+    draft.mode === 'jit_human' ? template : null,
+    useNumbers(),
+  );
   return (
-    <RuleSentence
-      claims={claimsOf(draft, '…')}
-      mode={draft.mode}
-      targetId={draft.targetPrincipalId}
-      targetName={data.principalNames.get(draft.targetPrincipalId)}
-      targetMissing={data.principalsQuery.data !== undefined}
-      template={templateOf(draft)}
-      ttlSecs={ttlSecs(draft)}
-    />
+    <>
+      <RuleSentence
+        claims={claims}
+        mode={draft.mode}
+        targetId={draft.targetPrincipalId}
+        targetName={data.principalNames.get(draft.targetPrincipalId)}
+        targetMissing={data.principalsQuery.data !== undefined}
+        template={template}
+        ttlSecs={ttlSecs(draft)}
+      />
+      {limits || warnings ? (
+        <p className="mt-1 text-body-sm text-text-faint">
+          <span className="inline-block first-letter:uppercase">{limits}</span>
+          {warnings ? (
+            <span className="font-medium text-warn-text">
+              {`${limits ? '. ' : ''}${warnings}`}
+            </span>
+          ) : null}
+        </p>
+      ) : null}
+    </>
   );
 }
 
@@ -272,11 +373,15 @@ export function RuleDrawer({
     },
   });
   const { draft } = form;
-  const errors = ruleErrors(draft, {
-    audiences: issuer.audiences,
-    nameRequired: rule !== null,
-    github: issuer.issuer_url.includes('token.actions.githubusercontent.com'),
-  });
+  const taken = useTaken(draft);
+  const errors = {
+    ...ruleErrors(draft, {
+      audiences: issuer.audiences,
+      nameRequired: rule !== null,
+      github: issuer.issuer_url.includes('token.actions.githubusercontent.com'),
+    }),
+    ...taken.errors,
+  };
   const key = claimsKey(claimsOf(draft));
   const twin = data.rulesByIssuer
     ?.get(issuer.id)
@@ -296,6 +401,7 @@ export function RuleDrawer({
       pending={pending}
       blocked={form.blocked}
       saveLabel={rule ? 'Save rule' : 'Add rule'}
+      editing={rule !== null}
       notice={form.notice}
       preview={<RulePreview draft={draft} data={data} />}
       onSave={async (root) => {
@@ -318,15 +424,16 @@ export function RuleDrawer({
               revision: form.record.revision,
               body: updateRuleBody(draft, form.record),
             });
-            toast.success(`Saved rule ${draft.name.trim()}`);
+            toast.success(`Rule ${draft.name.trim()} saved`);
           } else {
             const body = createRuleBody(draft, issuer);
             await create.mutateAsync(body);
-            toast.success(`Added rule ${body.name}`);
+            toast.success(`Rule ${body.name} added`);
           }
           return true;
         } catch (error) {
-          await form.fail(error);
+          if (taken.note(error)) focusFirstError(root);
+          else await form.fail(error);
           return false;
         }
       }}

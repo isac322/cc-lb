@@ -128,7 +128,7 @@ describe('CacheKeepaliveCard', () => {
     mockSummary(failedQuery(new Error('unavailable'), { refetch }));
     renderRouted(<CacheKeepaliveCard principal={principal} />);
     expect(screen.queryByTestId('cache-keepalive-metric-value')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry summary' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledOnce();
   });
 
@@ -144,7 +144,9 @@ describe('CacheKeepaliveCard', () => {
     });
     renderRouted(<CacheKeepaliveCard principal={principal} />);
     expect(screen.getByText('Saved $2.50')).toBeDefined();
-    expect(screen.getByText('Refresh failed.')).toBeDefined();
+    expect(
+      screen.getByText('Could not refresh the keepalive summary'),
+    ).toBeDefined();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledOnce();
   });
@@ -215,7 +217,7 @@ describe('CacheKeepaliveCard', () => {
   it.each([
     [
       new ApiError(409, 'storage_conflict', null, 'revision changed'),
-      /was changed somewhere else/,
+      /Cache keepalive was not changed/,
     ],
     [new Error('database is busy'), /database is busy/],
   ])('says why the switch did not change (%s)', async (error, message) => {

@@ -1,5 +1,5 @@
 import { Copy, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import {
@@ -9,23 +9,26 @@ import {
 } from '../../lib/queries';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { OverflowMenu, type OverflowMenuItem } from '../kit/OverflowMenu';
+import { PAGE_TITLE_ID } from '../layout/pageTitle';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
-import {
-  Button,
-  EmptyState,
-  Notice,
-  Section,
-  Skeleton,
-} from '../ui/primitives';
+import { Button, EmptyState, Section, Skeleton } from '../ui/primitives';
 import {
   Table,
   TableCell,
   TableHead,
   TableHeadCell,
   TableRow,
+  TableRowLink,
 } from '../ui/Table';
 import { PluginDeleteDialog } from './PluginDeleteDialog';
-import { pluginSummary, SLOTS, supportsSlot, usesSummary } from './slots/model';
+import {
+  isShipped,
+  pluginSummary,
+  SLOTS,
+  supportsSlot,
+  usesSummary,
+} from './slots/model';
 
 /** Who uses a plugin, or only how many uses when the list cannot be read. */
 function UsedBy({ plugin }: { plugin: PluginEntry }) {
@@ -86,12 +89,16 @@ function PluginTable({
         {plugins.map((plugin) => {
           const permission = deletePermission(plugin);
           const items: OverflowMenuItem[] = [
-            {
-              id: 'copy-sha',
-              label: 'Copy SHA-256',
-              icon: <Copy aria-hidden="true" />,
-              onSelect: () => void copy(plugin.sha256_hex, 'SHA-256'),
-            },
+            ...(isShipped(plugin)
+              ? []
+              : [
+                  {
+                    id: 'copy-sha',
+                    label: 'Copy SHA-256',
+                    icon: <Copy aria-hidden="true" />,
+                    onSelect: () => void copy(plugin.sha256_hex, 'SHA-256'),
+                  },
+                ]),
             ...(permission.shown
               ? [
                   {
@@ -109,13 +116,17 @@ function PluginTable({
             <TableRow
               key={plugin.id}
               data-plugin-id={plugin.id}
+              link={{
+                to: '/plugins',
+                search: { plugin: plugin.id, action: undefined },
+              }}
               onOpen={() => onSelect(plugin.id)}
             >
               <TableCell className="py-3">
                 <div className="flex flex-wrap items-baseline gap-x-2">
-                  <span className="font-medium text-text wrap-anywhere">
+                  <TableRowLink className="font-medium wrap-anywhere">
                     {plugin.name}
-                  </span>
+                  </TableRowLink>
                   {plugin.is_builtin ? (
                     <span className="text-body-sm text-text-faint">
                       Built-in
@@ -190,25 +201,21 @@ export function PluginCatalog({
 }) {
   const registry = usePluginRegistry();
   const [pendingDelete, setPendingDelete] = useState<PluginEntry | null>(null);
+  const deletedRow = useRef(0);
+  const rows = () => [
+    ...document.querySelectorAll<HTMLElement>('tr[data-plugin-id]'),
+  ];
   if (isPermissionDenied(registry.error)) return <PermissionState />;
 
   const entries = registry.data?.entries;
   if (!entries) {
     return registry.isError ? (
-      <Notice
-        tone="danger"
-        title="Could not load the plugin library"
-        action={
-          <Button
-            loading={registry.isFetching}
-            onClick={() => void registry.refetch()}
-          >
-            Retry
-          </Button>
-        }
-      >
-        Plugins in use keep working.
-      </Notice>
+      <LoadFailure
+        what="the plugin library"
+        error={registry.error}
+        onRetry={registry.refetch}
+        retrying={registry.isFetching}
+      />
     ) : (
       <CatalogSkeleton />
     );
@@ -245,20 +252,13 @@ export function PluginCatalog({
         </p>
       ) : null}
       {registry.isError ? (
-        <Notice
-          tone="warning"
-          title="Could not refresh the plugin library"
-          action={
-            <Button
-              loading={registry.isFetching}
-              onClick={() => void registry.refetch()}
-            >
-              Retry
-            </Button>
-          }
-        >
-          This is the last list that loaded.
-        </Notice>
+        <LoadFailure
+          stale
+          what="the plugin library"
+          error={registry.error}
+          onRetry={registry.refetch}
+          retrying={registry.isFetching}
+        />
       ) : null}
       {entries.length === 0 ? (
         <EmptyState
@@ -279,14 +279,30 @@ export function PluginCatalog({
               label={group.title}
               plugins={group.plugins}
               onSelect={onSelectPlugin}
-              onDelete={setPendingDelete}
+              onDelete={(plugin) => {
+                deletedRow.current = rows().findIndex(
+                  (row) => row.dataset.pluginId === plugin.id,
+                );
+                setPendingDelete(plugin);
+              }}
             />
           </Section>
         ))
       )}
       <PluginDeleteDialog
-        plugin={pendingDelete}
+        plugin={
+          pendingDelete &&
+          (entries.find(({ id }) => id === pendingDelete.id) ?? pendingDelete)
+        }
         onClose={() => setPendingDelete(null)}
+        // Back to the menu; without it, to the row that took its place.
+        finalFocus={() => {
+          const left = rows();
+          return left.some((row) => row.dataset.pluginId === pendingDelete?.id)
+            ? true
+            : (left[Math.min(deletedRow.current, left.length - 1)] ??
+                document.getElementById(PAGE_TITLE_ID));
+        }}
       />
     </>
   );

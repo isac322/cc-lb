@@ -263,14 +263,14 @@ test.describe('Principals', () => {
       )
       .toHaveLength(1);
     const filter = page.getByTestId('principal-filter-popover');
-    await filter.getByRole('button', { name: /^Off/ }).click();
+    await filter.getByRole('radio', { name: /^Off/ }).click();
     await page.keyboard.press('Escape');
     const list = page.getByRole('complementary', { name: 'Principals list' });
     await expect(list.locator('[data-entity-id]')).toHaveCount(1);
     await expect(page.getByTestId('principal-active-filter-pill')).toContainText(
       'Off',
     );
-    await page.getByRole('button', { name: 'Clear active filters' }).click();
+    await page.getByRole('button', { name: 'Clear filter: Off' }).click();
     await expect(list.locator('[data-entity-id]')).toHaveCount(3);
 
     // Cost, tokens and keepalive are there on arrival.
@@ -291,12 +291,12 @@ test.describe('Principals', () => {
     // Drawers of the routing tab.
     await page.getByRole('tab', { name: 'Routing' }).click();
     await page
-      .getByRole('button', { name: 'Edit how it picks an upstream' })
+      .getByRole('button', { name: 'Open how it picks an upstream' })
       .click();
     await expect(page.getByTestId('principal-policy-drawer')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('principal-policy-drawer')).toBeHidden();
-    await page.getByRole('button', { name: 'Edit OpenAI compatibility' }).click();
+    await page.getByRole('button', { name: 'Open OpenAI compatibility' }).click();
     const compat = page.getByTestId('openai-oauth-compat-drawer');
     await expect(compat).toBeVisible();
     await expect(compat.getByRole('button', { name: /Save/ })).toHaveCount(0);
@@ -364,10 +364,12 @@ test.describe('Principals', () => {
     await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
     await page
       .getByTestId('upstream-filter-popover')
-      .getByRole('button', { name: 'Subscription' })
+      .getByRole('radio', { name: 'Subscription' })
       .click();
     await expect(page.getByTestId('upstream-active-filter-pill')).toContainText('Subscription');
-    await page.getByRole('button', { name: 'Clear active filters' }).click();
+    // The open filter lies over its own chip.
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Clear filter: Subscription' }).click();
     await expect(page.getByTestId('upstream-active-filter-pill')).toHaveCount(0);
 
     await page.getByTestId('upstream-sort-trigger').click();
@@ -375,7 +377,7 @@ test.describe('Principals', () => {
     const readOpenSort = () =>
       uiSdkFor(page).read({ component: 'popover', state: { open: true } });
     await expect.poll(readOpenSort).toHaveLength(1);
-    await page.getByRole('button', { name: 'Name', exact: true }).click();
+    await page.getByRole('radio', { name: 'Name', exact: true }).click();
     await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Name');
     await expect.poll(readOpenSort).toHaveLength(0);
 
@@ -385,7 +387,9 @@ test.describe('Principals', () => {
     })).toEqual({ ok: true });
     await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
     expect(await sdk.act({
-      target: { component: 'button', label: 'Subscription (2)' }, action: 'press',
+      target: { component: 'radio', label: 'Signs in with' },
+      action: 'setValue',
+      args: ['oauth'],
     })).toEqual({ ok: true });
     await expect(page.getByTestId('upstream-active-filter-pill')).toContainText('Subscription');
     await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();

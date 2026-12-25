@@ -108,11 +108,6 @@ export function AccessRelease({
           title={title}
           stops={unused ? [unused] : []}
           lost={[`cc-lb cannot go back to the current ${name} permissions.`]}
-          tone={
-            removals.length > 0 || additions.some((item) => starred.has(item))
-              ? 'danger'
-              : 'neutral'
-          }
           confirmLabel={
             holders && holders.length > 0
               ? `Apply to ${headcount(holders)}`

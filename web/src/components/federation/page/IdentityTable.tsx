@@ -50,7 +50,7 @@ export function IdentityTable({
 }) {
   const [all, setAll] = useState(false);
   const { copy } = useCopyButton();
-  const { context } = useNumbers();
+  const { context, exact } = useNumbers();
   const rows = all ? identities : identities.slice(0, FIRST_ROWS);
   // With one more column, email and subject share theirs so neither breaks.
   const anyEmail = identities.some(({ email_snapshot }) => email_snapshot);
@@ -79,6 +79,7 @@ export function IdentityTable({
               principalNames.get(identity.principal_id) ??
               identity.principal_id;
             const extraText = extra?.render(identity);
+            const subject = middleTruncate(identity.subject, 40, 16);
             return (
               <TableRow key={identity.id} className={ROW_CLASS}>
                 <TableCell className={CELL_CLASS}>
@@ -108,7 +109,9 @@ export function IdentityTable({
                   </TableCell>
                 ) : null}
                 <TableCell
-                  title={identity.subject}
+                  title={
+                    subject === identity.subject ? undefined : identity.subject
+                  }
                   className={`${CELL_CLASS} text-text-muted [overflow-wrap:anywhere] @max-2xl:col-span-2 @max-2xl:row-start-3`}
                 >
                   {stacked && identity.email_snapshot ? (
@@ -117,9 +120,7 @@ export function IdentityTable({
                     </span>
                   ) : null}
                   <span className="font-mono text-data">
-                    <Breakable
-                      text={middleTruncate(identity.subject, 40, 16)}
-                    />
+                    <Breakable text={subject} />
                   </span>
                 </TableCell>
                 {extraText ? (
@@ -199,7 +200,7 @@ export function IdentityTable({
           className="mt-2 -ml-3"
           onClick={() => setAll(true)}
         >
-          Show {identities.length - rows.length} more
+          Show {exact(identities.length - rows.length)} more
         </Button>
       ) : null}
     </div>

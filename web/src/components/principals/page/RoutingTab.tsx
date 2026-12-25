@@ -1,12 +1,13 @@
 import { Link, useLocation, useNavigate } from '@tanstack/react-router';
-import { ArrowUpRight } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import type { Principal } from '../../../lib/queries';
 import { PRINCIPAL_ROUTER_ANCHOR } from '../../../lib/requestErrorCodes';
 import { ValueRow } from '../../kit/ValueRow';
 import { DetailSection } from '../../ui/DetailPane';
-import { Button, SECTION_LINK_CLASS, Skeleton } from '../../ui/primitives';
+import { LoadFailure } from '../../ui/LoadFailure';
+import { SECTION_LINK_CLASS, Skeleton } from '../../ui/primitives';
+import { EmptyValue } from '../../ui/Table';
 import {
   compatValueLabel,
   FIELDS,
@@ -48,12 +49,14 @@ export function RoutingTab({
     '',
   );
   const navigate = useNavigate();
-  const [drawer, setDrawer] = useState<'routing' | 'compat' | null>(null);
+  const [drawer, setDrawer] = useState<'picks' | 'changes' | 'compat' | null>(
+    null,
+  );
 
   // Arriving from a refused request: open what can fix it.
   useEffect(() => {
     if (hash === PRINCIPAL_ROUTER_ANCHOR && canRoute) {
-      setDrawer('routing');
+      setDrawer('picks');
       // The address is used up, so the same link works again.
       void navigate({
         to: '.',
@@ -75,12 +78,10 @@ export function RoutingTab({
         Your role cannot see the routing
       </span>
     ) : (
-      <span className="font-normal text-warn-text">Could not load</span>
+      <EmptyValue label="Not loaded" />
     );
-  const openRouting =
-    canRoute && routing.state === 'ready'
-      ? () => setDrawer('routing')
-      : undefined;
+  const openRouting = (at: 'picks' | 'changes') =>
+    canRoute && routing.state === 'ready' ? () => setDrawer(at) : undefined;
 
   return (
     <>
@@ -93,11 +94,6 @@ export function RoutingTab({
             className={SECTION_LINK_CLASS}
           >
             Defaults for new principals
-            <ArrowUpRight
-              aria-hidden="true"
-              className="size-4"
-              strokeWidth={1.75}
-            />
           </Link>
         }
       >
@@ -106,14 +102,16 @@ export function RoutingTab({
             id={PRINCIPAL_ROUTER_ANCHOR}
             label="Picks an upstream by"
             value={routingValue(routing.picks)}
-            editLabel="Edit how it picks an upstream"
-            onEdit={openRouting}
+            action="Open"
+            editLabel="Open how it picks an upstream"
+            onEdit={openRouting('picks')}
           />
           <ValueRow
             label="Changes requests"
             value={routingValue(routing.changes)}
-            editLabel="Edit whether requests are changed"
-            onEdit={openRouting}
+            action="Open"
+            editLabel="Open whether requests are changed"
+            onEdit={openRouting('changes')}
           />
           {supportsCompat ? (
             <ValueRow
@@ -121,22 +119,26 @@ export function RoutingTab({
               label="OpenAI compatibility"
               value={openaiCompatSummary(principal.openai_oauth_compat)}
               note={compatNote(principal)}
-              editLabel="Edit OpenAI compatibility"
+              action="Open"
+              editLabel="Open OpenAI compatibility"
               onEdit={canEdit ? () => setDrawer('compat') : undefined}
             />
           ) : null}
         </div>
         {routing.state === 'error' ? (
-          <Button className="self-start" onClick={routing.retry}>
-            Retry loading the routing
-          </Button>
+          <LoadFailure
+            what="routing"
+            error={routing.error}
+            onRetry={routing.retry}
+          />
         ) : null}
       </DetailSection>
       <RoutingDrawer
         principal={principal}
         preference={routerPreference}
-        open={canRoute && drawer === 'routing'}
-        onOpenChange={(open) => setDrawer(open ? 'routing' : null)}
+        open={canRoute && (drawer === 'picks' || drawer === 'changes')}
+        startAt={drawer === 'changes' ? 'changes' : 'picks'}
+        onOpenChange={(open) => setDrawer(open ? 'picks' : null)}
       />
       {supportsCompat ? (
         <OpenaiOauthCompatDrawer

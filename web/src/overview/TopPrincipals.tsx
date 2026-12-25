@@ -5,23 +5,26 @@ import { PageSection } from '../components/kit/PageSection';
 import { OnboardingLink } from '../components/onboarding/OnboardingLink';
 import { BreakdownPopover } from '../components/ui/BreakdownPopover';
 import { CostFigure } from '../components/ui/CostFigure';
+import { LoadFailure } from '../components/ui/LoadFailure';
 import { MetricCell } from '../components/ui/MetricCell';
 import { NoMatches } from '../components/ui/NoMatches';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   cx,
-  Notice,
   SECTION_LINK_CLASS,
   Skeleton,
 } from '../components/ui/primitives';
 import { SearchInput } from '../components/ui/SearchInput';
+import { Select } from '../components/ui/Select';
 import {
   EmptyValue,
   Table,
   TableCell,
   TableHead,
   TableHeadCell,
+  TableRow,
+  TableRowLink,
 } from '../components/ui/Table';
 import {
   costCategorySegments,
@@ -34,7 +37,13 @@ import {
 } from '../lib/pricingCompleteness';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { TimePreset } from '../lib/timePresets';
-import { PrincipalUsageRow } from './PrincipalUsageRow';
+import { ExactFigure } from './ExactFigure';
+import {
+  type PrincipalSortKey,
+  sortOf,
+  sortParam,
+  useOverviewParam,
+} from './overviewSearch';
 import type { PrincipalProviderMetric } from './principalMerge';
 import { RANGE_WORDS } from './useOverviewRange';
 import { usePrincipalRows } from './usePrincipalRows';
@@ -42,32 +51,22 @@ import { usePrincipalRows } from './usePrincipalRows';
 const TOP_ROWS = 10;
 const UNSPLIT_NOTE =
   'Some of this cost has no split: unlisted models, server tools, images or old records.';
-const EXACT_COST = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  minimumFractionDigits: 4,
-  maximumFractionDigits: 6,
-});
-const exactCost = (micros: number) => EXACT_COST.format(micros / 1_000_000);
-
 interface Row {
   id: string;
   name: string;
   use: PrincipalProviderMetric;
 }
 
-type SortKey = 'requests' | 'tokens' | 'hit' | 'cost';
-
 const knownCost = ({ use }: Row) =>
   isIndeterminatePricing(use.pricing_completeness) ? null : use.costMicros;
 
-const SORT_VALUE: Record<SortKey, (row: Row) => number | null> = {
+const SORT_VALUE: Record<PrincipalSortKey, (row: Row) => number | null> = {
   requests: ({ use }) => use.requests,
   tokens: ({ use }) => use.tokens,
   hit: ({ use }) => use.cacheHitRatio,
   cost: knownCost,
 };
-const COLUMNS: readonly { key: SortKey; label: string }[] = [
+const COLUMNS: readonly { key: PrincipalSortKey; label: string }[] = [
   { key: 'requests', label: 'Requests' },
   { key: 'tokens', label: 'Tokens' },
   { key: 'hit', label: 'Cache hit' },
@@ -96,7 +95,7 @@ function CostCell({ row: { name, use }, max }: { row: Row; max: number }) {
       // The room above the figure puts it on the line of the other cells, and
       // a short bar stands under it instead of at the far side.
       className="@4xl/principals:w-36 [&_button]:pt-[0.8125rem]! [&_[data-cell-bar]>*]:ml-auto"
-      label={`${name} cost ${unknown ? qualifier : exactCost(total)}, show breakdown`}
+      label={`${name} cost ${unknown ? qualifier : numbers.cost(total)}, show breakdown`}
       popover={
         <>
           <BreakdownPopover
@@ -106,10 +105,12 @@ function CostCell({ row: { name, use }, max }: { row: Row; max: number }) {
               label,
               value,
               color,
-              fmt: exactCost,
+              fmt: numbers.cost,
             }))}
             footer={
-              unknown ? null : { label: 'Total', value: total, fmt: exactCost }
+              unknown
+                ? null
+                : { label: 'Total', value: total, fmt: numbers.cost }
             }
           />
           {notes.map((note) => (
@@ -142,12 +143,12 @@ export function TopPrincipals({
 }) {
   const numbers = useNumbers();
   const scope = useMemo(() => [provider], [provider]);
-  const { rows, range, denied, isError, isPending, known, refetch } =
+  const { rows, range, denied, isError, isPending, known, error, refetch } =
     usePrincipalRows(chosenRange, scope);
-  const [sortKey, setSortKey] = useState<SortKey>('cost');
-  const [descending, setDescending] = useState(true);
+  const [sort, setSort] = useOverviewParam('sort');
+  const { key: sortKey, descending } = sortOf(sort);
   const [showAll, setShowAll] = useState(false);
-  const [query, setQuery] = useState('');
+  const [query = '', setQuery] = useOverviewParam('q');
   const field = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
   // The height the short list had, kept while it is longer or filtered.
@@ -196,7 +197,8 @@ export function TopPrincipals({
       ? sorted
       : sorted.slice(0, TOP_ROWS);
   const keepHeight = () => {
-    if (height !== null || !box.current) return;
+    // Only the short list has the height to keep.
+    if (height !== null || needle || showAll || !box.current) return;
     const all = box.current.offsetHeight;
     const row = box.current.querySelector<HTMLElement>('tbody tr:last-child');
     setHeight({ all, peek: (row?.offsetHeight ?? 0) / 2 });
@@ -206,42 +208,57 @@ export function TopPrincipals({
   return (
     <PageSection
       title="Top principals"
+      tools={
+        all.length > 1 ? (
+          <div className="flex gap-2 max-sm:w-full">
+            {searchable ? (
+              <SearchInput
+                ref={field}
+                aria-label="Filter principals by name"
+                placeholder="Filter by name"
+                className="min-w-0 flex-1 sm:w-56 sm:flex-none"
+                value={query}
+                onValueChange={(next) => {
+                  keepHeight();
+                  setQuery(next || undefined);
+                }}
+              />
+            ) : null}
+            {/* Phones have no room for the column headers that sort. */}
+            <div className="min-w-0 flex-1 sm:hidden">
+              <Select
+                aria-label="Sort principals"
+                value={sortKey}
+                options={COLUMNS.map(({ key, label }) => ({
+                  value: key,
+                  label,
+                }))}
+                onChange={(next) => {
+                  const column = COLUMNS.find(({ key }) => key === next);
+                  if (column) setSort(sortParam(column.key, true));
+                }}
+              />
+            </div>
+          </div>
+        ) : undefined
+      }
       action={
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          {searchable ? (
-            <SearchInput
-              ref={field}
-              aria-label="Filter principals by name"
-              placeholder="Filter by name"
-              className="w-40 sm:w-56"
-              value={query}
-              onValueChange={(next) => {
-                keepHeight();
-                setQuery(next);
-              }}
-            />
-          ) : null}
-          <Link
-            to="/principals"
-            search={{ sort: 'active' }}
-            className={SECTION_LINK_CLASS}
-          >
-            View all<span className="max-sm:sr-only"> principals</span>
-          </Link>
-        </div>
+        <Link
+          to="/principals"
+          search={{ sort: 'cost' }}
+          className={SECTION_LINK_CLASS}
+        >
+          View all<span className="max-sm:sr-only"> principals</span>
+        </Link>
       }
     >
       {denied ? (
         <PermissionState headingLevel={3} />
       ) : isError ? (
-        <Notice
-          tone="danger"
-          title="Could not load principal usage"
-          action={<Button onClick={refetch}>Retry</Button>}
-        />
+        <LoadFailure what="principal usage" error={error} onRetry={refetch} />
       ) : isPending ? (
         <div role="status" aria-label="Loading principals" aria-busy="true">
-          {Array.from({ length: 6 }, (_, index) => (
+          {Array.from({ length: TOP_ROWS }, (_, index) => (
             <div
               key={index}
               className="flex h-11 items-center gap-6 border-b border-row"
@@ -270,7 +287,13 @@ export function TopPrincipals({
         <div className="@container/principals flex flex-col gap-2">
           <div
             ref={box}
-            className={cx(fixed && '-mx-3 overflow-y-auto px-3')}
+            {...(fixed
+              ? { role: 'region', 'aria-label': 'Top principals', tabIndex: 0 }
+              : {})}
+            className={cx(
+              fixed &&
+                '-mx-3 overflow-y-auto rounded-xs px-3 focus-visible:outline-2 focus-visible:outline-accent',
+            )}
             style={
               fixed && height !== null
                 ? {
@@ -287,7 +310,7 @@ export function TopPrincipals({
                 query={query}
                 clearLabel="Clear search"
                 onClear={() => {
-                  setQuery('');
+                  setQuery(undefined);
                   field.current?.focus();
                 }}
               />
@@ -318,8 +341,9 @@ export function TopPrincipals({
                           <button
                             type="button"
                             onClick={() => {
-                              setDescending(active ? !descending : true);
-                              setSortKey(key);
+                              setSort(
+                                sortParam(key, active ? !descending : true),
+                              );
                             }}
                             className={cx(
                               'inline-flex min-h-11 items-center gap-1 rounded-sm hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8',
@@ -360,25 +384,25 @@ export function TopPrincipals({
                         : numbers.share(use.cacheHitRatio);
                     const cost = knownCost(row);
                     return (
-                      <PrincipalUsageRow
+                      <TableRow
                         key={id}
-                        principalId={id}
-                        className="cursor-pointer hover:bg-hover-bg"
+                        link={{ to: '/principals', search: { selectedId: id } }}
                         data-testid="top-principal-row"
                       >
                         <TableCell>
-                          <Link
-                            data-principal-link
-                            to="/principals"
-                            search={{ selectedId: id }}
-                            title={name}
-                            className="touch-target inline-flex items-center rounded-sm font-medium lg:min-h-6 text-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                          >
+                          <TableRowLink className="inline-flex items-center font-medium text-text wrap-anywhere hover:underline lg:min-h-6">
                             {name}
-                          </Link>
+                          </TableRowLink>
                           <span className="block text-caption text-text-faint sm:hidden">
+                            {`${numbers.exact(use.requests)} ${use.requests === 1 ? 'request' : 'requests'}, `}
+                            <ExactFigure
+                              inRow
+                              text={numbers.compact(use.tokens)}
+                              exact={numbers.exact(use.tokens)}
+                            />
+                            {' tokens, '}
                             {hit === null
-                              ? 'No input tokens'
+                              ? 'no input tokens'
                               : `${hit} cache hit`}
                             {cost === null || totalCost === 0 ? null : (
                               <span className="@min-[20rem]/principals:hidden">
@@ -390,12 +414,12 @@ export function TopPrincipals({
                         <TableCell numeric className="max-sm:hidden">
                           {numbers.exact(use.requests)}
                         </TableCell>
-                        <TableCell
-                          numeric
-                          className="max-sm:hidden"
-                          title={numbers.exact(use.tokens)}
-                        >
-                          {numbers.compact(use.tokens)}
+                        <TableCell numeric className="max-sm:hidden">
+                          <ExactFigure
+                            inRow
+                            text={numbers.compact(use.tokens)}
+                            exact={numbers.exact(use.tokens)}
+                          />
                         </TableCell>
                         <TableCell numeric className="max-sm:hidden">
                           {hit ?? <EmptyValue label="No input tokens" />}
@@ -411,23 +435,23 @@ export function TopPrincipals({
                             numbers.share(cost / totalCost)
                           )}
                         </TableCell>
-                      </PrincipalUsageRow>
+                      </TableRow>
                     );
                   })}
                 </tbody>
               </Table>
             )}
           </div>
-          {searchable && shown.length > 0 ? (
+          {searchable ? (
             <Button
               variant="ghost"
-              className="-mr-3 self-end"
+              // A filter already shows every match; the button keeps its room.
+              className={cx('-mr-3 self-end', needle && 'invisible')}
               aria-expanded={showAll}
               onClick={() => {
                 keepHeight();
                 if (showAll && box.current) box.current.scrollTop = 0;
                 setShowAll(!showAll);
-                setQuery('');
               }}
             >
               {showAll

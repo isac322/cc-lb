@@ -397,7 +397,7 @@ describe('RequestEventInspector', () => {
       expect(screen.getByTestId('latency-timeline-region')).toBe(timeline);
       expect(timeline.textContent).toContain('90 ms');
       expect(screen.getByText(/response body 2/)).toBeDefined();
-      expect(fact('Reasoning')).toBe('high · 8.2k');
+      expect(fact('Reasoning')).toBe('high · 8,200');
       expect(fact('Service tier')).toMatch(/priority/i);
     });
 
@@ -423,7 +423,7 @@ describe('RequestEventInspector', () => {
       renderDetail(finalEvent({ model: 'claude-sonnet' }));
       await respond(new Response('{}', { status: 500 }));
       expect(
-        await screen.findByText('Could not load the full request.'),
+        await screen.findByText('Could not load the full request'),
       ).toBeDefined();
       expect(fact('Model')).toBe('claude-sonnet');
       expect(screen.getByRole('button', { name: 'Retry' })).toBeDefined();
@@ -550,16 +550,16 @@ describe('RequestEventInspector', () => {
       [{ thinking_budget_tokens: 18_000 }, 'high'],
       [
         { thinking_budget_tokens: 18_000, thinking_tokens: 8200 },
-        'high · 8.2k',
+        'high · 8,200',
       ],
-      [{ reasoning_effort: 'max', thinking_tokens: 8200 }, 'max · 8.2k'],
+      [{ reasoning_effort: 'max', thinking_tokens: 8200 }, 'max · 8,200'],
       [
         {
           thinking_level: 'MINIMAL',
           thinking_budget_tokens: 18_000,
           thinking_tokens: 8200,
         },
-        'minimal · 8.2k',
+        'minimal · 8,200',
       ],
       [{}, null],
     ])('reads reasoning from %j', (fields, expected) => {
@@ -730,10 +730,10 @@ describe('RequestEventInspector', () => {
     );
     expect(onStep).toHaveBeenCalledExactlyOnceWith(1);
     expect(
-      screen.getByRole<HTMLButtonElement>('button', {
-        name: 'Previous request in the list',
-      }).disabled,
-    ).toBe(true);
+      screen
+        .getByRole('button', { name: 'Previous request (Up)' })
+        .getAttribute('aria-disabled'),
+    ).toBe('true');
     fireEvent.click(
       screen.getByRole('button', {
         name: 'Show 5 min before and after this request',

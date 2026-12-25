@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import {
-  PROVIDER_FAMILIES,
   PROVIDER_LABELS,
+  type ProviderFamily,
   type UpstreamAuthFilter,
 } from '../../../lib/providers';
 import { NEAR_LIMIT_LABEL } from '../../../lib/upstreamState';
@@ -34,13 +34,15 @@ const SORT_LABEL: Record<UpstreamSort, string> = {
   name: 'Name',
 };
 
-const counted = (label: string, count = 0) =>
-  count > 0 ? `${label} (${count})` : label;
+const counted = (label: string, count: number | undefined) =>
+  count === undefined ? label : `${label} (${count})`;
 
 export function UpstreamToolbar({
   query,
   facets,
   sort,
+  byColumn = false,
+  providers,
   counts,
   action,
   wide = false,
@@ -49,6 +51,10 @@ export function UpstreamToolbar({
   query: string;
   facets: UpstreamFacets;
   sort: UpstreamSort;
+  /** The rows follow a column head instead, until a sort is chosen here. */
+  byColumn?: boolean;
+  /** Every provider in the pool, whatever the filters leave. */
+  providers: readonly ProviderFamily[];
   counts: FacetCounts;
   action?: ReactNode;
   /** One row across a full-width page. */
@@ -56,7 +62,6 @@ export function UpstreamToolbar({
   onChange: (patch: Partial<UpstreamSearch>) => void;
 }) {
   const { status, auth, provider } = facets;
-  const providers = PROVIDER_FAMILIES.filter((id) => counts.provider[id]);
   // Any choice here also retires an older link's `filter`.
   const change = (patch: Partial<UpstreamSearch>) =>
     onChange({
@@ -67,28 +72,36 @@ export function UpstreamToolbar({
       filter: 'all',
     });
   return (
-    <EntityToolbar<UpstreamSort>
+    <EntityToolbar<UpstreamSort | 'column'>
       entity="upstream"
       wide={wide}
       query={query}
       onSearch={(q) => onChange({ q })}
       action={action}
-      activeLabels={[
-        ...(status === 'all' ? [] : [STATUS_LABEL[status]]),
-        ...(auth === 'all' ? [] : [AUTH_LABEL[auth]]),
-        ...(provider === 'all' ? [] : [PROVIDER_LABELS[provider]]),
-      ]}
-      onClear={() =>
-        change({ status: 'all', auth: 'all', providerFilter: 'all' })
-      }
+      activeFilters={[
+        status !== 'all' && {
+          label: STATUS_LABEL[status],
+          onRemove: () => change({ status: 'all' }),
+        },
+        auth !== 'all' && {
+          label: AUTH_LABEL[auth],
+          onRemove: () => change({ auth: 'all' }),
+        },
+        provider !== 'all' && {
+          label: PROVIDER_LABELS[provider],
+          onRemove: () => change({ providerFilter: 'all' }),
+        },
+      ].filter((active) => active !== false)}
       sort={{
-        value: sort,
-        label: SORT_LABEL[sort],
+        value: byColumn ? 'column' : sort,
+        label: byColumn ? 'Column' : SORT_LABEL[sort],
         options: (Object.keys(SORT_LABEL) as UpstreamSort[]).map((id) => ({
           id,
           label: SORT_LABEL[id],
         })),
-        onChange: (next) => onChange({ sort: next }),
+        onChange: (next) => {
+          if (next !== 'column') onChange({ sort: next, column: undefined });
+        },
       }}
     >
       <EntityFilter<StatusFilter>
@@ -129,7 +142,7 @@ export function UpstreamToolbar({
             { id: 'all', label: 'Any provider' },
             ...providers.map((id) => ({
               id,
-              label: counted(PROVIDER_LABELS[id], counts.provider[id]),
+              label: counted(PROVIDER_LABELS[id], counts.provider[id] ?? 0),
             })),
           ]}
         />

@@ -7,7 +7,7 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -419,9 +419,8 @@ describe('automated setup', () => {
     await user.click(
       await screen.findByRole('radio', { name: 'Microsoft Entra ID' }),
     );
-    expect(await prompt(user)).toContain(
-      '"email_domain": "<your-company.com>"',
-    );
+    // Entra ID never proves an email, so the rule starts with the tenant.
+    expect(await prompt(user)).toContain('"tid": "<tenant-id>"');
     await user.click(screen.getByRole('radio', { name: 'GitHub Actions' }));
     expect(await prompt(user)).toContain('"repository": "<owner>/<repo>"');
   });
@@ -509,7 +508,7 @@ describe('automated setup', () => {
     await user.click(await screen.findByText('More options'));
     await fill(
       user,
-      screen.getByRole('spinbutton', { name: 'Token lifetime' }),
+      screen.getByRole('textbox', { name: 'Token lifetime' }),
       '99999',
     );
     await user.click(screen.getByText('More options'));
@@ -567,11 +566,12 @@ describe('automated setup', () => {
     await user.click(
       await screen.findByRole('radio', { name: 'Microsoft Entra ID' }),
     );
-    await fill(
-      user,
-      await screen.findByLabelText('Company email domain'),
-      'acme.com',
+    await user.click(screen.getByText('More options'));
+    await user.click(screen.getByRole('combobox', { name: 'Condition' }));
+    await user.click(
+      await screen.findByRole('option', { name: 'Email domain' }),
     );
+    await fill(user, screen.getByPlaceholderText('example.com'), 'acme.com');
     await user.click(screen.getByText('Commands instead of an agent'));
     expect(
       screen.getByText('As it is, this rule refuses everyone'),
@@ -586,9 +586,57 @@ describe('automated setup', () => {
     expect(await prompt(user)).toContain('"allow_unverified_email": true');
 
     await user.click(screen.getByRole('radio', { name: 'Google Workspace' }));
-    const text = await prompt(user);
-    expect(text).toContain('"email_domain": "acme.com"');
-    expect(text).not.toContain('"allow_unverified_email": true');
+    expect(await prompt(user)).not.toContain('"allow_unverified_email": true');
+  });
+
+  test('a tenant ID answers who may sign in to Entra ID, also by hand', async () => {
+    const tenant = '11111111-2222-4333-8444-555555555555';
+    const { user } = await open('/federation?tab=setup');
+    await user.click(
+      await screen.findByRole('radio', { name: 'Microsoft Entra ID' }),
+    );
+    await fill(user, screen.getByLabelText('Tenant domain or ID'), tenant);
+    expect(await prompt(user)).toContain(`"tid": "${tenant}"`);
+    await user.click(screen.getByRole('tab', { name: 'By hand' }));
+    await user.click(await button(/^Microsoft Entra ID/));
+    expect(
+      (await screen.findByLabelText<HTMLInputElement>('Claim name')).value,
+    ).toBe('tid');
+    expect(screen.getByLabelText<HTMLInputElement>('Claim value').value).toBe(
+      tenant,
+    );
+  });
+
+  test('asks about what was typed after the prompt was copied', async () => {
+    server.issuers = [issuer()];
+    const { router, user } = await open('/federation?tab=setup');
+    await fill(
+      user,
+      await screen.findByLabelText('Company email domain'),
+      'acme.com',
+    );
+    await prompt(user);
+    await fill(
+      user,
+      screen.getByLabelText('Company email domain'),
+      'other.com',
+    );
+    await user.click(await button('All identity providers'));
+    await user.click(await button('Keep editing'));
+    expect(router.state.location.search).toMatchObject({ tab: 'setup' });
+    await prompt(user);
+    await user.click(await button('All identity providers'));
+    await waitFor(() =>
+      expect(router.state.location.search).not.toHaveProperty('tab', 'setup'),
+    );
+  });
+
+  test('the address says which way is open', async () => {
+    const { router, user } = await open('/federation?tab=setup');
+    await user.click(await screen.findByRole('tab', { name: 'By hand' }));
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ tab: 'manual' }),
+    );
   });
 });
 
@@ -611,8 +659,56 @@ test('stacked panes show a failed list, with Retry', async () => {
   ).toBeDefined();
   broken = false;
   await user.click(await button('Retry'));
-  expect(await button(/^Google/)).toBeDefined();
+  expect(await screen.findByRole('link', { name: /^Google/ })).toBeDefined();
   expect(screen.queryByText('Could not load identity providers')).toBeNull();
+});
+
+describe('the list', () => {
+  beforeEach(() => {
+    // Wide enough for the list and the detail side by side.
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(min-width: 72rem)',
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    server.issuers = [issuer()];
+  });
+
+  test('the address names the provider that opens first', async () => {
+    const { router } = await open('/federation');
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'fdis_1',
+      }),
+    );
+  });
+
+  test('a search without a match keeps the detail, and stays in the address', async () => {
+    const { router, user } = await open('/federation');
+    await user.type(
+      await screen.findByRole('searchbox', {
+        name: 'Find an identity provider',
+      }),
+      'zzz',
+    );
+    expect(
+      await screen.findByText(/^No identity providers match/),
+    ).toBeDefined();
+    expect(router.state.location.search).toMatchObject({ q: 'zzz' });
+    expect(screen.queryByText('Sign in without proxy keys')).toBeNull();
+    expect(screen.queryByRole('link', { name: /^Signing keys/ })).toBeNull();
+    expect(await button(/^More actions for Google/)).toBeDefined();
+  });
+
+  test('opening the signing keys moves focus to their title', async () => {
+    const { user } = await open(PROVIDER);
+    await user.click(
+      await screen.findByRole('link', { name: /^Signing keys/ }),
+    );
+    const title = await screen.findByRole('heading', { name: 'Signing keys' });
+    await waitFor(() => expect(document.activeElement).toBe(title));
+  });
 });
 
 test('swapping between the list and adding moves focus to the new title', async () => {
@@ -688,6 +784,64 @@ describe('adding by hand', () => {
         selectedId: 'fdis_new',
       }),
     );
+  });
+
+  test('Back goes one step back, and never into a finished wizard', async () => {
+    server.issuers = [issuer()];
+    const { router, user } = await open(PROVIDER);
+    const back = () => act(async () => router.history.back());
+    await user.click(await button('Add by hand'));
+    await fillDetails(user);
+    await user.click(await button('Continue'));
+    await button('Add Acme');
+    await back();
+    expect(
+      (await screen.findByLabelText<HTMLInputElement>(/^Issuer URL/)).value,
+    ).toBe('https://idp.acme.com');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await user.click(await button('Continue'));
+    await user.click(await button('Add Acme'));
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'fdis_new',
+      }),
+    );
+    await back();
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        selectedId: 'fdis_1',
+      }),
+    );
+  });
+
+  test('a double click adds the provider and its rule once', async () => {
+    const { user } = await open('/federation?tab=manual');
+    await fillDetails(user);
+    await user.click(await button('Continue'));
+    const add = await button('Add Acme');
+    act(() => {
+      add.click();
+      add.click();
+    });
+    await waitFor(() => expect(server.writes.length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Add Acme' })).toBeNull(),
+    );
+    expect(server.writes.map(({ path }) => path)).toEqual([
+      'federation/issuers',
+      'federation/rules',
+    ]);
+  });
+
+  test('the summary names what is risky about the rule', async () => {
+    const { user } = await open('/federation?tab=manual');
+    await fillDetails(user);
+    await user.click(
+      screen.getByRole('switch', { name: /Accept unverified email/ }),
+    );
+    await user.click(await button('Continue'));
+    await button('Add Acme');
+    expect(screen.getByText('Accepts unverified email')).toBeDefined();
   });
 
   test('after a failed rule, trying again does not add the provider twice', async () => {
@@ -816,6 +970,40 @@ describe('what Connect offers', () => {
     expect(server.connect).toEqual(later);
   });
 
+  test('a provider that is off is not offered, and has no way to Connect', async () => {
+    server.issuers = [issuer({ enabled: false })];
+    await open(PROVIDER);
+    expect(await screen.findByText('Not offered while off')).toBeDefined();
+    expect(
+      screen.queryByRole('link', { name: 'Set up a tool in Connect' }),
+    ).toBeNull();
+  });
+
+  test('the way to Connect opens this provider', async () => {
+    await open('/federation?selectedId=fdis_okta');
+    const link = await screen.findByRole('link', {
+      name: 'Set up a tool in Connect',
+    });
+    expect(link.getAttribute('href')).toBe(
+      '/connect?auth=federation&issuer=fdis_okta',
+    );
+  });
+
+  test('a new choice takes the Undo of the one before', async () => {
+    const { user } = await open(PROVIDER);
+    await pick(user, 'Offered');
+    await button('Undo: Connect now offers Google');
+    await pick(user, 'Default');
+    await button('Undo: Connect now starts with Google');
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', {
+          name: 'Undo: Connect now offers Google',
+        }),
+      ).toBeNull(),
+    );
+  });
+
   test('is read-only without the permission to change providers', async () => {
     await open(PROVIDER, ['federation_issuers:read']);
     expect((await control()).hasAttribute('disabled')).toBe(true);
@@ -933,15 +1121,70 @@ describe('editing a provider', () => {
     const { user } = await open(PROVIDER);
     const form = await editProvider(user);
     await fill(user, form.getByLabelText(/^Name/), 'Mine');
-    await user.click(form.getByRole('button', { name: 'Cancel' }));
+    await user.keyboard('{Escape}');
     await user.click(await button('Keep editing'));
     expect((form.getByLabelText(/^Name/) as HTMLInputElement).value).toBe(
       'Mine',
     );
     await user.click(form.getByRole('button', { name: 'Cancel' }));
-    await user.click(await button('Discard changes'));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(server.writes).toEqual([]);
+  });
+
+  test('has nothing to save before something changed', async () => {
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    const save = form.getByRole('button', { name: 'Save changes' });
+    expect(save.matches(':disabled, [aria-disabled=true]')).toBe(true);
+  });
+
+  test('asks before another issuer URL cuts off who is linked', async () => {
+    server.identities = [identity()];
+    const { user } = await open(PROVIDER);
+    await screen.findByText('alice@example.com');
+    const form = await editProvider(user);
+    await fill(
+      user,
+      form.getByLabelText(/^Issuer URL/),
+      'https://login.example.com',
+    );
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    const question = within(
+      await screen.findByRole('alertdialog', {
+        name: 'Change the issuer URL of Google?',
+      }),
+    );
+    expect(question.getByText(/^1 linked identity signed in/)).toBeDefined();
+    await user.click(question.getByRole('button', { name: 'Cancel' }));
+    expect(server.writes).toEqual([]);
+
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    await user.click(await button('Change issuer URL'));
+    await waitFor(() =>
+      expect(server.issuers[0]?.issuer_url).toBe('https://login.example.com'),
+    );
+  });
+
+  test('says at the field that a name is taken, without database words', async () => {
+    server.answer = (method) =>
+      method === 'PATCH'
+        ? {
+            status: 409,
+            body: {
+              message: 'UNIQUE constraint failed: federation_issuers_v1.name',
+            },
+          }
+        : undefined;
+    const { user } = await open(PROVIDER);
+    const form = await editProvider(user);
+    const name = form.getByLabelText(/^Name/);
+    await fill(user, name, 'Okta');
+    await user.click(form.getByRole('button', { name: 'Save changes' }));
+    expect(await form.findByText('This name is taken')).toBeDefined();
+    await waitFor(() => expect(document.activeElement).toBe(name));
+    expect(form.queryByText(/UNIQUE/)).toBeNull();
+    await fill(user, name, 'Okta EU');
+    expect(form.queryByText('This name is taken')).toBeNull();
   });
 });
 
@@ -987,6 +1230,45 @@ describe('rules', () => {
     expect(body.jit_template?.allowed_models).toEqual(['claude-sonnet-4-5']);
     expect(body.jit_template?.allowed_upstreams).toBeUndefined();
     expect(body.jit_template?.default_limits).toBeUndefined();
+  });
+
+  test('a failed save shows beside the buttons, not above the form', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    server.answer = (method) =>
+      method === 'PATCH'
+        ? { status: 500, body: { message: 'the disk is full' } }
+        : undefined;
+    const { user } = await open(PROVIDER);
+    const form = await editRule(user, 'Engineering');
+    const name = form.getByLabelText(/^Rule name/);
+    await fill(user, name, 'Renamed');
+    await user.click(form.getByRole('button', { name: 'Save rule' }));
+    const notice = (await form.findByText('the disk is full')).closest(
+      '[data-toast-clear]',
+    );
+    expect(notice).not.toBeNull();
+    expect(
+      notice?.contains(form.getByRole('button', { name: 'Save rule' })),
+    ).toBe(true);
+  });
+
+  test('focus follows the conditions that come and go', async () => {
+    server.issuers = [issuer()];
+    server.rules = [rule()];
+    const { user } = await open(PROVIDER);
+    const form = await editRule(user, 'Engineering');
+    await user.click(form.getByRole('button', { name: 'Add condition' }));
+    const added = form.getByRole('textbox', { name: 'Email address' });
+    expect(document.activeElement).toBe(added);
+    for (const name of ['Email address', 'Email domain']) {
+      await user.click(
+        form.getByRole('button', { name: `Remove condition: ${name}` }),
+      );
+    }
+    expect(document.activeElement).toBe(
+      form.getByRole('button', { name: 'Add condition' }),
+    );
   });
 
   test('a group name with commas stays one group', async () => {
@@ -1191,6 +1473,25 @@ describe('risky actions', () => {
     await waitFor(() => expect(server.issuers[0]?.enabled).toBe(false));
     await user.click(await button(/^Undo/));
     await waitFor(() => expect(server.issuers[0]?.enabled).toBe(true));
+  });
+
+  test('turns a provider or a rule on at once, with Undo', async () => {
+    server.issuers = [issuer({ enabled: false })];
+    server.rules = [rule({ enabled: false })];
+    const { user } = await open(PROVIDER);
+    for (const [name, records] of [
+      ['Sign-in through Google', () => server.issuers],
+      ['Rule Engineering', () => server.rules],
+    ] as const) {
+      const undo = name.startsWith('Sign')
+        ? /Google is on/
+        : /Engineering is on/;
+      await user.click(await screen.findByRole('switch', { name }));
+      await waitFor(() => expect(records()[0]?.enabled).toBe(true));
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      await user.click(await button(undo));
+      await waitFor(() => expect(records()[0]?.enabled).toBe(false));
+    }
   });
 
   test('a provider with rules cannot be deleted, and says why', async () => {

@@ -3,7 +3,12 @@ import { useId, useState } from 'react';
 import type { ConfigFileInfo } from '../../lib/api';
 import { useLocale } from '../../lib/locale';
 import { CheckboxInput } from '../ui/NativeControls';
-import { Button, Modal, Notice } from '../ui/primitives';
+import {
+  Button,
+  type DialogFinalFocusOption,
+  Modal,
+  Notice,
+} from '../ui/primitives';
 import { describeProviders } from './AdminProviders';
 import { IssueList, type ListedIssue } from './IssueList';
 import { ConfigKey, Risk } from './SettingRowView';
@@ -11,6 +16,7 @@ import {
   ADMIN_PROVIDERS_PATH,
   CONFIG_PLACES,
   formatSetting,
+  overrideSource,
   type SettingChange,
 } from './settingRows';
 import type { SaveProblem, SettingsSave } from './useSettingsSave';
@@ -68,6 +74,11 @@ function ChangeItem({
           {sideText(change, 'after', replaced, locale)}
         </span>
       </div>
+      {change.override ? (
+        <p className="text-body-sm text-text-muted">
+          {`No effect while set by ${overrideSource(change.override)}`}
+        </p>
+      ) : null}
       {change.risk ? <Risk>{change.risk}</Risk> : null}
     </li>
   );
@@ -84,6 +95,7 @@ export function ReviewDialog({
   valid,
   problem,
   onOpenSetting,
+  finalFocus,
 }: {
   save: SettingsSave;
   changes: readonly SettingChange[];
@@ -94,8 +106,15 @@ export function ReviewDialog({
   valid: boolean;
   problem: SaveProblem | null;
   onOpenSetting: (path: string) => void;
+  finalFocus: DialogFinalFocusOption;
 }) {
   const [acknowledged, setAcknowledged] = useState(false);
+  // A confirmation belongs to the changes it was given for.
+  const [reviewed, setReviewed] = useState(save.reviewing);
+  if (reviewed !== save.reviewing) {
+    setReviewed(save.reviewing);
+    setAcknowledged(false);
+  }
   const checkId = useId();
   const reasonId = useId();
   const count = changes.length;
@@ -130,54 +149,57 @@ export function ReviewDialog({
       open={save.reviewing}
       size="lg"
       preventDismiss={busy}
+      finalFocus={finalFocus}
       onOpenChange={(open) => {
-        if (open) return;
-        setAcknowledged(false);
-        save.closeReview();
+        if (!open) save.closeReview();
       }}
       title={count === 0 ? 'Review the config file' : `Review ${count} ${noun}`}
       description={
-        valid
+        valid || count === 0
           ? undefined
           : 'Nothing is saved to the file until the errors are fixed.'
       }
       footer={
-        <>
-          {reason ? (
-            <p
-              id={reasonId}
-              className="mr-auto self-center text-caption text-text-faint"
-            >
-              {reason}
-            </p>
-          ) : null}
-          <Button disabled={busy} onClick={save.closeReview}>
-            Keep editing
-          </Button>
-          {writable ? (
-            <Button
-              variant={signInChanges ? 'danger-solid' : 'primary'}
-              disabled={reason !== null}
-              aria-describedby={reason ? reasonId : undefined}
-              loading={busy}
-              onClick={() => save.write(signInChanges && acknowledged, count)}
-            >
-              {signInChanges
-                ? 'Save and accept lockout risk'
-                : `Save ${count} ${noun}`}
+        count === 0 ? (
+          <Button onClick={save.closeReview}>Close</Button>
+        ) : (
+          <>
+            {reason ? (
+              <p
+                id={reasonId}
+                className="mr-auto self-center text-caption text-text-faint"
+              >
+                {reason}
+              </p>
+            ) : null}
+            <Button disabled={busy} onClick={save.closeReview}>
+              Keep editing
             </Button>
-          ) : (
-            <Button
-              variant="primary"
-              disabled={reason !== null}
-              aria-describedby={reason ? reasonId : undefined}
-              loading={busy}
-              onClick={save.download}
-            >
-              Download TOML
-            </Button>
-          )}
-        </>
+            {writable ? (
+              <Button
+                variant={signInChanges ? 'danger-solid' : 'primary'}
+                disabled={reason !== null}
+                aria-describedby={reason ? reasonId : undefined}
+                loading={busy}
+                onClick={() => save.write(signInChanges && acknowledged, count)}
+              >
+                {signInChanges
+                  ? 'Save and accept lockout risk'
+                  : `Save ${count} ${noun}`}
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                disabled={reason !== null}
+                aria-describedby={reason ? reasonId : undefined}
+                loading={busy}
+                onClick={save.download}
+              >
+                Download TOML
+              </Button>
+            )}
+          </>
+        )
       }
     >
       <div className="flex flex-col gap-6" data-testid="config-review">
@@ -231,17 +253,19 @@ export function ReviewDialog({
             </section>
           ))}
         </div>
-        <p className="max-w-[65ch] text-body-sm text-text-muted">
-          {writable
-            ? file.exists
-              ? 'Comments and formatting in the file are lost. '
-              : 'This creates the config file. '
-            : 'This file is managed outside cc-lb. Apply the downloaded TOML there; comments and formatting are not kept. '}
-          Applies after cc-lb restarts.{' '}
-          <span className="block pt-1 text-text-faint">
-            <ConfigKey path={file.path} />
-          </span>
-        </p>
+        {count > 0 ? (
+          <p className="max-w-[65ch] text-body-sm text-text-muted">
+            {writable
+              ? file.exists
+                ? 'Comments and formatting in the file are lost. '
+                : 'This creates the config file. '
+              : 'This file is managed outside cc-lb. Apply the downloaded TOML there; comments and formatting are not kept. '}
+            Applies after cc-lb restarts.{' '}
+            <span className="block pt-1 text-text-faint">
+              <ConfigKey path={file.path} />
+            </span>
+          </p>
+        ) : null}
         {writable && signInChanges ? (
           <div className="flex flex-col gap-2">
             <Risk>

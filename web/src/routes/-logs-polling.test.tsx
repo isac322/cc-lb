@@ -250,6 +250,15 @@ function renderLogs(
 // jsdom has no scrolling.
 Element.prototype.scrollIntoView ??= () => {};
 
+/** The router is mocked: applies the search of the last navigation. */
+function followNavigation(view: { rerenderLogs: () => void }) {
+  const [{ search }] = routeState.navigate.mock.lastCall as [
+    { search: (previous: object) => typeof routeState.search },
+  ];
+  routeState.search = search(routeState.search);
+  view.rerenderLogs();
+}
+
 describe('logs polling surfaces', () => {
   beforeEach(() => {
     vi.useFakeTimers({
@@ -553,6 +562,7 @@ describe('logs polling surfaces', () => {
     const view = renderLogs();
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    followNavigation(view);
     await waitFor(() =>
       expect(screen.getByText('principal-a-next')).toBeDefined(),
     );
@@ -617,11 +627,13 @@ describe('logs polling surfaces', () => {
     const view = renderLogs();
 
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    followNavigation(view);
     await waitFor(() =>
       expect(screen.getByText('principal-a-next-1')).toBeDefined(),
     );
     routeState.nextPage = new Promise<RecentEventsPayload>(() => {});
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    followNavigation(view);
     expect(
       screen.getByRole('button', { name: 'Loading next page' }),
     ).toBeDefined();

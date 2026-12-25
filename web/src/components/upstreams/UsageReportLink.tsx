@@ -8,6 +8,7 @@ import {
 } from '../../lib/api';
 import { useWifRecheck } from '../../lib/queries';
 import { CopyField } from '../kit/CopyField';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { Button, buttonClassName, cx, Drawer, Hint } from '../ui/primitives';
 import { WizardFacts } from './connect/parts';
 
@@ -497,6 +498,7 @@ type UsageReportLinkGuideProps = {
  * first report is observed. Closing it stops everything.
  */
 export function UsageReportLinkGuide(props: UsageReportLinkGuideProps) {
+  useOverlayHistory(props.open, () => props.onOpenChange(false));
   return (
     <Drawer
       open={props.open}

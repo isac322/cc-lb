@@ -29,7 +29,7 @@ import {
 } from './draftStore';
 import { updateSettingsMarker } from './marker';
 import { isJsonObject, isSameJson } from './schema';
-import { reportIsValid } from './settingRows';
+import { listChanges, reportIsValid } from './settingRows';
 
 export type SaveStage = 'draft' | 'check' | 'write' | 'download' | 'discard';
 
@@ -45,13 +45,14 @@ function secretFields(replacements: Replacements) {
   const listenerUrl = replacements['storage.pool.listener_url'];
   const clientSecret = replacements[ANTIGRAVITY_CLIENT_SECRET_PATH];
   return {
-    ...(url === null ? {} : { storage_url_replacement: url }),
+    // Pasted text often brings a space or a line break with it.
+    ...(url === null ? {} : { storage_url_replacement: url.trim() }),
     ...(listenerUrl === null
       ? {}
-      : { storage_listener_url_replacement: listenerUrl }),
+      : { storage_listener_url_replacement: listenerUrl.trim() }),
     ...(clientSecret === null
       ? {}
-      : { antigravity_client_secret_replacement: clientSecret }),
+      : { antigravity_client_secret_replacement: clientSecret.trim() }),
   };
 }
 
@@ -90,7 +91,17 @@ async function inSession<T>(request: Promise<T>): Promise<T> {
  * The one save path: store the draft, check it, let a person review it, write
  * the file. Every step can fail; the edits stay in the draft store either way.
  */
-export function useSettingsSave(data: ConfigEditorResponse | undefined) {
+export function useSettingsSave(
+  data: ConfigEditorResponse | undefined,
+  {
+    hasLocalErrors,
+    onWritten,
+  }: {
+    /** Whether the latest edits have a problem the page already knows. */
+    hasLocalErrors: () => boolean;
+    onWritten: () => void;
+  },
+) {
   const queryClient = useQueryClient();
   const saveDraft = useSaveDraft();
   const validate = useValidateConfig();
@@ -174,10 +185,34 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
     return report;
   };
 
+  /** Checks until the result is about the latest edits. */
+  const checkLatest = async (enter: (stage: SaveStage) => void) => {
+    for (;;) {
+      await storeDraft(enter);
+      const sent = currentDraft()?.replacements;
+      const report = await check(enter);
+      const state = currentDraft();
+      if (
+        !state ||
+        hasLocalErrors() ||
+        (state.replacements === sent && isSameJson(state.value, state.base))
+      )
+        return report;
+    }
+  };
+
+  /** Problems found on the page need no server round trip. */
+  const stopAtLocalErrors = () => {
+    if (!hasLocalErrors()) return false;
+    setProblem(null);
+    setReviewing(true);
+    return true;
+  };
+
   const download = () =>
     run(async (enter) => {
-      await storeDraft(enter);
-      const report = await check(enter);
+      const report = await checkLatest(enter);
+      if (stopAtLocalErrors()) return;
       const state = currentDraft();
       if (!state || !report) return;
       if (!report.file.valid) {
@@ -185,11 +220,12 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
         return;
       }
       enter('download');
+      const secrets = secretFields(state.replacements);
       await downloadConfigDraft(
         state.revision,
-        state.replacements['storage.url'] ?? undefined,
-        state.replacements['storage.pool.listener_url'] ?? undefined,
-        state.replacements[ANTIGRAVITY_CLIENT_SECRET_PATH] ?? undefined,
+        secrets.storage_url_replacement,
+        secrets.storage_listener_url_replacement,
+        secrets.antigravity_client_secret_replacement,
       );
       setReviewing(false);
       toast.success('TOML downloaded');
@@ -215,16 +251,15 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
       setReviewing(false);
       setLockoutRequired(false);
     },
-    /** Opens the review; problems found locally need no server round trip. */
-    review: (hasLocalErrors: boolean) => {
-      if (hasLocalErrors) {
-        setProblem(null);
-        setReviewing(true);
-        return;
-      }
+    /** Shows the changes and their problems as they are, without a check. */
+    showProblems: () => {
+      setProblem(null);
+      setReviewing(true);
+    },
+    review: () => {
+      if (stopAtLocalErrors()) return;
       void run(async (enter) => {
-        await storeDraft(enter);
-        await check(enter);
+        await checkLatest(enter);
         setReviewing(true);
       });
     },
@@ -233,13 +268,17 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
         await storeDraft(enter);
         toast.success('Draft saved');
       }),
-    checkOnly: () =>
+    checkOnly: () => {
+      if (stopAtLocalErrors()) return;
       void run(async (enter) => {
-        await storeDraft(enter);
-        const report = await check(enter);
-        if (reportIsValid(report)) toast.success('The settings are valid');
-      }),
-    download: () => void download(),
+        const report = await checkLatest(enter);
+        if (!stopAtLocalErrors() && reportIsValid(report))
+          toast.success('The settings are valid');
+      });
+    },
+    download: () => {
+      if (!stopAtLocalErrors()) void download();
+    },
     downloadStored: () => void downloadStored(),
     write: (acknowledged: boolean, count: number) =>
       void run(async (enter) => {
@@ -261,6 +300,7 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
         if (latest) restartFrom(latest);
         setReviewing(false);
         setLockoutRequired(false);
+        onWritten();
         toast.success(
           `Saved ${count} ${count === 1 ? 'change' : 'changes'}. Restart cc-lb to apply ${count === 1 ? 'it' : 'them'}.`,
         );
@@ -271,11 +311,17 @@ export function useSettingsSave(data: ConfigEditorResponse | undefined) {
       const wasOnServer = currentDraft()?.onServer === true;
       const restore = discardEdits(data);
       undoToast({
+        key: 'settings-discard',
         message: `${count} ${count === 1 ? 'change' : 'changes'} discarded`,
         onUndo: () => {
+          const restored = restore() ? currentDraft() : null;
           // Undo also works from another page, where nothing recounts.
-          if (restore())
-            updateSettingsMarker({ unsaved: count, onlyInThisTab: true });
+          if (restored)
+            updateSettingsMarker({
+              unsaved: listChanges(data, restored.value, restored.replacements)
+                .length,
+              onlyInThisTab: isLocallyEdited(restored),
+            });
         },
       });
       const state = currentDraft();

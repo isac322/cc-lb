@@ -89,7 +89,7 @@ for (const viewport of VIEWPORTS) {
       await page.context().setOffline(true);
       await page.context().setOffline(false);
       const warning = page.getByRole('status').filter({ hasText: 'Could not refresh the plugin library' });
-      await expect(warning).toContainText('This is the last list that loaded.');
+      await expect(warning).toContainText('Service unavailable');
       await expect(row('First plugin')).toBeVisible();
       await expect(row('Second plugin')).toBeVisible();
       await screenshot('plugin-library-stale');

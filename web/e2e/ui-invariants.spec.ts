@@ -83,7 +83,7 @@ interface RouteScenario {
   /** The heading in the top bar. */
   title: string;
   readySelector: string;
-  expectedScrollPolicy: 'page' | 'panes-when-tall' | 'panes-always';
+  expectedScrollPolicy: 'page' | 'panes-when-roomy' | 'panes-always';
 }
 
 const ROUTE_SCENARIOS: readonly RouteScenario[] = [
@@ -134,14 +134,14 @@ const ROUTE_SCENARIOS: readonly RouteScenario[] = [
     url: '/logs',
     title: 'Logs',
     readySelector: '[data-frame="console"]',
-    expectedScrollPolicy: 'panes-when-tall',
+    expectedScrollPolicy: 'panes-when-roomy',
   },
   {
     routeKey: '/audit',
     url: '/audit',
     title: 'Audit',
     readySelector: '[data-frame="console"]',
-    expectedScrollPolicy: 'panes-when-tall',
+    expectedScrollPolicy: 'panes-when-roomy',
   },
   {
     routeKey: '/plugins',
@@ -757,13 +757,172 @@ for (const vp of VIEWPORTS) {
 
       const panes =
         scenario.expectedScrollPolicy === 'panes-always' ||
-        (scenario.expectedScrollPolicy === 'panes-when-tall' && vp.height >= 640);
+        (scenario.expectedScrollPolicy === 'panes-when-roomy');
       if (panes) {
         expect(m.scrollHeight, `S1 no outer scroll ${at}`).toBeLessThanOrEqual(m.innerHeight + 1);
       }
     }
   });
 }
+
+/** Requests enough for two pages, so the paging bar stands below the rows. */
+async function installRequestRows(page: Page) {
+  await installMockAdminApi(page);
+  const newest = 1_800_000_000_000;
+  const events = Array.from({ length: 50 }, (_, index) => ({
+    event_id: `event-${index}`,
+    request_id: `request-${index}`,
+    event_kind: 'messages',
+    model: 'claude-sonnet-5-5',
+    ts: Math.floor(newest / 1000) - index,
+    ts_ms: newest - index * 1000,
+    status: 200,
+    error_code: null,
+    duration_ms: 1200,
+    input_tokens: 1000,
+    output_tokens: 100,
+  }));
+  await page.route('**/admin/v1/events/recent**', (route) =>
+    route.fulfill({
+      json: { events, observed: true, count: events.length, limit: 50 },
+    }),
+  );
+  await page.route('**/admin/v1/audit?**', (route) =>
+    route.fulfill({
+      json: {
+        entries: events.map((event) => ({
+          request_id: event.request_id,
+          ts: event.ts,
+          status: 200,
+          category: 'write',
+          actor: 'ops',
+          admin_action: 'config_draft_put',
+        })),
+        next_cursor: null,
+      },
+    }),
+  );
+}
+
+const consoleScroll = (page: Page) =>
+  page.evaluate(() => {
+    const frame = document.querySelector<HTMLElement>('[data-frame="console"]')!;
+    const pane = frame.querySelector<HTMLElement>('[data-console-pane]')!;
+    const scrolling = document.scrollingElement!;
+    const bar = document.querySelector('.shell-tabs')?.getBoundingClientRect();
+    const clear =
+      bar && bar.top > innerHeight / 2 ? bar.top : innerHeight;
+    return {
+      pageRoom: scrolling.scrollHeight - scrolling.clientHeight,
+      paneRoom:
+        getComputedStyle(pane).overflowY === 'auto'
+          ? pane.scrollHeight - pane.clientHeight
+          : 0,
+      paneHeight: pane.clientHeight,
+      sideways: scrolling.scrollWidth - scrolling.clientWidth,
+      end: Math.round(frame.getBoundingClientRect().bottom - clear),
+      rem: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+    };
+  });
+
+const CONSOLE_SCREENS: readonly [number, number, 'rows' | 'page'][] = [
+  [1920, 1080, 'rows'],
+  [1440, 900, 'rows'],
+  [1440, 600, 'rows'],
+  [1280, 720, 'rows'],
+  [1024, 768, 'rows'],
+  [768, 1024, 'rows'],
+  [390, 844, 'rows'],
+  [390, 664, 'page'],
+  [844, 390, 'page'],
+];
+
+test('S1: Logs and Audit scroll the rows, or on a low screen the page, never both', async ({
+  page,
+}) => {
+  test.slow();
+  await installRequestRows(page);
+  const chips =
+    '&status=2xx&harness=claude_code&model=claude&event_kind=messages&session=thread-with-a-long-id-1234567890';
+  for (const url of ['/logs?range=7d', `/logs?range=7d${chips}`, '/audit']) {
+    for (const scale of [1, 2]) {
+      await page.goto(url);
+      await expect(page.locator('[data-console-pane]')).toBeVisible();
+      await page.evaluate((factor) => {
+        document.documentElement.style.fontSize = `${factor * 100}%`;
+      }, scale);
+      for (const [width, height, scrolls] of CONSOLE_SCREENS) {
+        await page.setViewportSize({ width, height });
+        const at = `${url} @ ${width}x${height}, text ${scale * 100}%`;
+        // The browser reports new sizes with its next frame.
+        await expect(async () => {
+          const now = await consoleScroll(page);
+          expect(Math.min(now.pageRoom, now.paneRoom), `S1 one thing scrolls ${at}`).toBeLessThanOrEqual(1);
+          expect(now.sideways, `N1 ${at}`).toBeLessThanOrEqual(1);
+          if (now.pageRoom <= 1) {
+            expect(now.end, `S1 inside the sheet ${at}`).toBeLessThanOrEqual(1);
+          }
+          if (now.paneRoom > 0) {
+            // About five rows, or the page would scroll.
+            expect(now.paneHeight, `S1 room for rows ${at}`).toBeGreaterThanOrEqual(
+              Math.floor(15 * now.rem),
+            );
+          }
+          if (url === '/logs?range=7d' && scale === 1) {
+            expect(now.paneRoom > 0 ? 'rows' : 'page', at).toBe(scrolls);
+          }
+        }).toPass({ timeout: 5_000 });
+        // The end of the page stands clear of the phone bar.
+        await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
+        expect((await consoleScroll(page)).end, `S1 end ${at}`).toBeLessThanOrEqual(1);
+        await page.evaluate(() => scrollTo(0, 0));
+      }
+    }
+  }
+});
+
+test('S1: the switch between rows and page happens once and keeps the reading place', async ({
+  page,
+}) => {
+  await installRequestRows(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/logs?range=7d');
+  await expect(page.locator('[data-request-id]')).toHaveCount(50);
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    const frame = document.querySelector('[data-frame="console"]')!;
+    const flips = { count: 0 };
+    Object.assign(window, { flips });
+    new MutationObserver((changes) => {
+      flips.count += changes.length;
+    }).observe(frame, { attributeFilter: ['data-panes'] });
+    document.querySelector('[data-console-pane]')!.scrollTop = 900;
+  });
+  const firstShown = () =>
+    page.evaluate(() => {
+      const pane = document.querySelector('[data-console-pane]')!;
+      const top = Math.max(
+        pane.getBoundingClientRect().top,
+        document.querySelector('h1')!.closest('header')?.getBoundingClientRect()
+          .bottom ?? 0,
+      );
+      return [...pane.querySelectorAll('[data-request-id]')].findIndex(
+        (row) => row.getBoundingClientRect().bottom > top + 32,
+      );
+    });
+  const before = await firstShown();
+  expect(before).toBeGreaterThan(10);
+  for (let height = 900; height >= 520; height -= 20) {
+    await page.setViewportSize({ width: 1440, height });
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  }
+  await expect.poll(async () => (await consoleScroll(page)).pageRoom).toBeGreaterThan(0);
+  expect(await page.evaluate(() => (window as unknown as { flips: { count: number } }).flips.count)).toBe(1);
+  expect(Math.abs((await firstShown()) - before)).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(async () => (await consoleScroll(page)).pageRoom).toBe(0);
+  expect(Math.abs((await firstShown()) - before)).toBeLessThanOrEqual(1);
+});
 
 test('FR3/H1: on a wide window pages share one left edge, with 1440px of content or 860px for a single task', async ({
   page,
@@ -855,7 +1014,7 @@ test('S1/S2: list and detail scroll on their own and the page never does', async
   await page.setViewportSize({ width: 1440, height: 500 });
   await installMockAdminApi(page);
   await page.goto('/principals', { waitUntil: 'domcontentloaded' });
-  const row = page.getByRole('button', { name: /^principal-14/ });
+  const row = page.getByRole('link', { name: /^principal-14/ });
   await expect(row).toBeAttached({ timeout: 15_000 });
   await expect(page.locator('[data-detail-pane]')).toBeVisible();
 

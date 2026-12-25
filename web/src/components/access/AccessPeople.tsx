@@ -4,6 +4,7 @@ import type { AdminSession } from '../../lib/authSession';
 import type { ActorAssignment, RbacRole } from '../../lib/rbac';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { Inspector } from '../kit/Inspector';
+import { useShellTitle } from '../layout/shellTitle';
 import { NoMatches } from '../ui/NoMatches';
 import { Button, cx, Notice, ToggleSwitch } from '../ui/primitives';
 import { SearchInput } from '../ui/SearchInput';
@@ -14,6 +15,7 @@ import {
   TableHead,
   TableHeadCell,
   TableRow,
+  TableRowLink,
 } from '../ui/Table';
 import { AccessPerson, isRoleDraftDirty, type RoleDraft } from './AccessPerson';
 import { AccessStatusDialog } from './AccessStatusDialog';
@@ -105,6 +107,7 @@ export function AccessPeople({
     onDiscard: () => setDraft(null),
     searchKeys: ['person', 'tab'],
   });
+  useShellTitle(null, open && personName(open.actor));
   const filtered = Boolean(view.role || view.q?.trim());
 
   const step = (direction: 1 | -1) => {
@@ -117,7 +120,9 @@ export function AccessPeople({
     <>
       <Inspector
         open={open !== undefined}
-        onClose={() => onView({ person: undefined })}
+        itemId={open?.actor.id ?? null}
+        // Asked here: a history step that is refused later cannot be retried.
+        onClose={() => guard.guardClose(() => onView({ person: undefined }))}
         onStep={step}
         title={open ? personName(open.actor) : ''}
         meta={
@@ -226,6 +231,7 @@ export function AccessPeople({
             headingLevel={3}
             noun="people"
             query={view.q}
+            filtered={Boolean(view.role)}
             onClear={() => onView({ role: undefined, q: undefined })}
           />
         )}
@@ -277,6 +283,7 @@ function PersonRow({
   const kind = isSelf ? 'You' : actor.kind === 'service' ? 'Service' : null;
   return (
     <TableRow
+      link={{ to: '/access', search: { person: actor.id } }}
       onOpen={onOpen}
       selected={selected}
       className="@max-xl:gate-card @max-xl:flex @max-xl:h-auto @max-xl:flex-col @max-xl:gap-2 @max-xl:py-3"
@@ -290,14 +297,14 @@ function PersonRow({
               aria-hidden="true"
             />
           ) : null}
-          <span
+          <TableRowLink
             className={cx(
               'min-w-0 font-medium wrap-break-word',
               signsIn ? 'text-text' : 'text-text-muted',
             )}
           >
             {name}
-          </span>
+          </TableRowLink>
           {kind ? (
             <span className="text-body-sm text-text-faint">{kind}</span>
           ) : null}

@@ -2,6 +2,7 @@ import { useLocation, useNavigate } from '@tanstack/react-router';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
+import { useNumbers } from '../../../lib/numbers';
 import {
   type Principal,
   usePrincipalWritePending,
@@ -34,6 +35,7 @@ export function PolicyTab({
 }) {
   const can = useOrdinaryPermission();
   const canEdit = can('principals:update');
+  const numbers = useNumbers();
   const inventory = useUpstreams();
   const { byId: states } = useUpstreamStates();
   const hash = useLocation({ select: (location) => location.hash }).replace(
@@ -175,7 +177,7 @@ export function PolicyTab({
               ) : (
                 <ul className="flex flex-col gap-0.5">
                   {principal.default_limits.map((cap, index) => (
-                    <li key={index}>{capSentence(cap)}</li>
+                    <li key={index}>{capSentence(cap, numbers)}</li>
                   ))}
                 </ul>
               )

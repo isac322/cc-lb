@@ -21,6 +21,8 @@ interface Read {
   key: readonly string[];
   what: string;
   inline?: Inline;
+  /** Where the page also says that a refresh failed and the data is old. */
+  inlineStale?: Inline;
   /** Servers without the feature answer 400 or 404, which is no failure. */
   optional?: boolean;
 }
@@ -31,13 +33,19 @@ interface Read {
  */
 const READS: readonly Read[] = [
   // The top bar says "Server offline".
-  { key: ['health'], what: 'server health', inline: 'everywhere' },
+  {
+    key: ['health'],
+    what: 'server health',
+    inline: 'everywhere',
+    inlineStale: 'everywhere',
+  },
   { key: ['status'], what: 'upstream status' },
   { key: ['summary'], what: 'traffic totals', inline: OVERVIEW },
   {
     key: ['usage'],
     what: 'usage',
     inline: [OVERVIEW, UPSTREAM_USAGE, PRINCIPAL_USAGE],
+    inlineStale: PRINCIPAL_USAGE,
   },
   {
     key: ['principal-totals-by-provider'],
@@ -48,6 +56,7 @@ const READS: readonly Read[] = [
     key: ['upstreams'],
     what: 'upstreams',
     inline: [OVERVIEW_OR_UPSTREAMS, PRINCIPAL_USAGE],
+    inlineStale: OVERVIEW_OR_UPSTREAMS,
   },
   { key: ['principals'], what: 'principals', inline: /^\/principals/ },
   { key: ['principal-keys'], what: 'proxy keys', inline: PRINCIPAL_KEYS },
@@ -61,7 +70,12 @@ const READS: readonly Read[] = [
     what: 'the routing policy',
     inline: PRINCIPAL_ROUTING,
   },
-  { key: ['plugins'], what: 'plugins', inline: /^\/plugins/ },
+  {
+    key: ['plugins'],
+    what: 'plugins',
+    inline: /^\/plugins/,
+    inlineStale: /^\/plugins/,
+  },
   {
     key: ['default-plugin-chain'],
     what: 'the default plugin steps',
@@ -82,12 +96,19 @@ const READS: readonly Read[] = [
     key: ['upstream-oauth-status'],
     what: 'the sign-in status',
     inline: /^\/upstreams.*[?&]view=setup/,
+    inlineStale: /^\/upstreams.*[?&]view=setup/,
   },
-  { key: ['config'], what: 'settings', inline: /^\/settings/ },
+  {
+    key: ['config'],
+    what: 'settings',
+    inline: /^\/settings/,
+    inlineStale: /^\/settings/,
+  },
   {
     key: ['subscription-quota', 'latest'],
     what: 'limit readings',
     inline: [OVERVIEW, UPSTREAM_USAGE],
+    inlineStale: [OVERVIEW, UPSTREAM_USAGE],
   },
   {
     key: ['subscription-quota', 'series'],
@@ -103,10 +124,21 @@ const READS: readonly Read[] = [
     key: ['subscription-quota', 'credit-history'],
     what: 'credit history',
     inline: OVERVIEW,
+    inlineStale: OVERVIEW,
   },
   { key: ['limit-resets'], what: 'limit resets', optional: true },
-  { key: ['cache-keepalive'], what: 'keepalive results', inline: 'everywhere' },
-  { key: ['warmup'], what: 'warm-up results', inline: 'everywhere' },
+  {
+    key: ['cache-keepalive'],
+    what: 'keepalive results',
+    inline: 'everywhere',
+    inlineStale: 'everywhere',
+  },
+  {
+    key: ['warmup'],
+    what: 'warm-up results',
+    inline: 'everywhere',
+    inlineStale: 'everywhere',
+  },
   {
     key: ['federation'],
     what: 'federation',
@@ -136,11 +168,21 @@ function nameOf(query: AnyQuery, read: Read | undefined): string {
     : (read?.what ?? 'part of this page');
 }
 
-function shownInPage({ inline }: Read): boolean {
+function covers(inline: Inline | undefined): boolean {
   if (inline === undefined) return false;
   if (inline === 'everywhere') return true;
   const address = window.location.pathname + window.location.search;
   return [inline].flat().some((pattern) => pattern.test(address));
+}
+
+/**
+ * A page has room for the failure where the data would be. Once it shows data,
+ * a failed refresh is silent there unless the page says so (`inlineStale`).
+ */
+function shownInPage(read: Read, query: AnyQuery): boolean {
+  return covers(
+    query.state.data === undefined ? read.inline : read.inlineStale,
+  );
 }
 
 const TOAST_ID = 'read-failures';
@@ -171,7 +213,7 @@ function retry() {
 export function reportReadFailure(error: unknown, query: AnyQuery) {
   const read = readOf(query);
   if (read) {
-    if (shownInPage(read)) return;
+    if (shownInPage(read, query)) return;
     if (
       read.optional &&
       error instanceof ApiError &&

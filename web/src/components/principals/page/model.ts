@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import type { Numbers } from '../../../lib/numbers';
 import type {
   LimitKind,
   Principal,
@@ -70,8 +71,14 @@ export function rangeStep(range: TimePreset): 'hour' | 'minute' {
   return range === '7d' || range === '24h' ? 'hour' : 'minute';
 }
 
-export function plural(count: number, one: string, many = `${one}s`): string {
-  return `${count.toLocaleString('en-US')} ${count === 1 ? one : many}`;
+/** "1 key", "1,204 keys". */
+export function plural(
+  numbers: Numbers,
+  count: number,
+  one: string,
+  many = `${one}s`,
+): string {
+  return `${numbers.exact(count)} ${count === 1 ? one : many}`;
 }
 
 /** "a, b and c". */
@@ -137,14 +144,17 @@ export const CAP_RULE =
   'Each proxy key counts on its own; federated sign-ins count together.';
 
 /** "120 requests per minute", "$150.00 per day", "16 requests at once". */
-export function capSentence(cap: PrincipalDefaultLimit): string {
+export function capSentence(
+  cap: PrincipalDefaultLimit,
+  numbers: Numbers,
+): string {
   const amount =
     cap.kind === 'cost_usd'
-      ? `$${(cap.cap_micros / 1e6).toLocaleString('en-US', {
+      ? `$${(cap.cap_micros / 1e6).toLocaleString(numbers.context.locale, {
           minimumFractionDigits: 2,
           maximumFractionDigits: 6,
         })}`
-      : cap.cap_micros.toLocaleString('en-US');
+      : numbers.exact(cap.cap_micros);
   const noun = CAP_NOUN[cap.kind];
   const what = noun ? `${amount} ${noun}` : amount;
   return cap.kind === 'concurrent'

@@ -119,11 +119,13 @@ export function ClientFacts({ event }: { event: RequestEventWithPhase }) {
   const harness = identifiedHarness(event);
   const kind = effectiveObservedKind(event);
   const protocol = resolveRequestProtocol(event);
+  const { context } = useNumbers();
   const reasoning = reasoningBadgeText(
     event.reasoning_effort,
     event.thinking_budget_tokens,
     event.thinking_tokens,
     event.thinking_level,
+    context,
   );
   const tier = serviceTierBadgeText(event.service_tier);
   return (

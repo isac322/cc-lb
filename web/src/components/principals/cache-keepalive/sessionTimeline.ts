@@ -3,13 +3,8 @@ import type {
   CacheKeepaliveGap,
   CacheKeepaliveTurn,
 } from '../../../lib/cacheKeepaliveApi';
+import type { Numbers } from '../../../lib/numbers';
 import { fmtUsdSigned } from './money';
-
-export function compactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
-  return `${tokens}`;
-}
 
 export function deltaLabel(seconds: number): string {
   const clamped = Math.max(0, Math.round(seconds));
@@ -29,34 +24,17 @@ export function plusDeltaLabel(seconds: number): string {
   return `+${deltaLabel(seconds)}`;
 }
 
+/** `21:05:04`, with the day unless it is today's and that of `previousMs`. */
 export function railTime(
   ms: number,
-  timeZone: string,
+  numbers: Numbers,
   previousMs?: number,
 ): string {
-  const formatter = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
-  const values = (at: number) =>
-    Object.fromEntries(
-      formatter
-        .formatToParts(new Date(at))
-        .map((part) => [part.type, part.value]),
-    );
-  const parts = values(ms);
-  const day = (parts: Record<string, string>) =>
-    `${parts.year}-${parts.month}-${parts.day}`;
-  const needsDate =
-    day(parts) !== day(values(Date.now())) ||
-    (previousMs !== undefined && day(parts) !== day(values(previousMs)));
-  return `${needsDate ? `${parts.month}-${parts.day} ` : ''}${parts.hour}:${parts.minute}:${parts.second}`;
+  const day = numbers.dayLabel(ms / 1000);
+  return day !== 'Today' ||
+    (previousMs !== undefined && numbers.dayLabel(previousMs / 1000) !== day)
+    ? fullTimestamp(ms, numbers)
+    : numbers.clockTime(ms / 1000, { seconds: true });
 }
 
 export function shortThreadDisplay(id: string): string {
@@ -66,18 +44,15 @@ export function shortThreadDisplay(id: string): string {
   return `${raw.slice(0, 15)}…${raw.slice(-12)}`;
 }
 
-export function fullTimestamp(ms: number, timeZone: string): string {
-  return new Date(ms).toLocaleString('en-GB', {
-    timeZone,
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-    timeZoneName: 'short',
-  });
+/** `Today, 21:05:04`, `Dec 24, 21:05:04`. */
+export function fullTimestamp(ms: number, numbers: Numbers): string {
+  const secs = ms / 1000;
+  return `${numbers.dayLabel(secs)}, ${numbers.clockTime(secs, { seconds: true })}`;
+}
+
+/** A time inside a sentence: `idle from yesterday, 21:05:04`. */
+export function inSentence(time: string): string {
+  return time.replace(/^(Today|Yesterday)/, (day) => day.toLowerCase());
 }
 
 export function followUpLabel(turn?: CacheKeepaliveTurn): string {
@@ -166,7 +141,7 @@ export interface RailPoint {
 export function buildRailPoints(
   gap: CacheKeepaliveGap,
   maxAttempts: number,
-  timeZone: string,
+  numbers: Numbers,
   turns: Array<CacheKeepaliveTurn | undefined>,
   synthesized: boolean,
 ): RailPoint[] {
@@ -177,8 +152,8 @@ export function buildRailPoints(
       pct: 0,
       kind: 'start',
       title: 'Session went idle',
-      badgeText: `${compactTokens(gap.cached_tokens)} cached`,
-      absTime: railTime(gap.pause_at_ms, timeZone),
+      badgeText: `${numbers.compact(gap.cached_tokens)} cached`,
+      absTime: railTime(gap.pause_at_ms, numbers),
       timeMs: gap.pause_at_ms,
       sinceUserReq: '0s',
       sinceLastRenewal: '—',
@@ -199,7 +174,7 @@ export function buildRailPoints(
       kind: 'pulse',
       title: `Renewal #${turn?.turn_number ?? pulse.pulse_number}`,
       badgeText: pulse.hit ? 'Renewed' : 'Missed',
-      absTime: fullTimestamp(pulse.time_ms, timeZone),
+      absTime: fullTimestamp(pulse.time_ms, numbers),
       timeMs: pulse.time_ms,
       hit: pulse.hit,
       spent: pulse.spent_usd,
@@ -241,9 +216,9 @@ export function buildRailPoints(
       title: 'Next message, read from cache',
       badgeText:
         gap.net_pnl_usd !== null && gap.net_pnl_usd > 0
-          ? `${fmtUsdSigned(gap.net_pnl_usd)} saved`
-          : fmtUsdSigned(gap.net_pnl_usd),
-      absTime: railTime(gap.ending_at_ms, timeZone, gap.pause_at_ms),
+          ? `${fmtUsdSigned(gap.net_pnl_usd, numbers)} saved`
+          : fmtUsdSigned(gap.net_pnl_usd, numbers),
+      absTime: railTime(gap.ending_at_ms, numbers, gap.pause_at_ms),
       timeMs: gap.ending_at_ms,
       sinceUserReq: plusDeltaLabel(gap.total_duration_sec),
       sinceLastRenewal: sinceLastRenewalForEnd,
@@ -254,15 +229,15 @@ export function buildRailPoints(
       pct: 100,
       kind: 'end_not_needed',
       title: 'Next message, renewals not needed',
-      badgeText: fmtUsdSigned(gap.net_pnl_usd),
-      absTime: railTime(gap.ending_at_ms, timeZone, gap.pause_at_ms),
+      badgeText: fmtUsdSigned(gap.net_pnl_usd, numbers),
+      absTime: railTime(gap.ending_at_ms, numbers, gap.pause_at_ms),
       timeMs: gap.ending_at_ms,
       sinceUserReq: plusDeltaLabel(gap.total_duration_sec),
       sinceLastRenewal: sinceLastRenewalForEnd,
       explanation: 'The original cache was still warm.',
       naturalExpiry:
         gap.natural_expiry_ms !== null
-          ? fullTimestamp(gap.natural_expiry_ms, timeZone)
+          ? fullTimestamp(gap.natural_expiry_ms, numbers)
           : undefined,
     });
   } else if (
@@ -278,7 +253,7 @@ export function buildRailPoints(
           ? 'Waiting to confirm the next message'
           : 'Waiting for next message',
       badgeText: deltaLabel(gap.total_duration_sec),
-      absTime: railTime(gap.ending_at_ms, timeZone, gap.pause_at_ms),
+      absTime: railTime(gap.ending_at_ms, numbers, gap.pause_at_ms),
       timeMs: gap.ending_at_ms,
       sinceUserReq: plusDeltaLabel(gap.total_duration_sec),
       sinceLastRenewal: sinceLastRenewalForEnd,
@@ -289,8 +264,8 @@ export function buildRailPoints(
       pct: 100,
       kind: 'end_unknown',
       title: 'Next message unknown',
-      badgeText: fmtUsdSigned(gap.net_pnl_usd),
-      absTime: railTime(gap.ending_at_ms, timeZone, gap.pause_at_ms),
+      badgeText: fmtUsdSigned(gap.net_pnl_usd, numbers),
+      absTime: railTime(gap.ending_at_ms, numbers, gap.pause_at_ms),
       timeMs: gap.ending_at_ms,
       sinceUserReq: plusDeltaLabel(gap.total_duration_sec),
       sinceLastRenewal: sinceLastRenewalForEnd,
@@ -307,8 +282,8 @@ export function buildRailPoints(
       pct: 100,
       kind: 'end_miss',
       title: capTitle,
-      badgeText: fmtUsdSigned(gap.net_pnl_usd),
-      absTime: railTime(gap.ending_at_ms, timeZone, gap.pause_at_ms),
+      badgeText: fmtUsdSigned(gap.net_pnl_usd, numbers),
+      absTime: railTime(gap.ending_at_ms, numbers, gap.pause_at_ms),
       timeMs: gap.ending_at_ms,
       sinceUserReq: plusDeltaLabel(gap.total_duration_sec),
       sinceLastRenewal: sinceLastRenewalForEnd,

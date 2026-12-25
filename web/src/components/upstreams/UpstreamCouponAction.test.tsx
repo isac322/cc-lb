@@ -32,6 +32,7 @@ vi.mock('../../lib/hooks/useUpstreamStates', () => ({
 // Navigation is unrelated to action ownership; all query, action, modal and
 // mutation lifecycle code stays real. Only HTTP responses are controlled below.
 vi.mock('@tanstack/react-router', () => ({
+  useRouter: () => undefined,
   Link: ({
     to,
     search,

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { toast } from 'sonner';
+import { failureText } from '../../../lib/errors';
 import { useNumbers } from '../../../lib/numbers';
 import {
   type Principal,
@@ -12,7 +13,7 @@ import {
 import type { TimePreset } from '../../../lib/timePresets';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { Skeleton } from '../../ui/primitives';
-import { saveErrorText } from './accessMutations';
+import { useRefreshOnConflict, useSingleWrite } from './accessMutations';
 import { plural, RANGE_LABEL } from './model';
 
 /** Live keys, sign-ins and traffic: what stops with this principal. */
@@ -55,7 +56,7 @@ function useImpact(
   ) : live.length === 0 ? (
     'It has no active proxy key.'
   ) : (
-    `${plural(live.length, 'proxy key')} ${
+    `${plural(numbers, live.length, 'proxy key')} ${
       live.length === 1 ? 'stops' : 'stop'
     } working, ${
       lastUsed > 0
@@ -78,7 +79,7 @@ function useImpact(
     );
   } else if (targeting.length > 0) {
     signInLines.push(
-      `${plural(targeting.length, 'federation rule')} (${targeting
+      `${plural(numbers, targeting.length, 'federation rule')} (${targeting
         .map((rule) => rule.name)
         .join(', ')}) ${
         targeting.length === 1 ? 'stops' : 'stop'
@@ -87,7 +88,7 @@ function useImpact(
   }
   if (linked > 0) {
     signInLines.push(
-      `${plural(linked, 'linked identity', 'linked identities')} can no longer use it.`,
+      `${plural(numbers, linked, 'linked identity', 'linked identities')} can no longer use it.`,
     );
   }
   return { lines: [keyLine, ...signInLines, ...traffic], live, linked };
@@ -145,8 +146,11 @@ export function DeletePrincipalDialog({
   onTurnOff: (() => void) | undefined;
   onDeleted: () => void;
 }) {
+  const numbers = useNumbers();
   const impact = useImpact(principal, requests, range);
   const remove = useDeletePrincipal();
+  const once = useSingleWrite(principal.id);
+  const refresh = useRefreshOnConflict();
   const router = usePluginChain(principal.id, 'router');
   const shape = usePluginChain(principal.id, 'shape');
   const steps =
@@ -166,7 +170,7 @@ export function DeletePrincipalDialog({
             <Skeleton as="span" className="inline-block h-3 w-44" />
           </span>
         ) : stepsKnown ? (
-          `Its routing: ${plural(steps, 'plugin step')}.`
+          `Its routing: ${plural(numbers, steps, 'plugin step')}.`
         ) : (
           'Its routing and plugin steps.'
         ),
@@ -185,20 +189,25 @@ export function DeletePrincipalDialog({
       }
       confirmLabel={`Delete ${principal.name}`}
       pending={remove.isPending}
-      error={remove.error ? saveErrorText(remove.error) : undefined}
+      error={
+        remove.error ? failureText('Not deleted', remove.error) : undefined
+      }
       onCancel={() => {
         remove.reset();
         onCancel();
       }}
       onConfirm={() =>
-        remove.mutate(
-          { id: principal.id, revision: principal.revision },
-          {
-            onSuccess: () => {
-              toast.success(`${principal.name} deleted`);
-              onDeleted();
+        once(() =>
+          remove.mutate(
+            { id: principal.id, revision: principal.revision },
+            {
+              onSuccess: () => {
+                toast.success(`${principal.name} deleted`);
+                onDeleted();
+              },
+              onError: refresh,
             },
-          },
+          ),
         )
       }
     />

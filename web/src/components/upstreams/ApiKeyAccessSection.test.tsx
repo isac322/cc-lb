@@ -1,13 +1,14 @@
 import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   cleanup,
   fireEvent,
-  render,
+  render as renderBare,
   screen,
   waitFor,
   within,
 } from '@testing-library/react';
-import { type ComponentProps, useState } from 'react';
+import { type ComponentProps, type ReactElement, useState } from 'react';
 import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
@@ -35,6 +36,15 @@ import { createSdkTestAgent, createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import { ApiKeyAccessSection as Section } from './ApiKeyAccessSection';
 import { EndpointRow } from './EndpointRow';
+
+const render = (ui: ReactElement) =>
+  renderBare(ui, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={new QueryClient()}>
+        {children}
+      </QueryClientProvider>
+    ),
+  });
 
 vi.mock('@tanstack/react-router', () => import('../../lib/test-utils/router'));
 
@@ -441,6 +451,18 @@ describe('ApiKeyAccessSection rows', () => {
     ).toBeDefined();
   });
 
+  test('Escape closes an unchanged workspace editor', () => {
+    const section = renderAccess(FULL);
+    const edit = () =>
+      within(section).getByRole('button', { name: 'Edit workspace' });
+    fireEvent.click(edit());
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    expect(
+      within(section).queryByRole('button', { name: 'Cancel' }),
+    ).toBeNull();
+    expect(document.activeElement).toBe(edit());
+  });
+
   test('a failed Undo still reports after the editor has closed', async () => {
     const error = vi.spyOn(toast, 'error');
     const mutateAsync = vi
@@ -467,7 +489,9 @@ describe('ApiKeyAccessSection rows', () => {
     // Saved: the editor is gone, the Undo toast remains.
     expect(within(section).queryByLabelText('Workspace ID')).toBeNull();
     fireEvent.click(
-      await screen.findByRole('button', { name: /^Undo: Workspace set to/ }),
+      await screen.findByRole('button', {
+        name: /^Undo: Workspace of API Key Primary set to/,
+      }),
     );
 
     expect(mutateAsync).toHaveBeenCalledWith({
@@ -590,7 +614,7 @@ describe('UI-AC-08 Change workspace from the list', () => {
     );
     expect(
       await screen.findByRole('button', {
-        name: 'Undo: Workspace set to Staging',
+        name: 'Undo: Workspace of API Key Primary set to Staging',
       }),
     ).toBeDefined();
   });
@@ -629,7 +653,9 @@ describe('UI-AC-08 Change workspace from the list', () => {
     fireEvent.click(
       within(section).getByRole('button', { name: 'Save workspace' }),
     );
-    expect(success).toHaveBeenCalledWith('Workspace set to wrkspc_…00aa');
+    expect(success).toHaveBeenCalledWith(
+      'Workspace of API Key Primary set to wrkspc_…00aa',
+    );
   });
 
   test('a refresh under an open editor keeps the opening revision: no silent overwrite', () => {

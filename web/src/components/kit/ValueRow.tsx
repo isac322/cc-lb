@@ -19,6 +19,7 @@ export function ValueRow({
   editor,
   onEdit,
   editLabel,
+  action = 'Edit',
   disabledReason,
   details,
   id,
@@ -33,6 +34,8 @@ export function ValueRow({
   onEdit?: () => void;
   /** Accessible name of Edit, naming its object. Needed with `onEdit`. */
   editLabel?: string;
+  /** What the button says: "Open" when it leads to a drawer. */
+  action?: string;
   disabledReason?: ReactNode;
   details?: ReactNode;
   id?: string;
@@ -52,9 +55,13 @@ export function ValueRow({
   useEffect(() => {
     if (!openedHere.current) return;
     if (editing) {
-      editorRef.current
-        ?.querySelector<HTMLElement>(FIRST_FIELD)
-        ?.focus({ preventScroll: false });
+      const editor = editorRef.current;
+      // An editor may have put focus on a field of its own choice.
+      if (editor && !editor.contains(document.activeElement)) {
+        editor
+          .querySelector<HTMLElement>(FIRST_FIELD)
+          ?.focus({ preventScroll: false });
+      }
     } else {
       openedHere.current = false;
       const active = document.activeElement;
@@ -160,7 +167,10 @@ export function ValueRow({
                     disabledReason != null ? reasonId : undefined
                   }
                   className={cx(
-                    disabledReason != null ? 'control-disabled' : '-mr-3',
+                    // The button's own `max-w-full` would eat half of the margin.
+                    disabledReason != null
+                      ? 'control-disabled'
+                      : '-mr-3 max-w-none!',
                   )}
                   onClick={() => {
                     if (disabledReason != null) return;
@@ -168,7 +178,7 @@ export function ValueRow({
                     onEdit();
                   }}
                 >
-                  Edit
+                  {action}
                 </Button>
               ) : null}
             </div>

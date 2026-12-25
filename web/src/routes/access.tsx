@@ -12,16 +12,13 @@ import {
 import { AccessRelease } from '../components/access/AccessRelease';
 import { AccessRoles } from '../components/access/AccessRoles';
 import { count } from '../components/access/permissions';
+import { useOpenDetail } from '../components/kit/useOpenDetail';
+import { LoadFailure } from '../components/ui/LoadFailure';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
-import {
-  Button,
-  EmptyState,
-  Notice,
-  Skeleton,
-} from '../components/ui/primitives';
+import { Button, EmptyState, Skeleton } from '../components/ui/primitives';
 import { Tabs, tabPanelProps } from '../components/ui/Tabs';
-import { ApiError, isPermissionDenied } from '../lib/api';
+import { isPermissionDenied } from '../lib/api';
 import { type AdminSession, useAuthSessionContext } from '../lib/authSession';
 import { ADMIN, RBAC, rbacQueries, VIEWER } from '../lib/rbac';
 
@@ -54,6 +51,12 @@ function ConsoleAccess({ session }: { session: AdminSession }) {
   const { can } = session;
   const search = Route.useSearch();
   const navigate = useNavigate({ from: '/access' });
+  const openPerson = useOpenDetail(search.person ?? null, (id, options) => {
+    void navigate({
+      search: (before) => ({ ...before, person: id ?? undefined }),
+      ...options,
+    });
+  });
   const readBindings = can(RBAC.bindingsRead);
   const readRoles = can(RBAC.rolesRead);
 
@@ -191,12 +194,17 @@ function ConsoleAccess({ session }: { session: AdminSession }) {
                 session={session}
                 editable={can(RBAC.bindingsWrite)}
                 view={search}
-                onView={(change) =>
-                  navigate({
+                onView={(change) => {
+                  if ('person' in change) {
+                    openPerson(change.person ?? null);
+                    return;
+                  }
+                  void navigate({
                     search: (before) => ({ ...before, ...change }),
-                    replace: !('person' in change),
-                  })
-                }
+                    replace: true,
+                    resetScroll: false,
+                  });
+                }}
               />
             ) : (
               <EmptyState
@@ -266,6 +274,7 @@ function QueryView({
     data: unknown;
     isError: boolean;
     error: unknown;
+    isFetching: boolean;
     refetch: () => unknown;
   };
   loading: ReactNode;
@@ -278,13 +287,13 @@ function QueryView({
   return (
     <div className="flex flex-col gap-4">
       {query.isError ? (
-        <Notice
-          tone="warning"
-          title={`Could not refresh ${what}`}
-          action={<Button onClick={() => query.refetch()}>Retry</Button>}
-        >
-          This is the last list that loaded. It may be out of date.
-        </Notice>
+        <LoadFailure
+          stale
+          what={what}
+          error={query.error}
+          onRetry={query.refetch}
+          retrying={query.isFetching}
+        />
       ) : null}
       {children}
     </div>
@@ -323,17 +332,7 @@ function ReadError({
       </span>
     );
   }
-  return (
-    <Notice
-      tone="danger"
-      title={`Could not load ${what}`}
-      action={<Button onClick={() => retry()}>Retry</Button>}
-    >
-      {error instanceof ApiError
-        ? `cc-lb answered with an error: ${error.message}`
-        : 'cc-lb did not answer. Check that the server is running.'}
-    </Notice>
-  );
+  return <LoadFailure what={what} error={error} onRetry={retry} />;
 }
 
 const LOADING_ROWS = [0, 1, 2, 3, 4, 5];

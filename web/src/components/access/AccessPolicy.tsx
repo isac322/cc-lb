@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
-import { type ReactNode, useId, useState } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { RbacMode } from '../../lib/api';
 import type { AdminSession } from '../../lib/authSession';
@@ -16,7 +16,8 @@ import {
   type RbacUpdate,
 } from '../../lib/rbac';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
-import { ImpactDialog } from '../kit/ImpactDialog';
+import { ImpactList } from '../kit/ImpactDialog';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { Button, cx, Modal, Notice, Skeleton } from '../ui/primitives';
 import { Select } from '../ui/Select';
 import {
@@ -285,6 +286,35 @@ function PolicyDialog({
     });
 
   const change = mayChange(session, mode);
+  const review = asking
+    ? reviewOf({
+        from: mode,
+        to: nextMode,
+        newRoleName: roleChanged
+          ? target
+            ? nameOf(target.id)
+            : null
+          : undefined,
+        risk,
+        actors,
+      })
+    : null;
+  const leaveReview = () => {
+    write.reset();
+    setReviewing(false);
+  };
+  useOverlayHistory(true, () => {
+    if (!write.isPending) guard.guardClose(onClose);
+  });
+  // The pressed button goes away with its step.
+  const backRef = useRef<HTMLButtonElement>(null);
+  const saveRef = useRef<HTMLButtonElement>(null);
+  const wasAsking = useRef(asking);
+  useEffect(() => {
+    if (wasAsking.current === asking) return;
+    wasAsking.current = asking;
+    (asking ? backRef : saveRef).current?.focus();
+  }, [asking]);
   return (
     <>
       <Modal
@@ -293,20 +323,42 @@ function PolicyDialog({
           if (!open && !write.isPending) guard.guardClose(onClose);
         }}
         preventDismiss={write.isPending}
-        title={canEdit ? 'Change access policy' : 'Access policy'}
+        title={
+          review
+            ? `${review.action}?`
+            : canEdit
+              ? 'Change access policy'
+              : 'Access policy'
+        }
+        scrollResetKey={asking ? 1 : 0}
         footer={
-          canEdit ? (
+          review ? (
             <>
               <Button
+                ref={backRef}
                 disabled={write.isPending}
-                onClick={() => guard.guardClose(onClose)}
+                onClick={leaveReview}
               >
+                Back
+              </Button>
+              <Button
+                variant={review.risky ? 'danger-solid' : 'primary'}
+                loading={write.isPending}
+                onClick={save}
+              >
+                {review.action}
+              </Button>
+            </>
+          ) : canEdit ? (
+            <>
+              <Button disabled={write.isPending} onClick={onClose}>
                 Cancel
               </Button>
               <Button
+                ref={saveRef}
                 variant="primary"
                 disabled={!dirty || conflict}
-                loading={write.isPending && !reviewing}
+                loading={write.isPending}
                 onClick={() => {
                   write.reset();
                   if (modeChanged || risk?.hasRisk) setReviewing(true);
@@ -321,168 +373,165 @@ function PolicyDialog({
           )
         }
       >
-        <div className="flex flex-col gap-6">
-          <div>
-            <h3 id={`${roleLabelId}-mode`} className="text-label text-text">
-              Permission checks
-            </h3>
-            <RadioGroup
-              value={nextMode}
-              aria-labelledby={`${roleLabelId}-mode`}
-              onValueChange={(next) => {
-                const picked = MODES.find((option) => option === next);
-                if (picked) edit({ mode: picked });
-              }}
-              className="mt-1.5 flex flex-col divide-y divide-border-row border-y border-border-row"
-            >
-              {MODES.map((option) => {
-                const current = option === mode;
-                const reason = current ? null : change(option);
-                return (
-                  <label
-                    key={option}
-                    className={cx(
-                      'flex items-start gap-3 py-3',
-                      reason ? 'cursor-not-allowed' : 'cursor-pointer',
-                    )}
-                  >
-                    <Radio
-                      value={option}
-                      disabled={reason !== null || write.isPending}
-                      className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg transition-colors data-[checked]:border-accent data-[disabled]:border-dashed focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        {review ? (
+          <div className="flex flex-col gap-5">
+            <ImpactList heading="What happens" items={review.stops} />
+            {review.permissions}
+            {write.error ? (
+              <Notice tone="danger" title="Not saved">
+                {accessErrorMessage(write.error)}
+              </Notice>
+            ) : null}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-6">
+            <div>
+              <h3 id={`${roleLabelId}-mode`} className="text-label text-text">
+                Permission checks
+              </h3>
+              <RadioGroup
+                value={nextMode}
+                aria-labelledby={`${roleLabelId}-mode`}
+                onValueChange={(next) => {
+                  const picked = MODES.find((option) => option === next);
+                  if (picked) edit({ mode: picked });
+                }}
+                className="mt-1.5 flex flex-col divide-y divide-border-row border-y border-border-row"
+              >
+                {MODES.map((option) => {
+                  const current = option === mode;
+                  const reason = current ? null : change(option);
+                  return (
+                    <label
+                      key={option}
+                      className={cx(
+                        'flex items-start gap-3 py-3',
+                        reason ? 'cursor-not-allowed' : 'cursor-pointer',
+                      )}
                     >
-                      <RadioIndicator className="size-2 rounded-full bg-accent" />
-                    </Radio>
-                    <span className="min-w-0">
-                      <span className="flex flex-wrap items-baseline gap-x-2">
-                        <span className="text-body font-medium text-text">
-                          {MODE_LABEL[option]}
+                      <Radio
+                        value={option}
+                        disabled={reason !== null || write.isPending}
+                        className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg transition-colors data-[checked]:border-accent data-[disabled]:border-dashed focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                      >
+                        <RadioIndicator className="size-2 rounded-full bg-accent" />
+                      </Radio>
+                      <span className="min-w-0">
+                        <span className="flex flex-wrap items-baseline gap-x-2">
+                          <span className="text-body font-medium text-text">
+                            {MODE_LABEL[option]}
+                          </span>
+                          {current ? (
+                            <span className="text-body-sm text-text-faint">
+                              Current
+                            </span>
+                          ) : null}
                         </span>
-                        {current ? (
-                          <span className="text-body-sm text-text-faint">
-                            Current
+                        <span className="mt-0.5 block text-body-sm text-text-muted">
+                          {MODE_HELP[option]}
+                        </span>
+                        {reason ? (
+                          <span className="mt-1 block text-body-sm text-text-faint">
+                            {reason}
                           </span>
                         ) : null}
                       </span>
-                      <span className="mt-0.5 block text-body-sm text-text-muted">
-                        {MODE_HELP[option]}
-                      </span>
-                      {reason ? (
-                        <span className="mt-1 block text-body-sm text-text-faint">
-                          {reason}
-                        </span>
-                      ) : null}
-                    </span>
-                  </label>
-                );
-              })}
-            </RadioGroup>
-          </div>
-
-          {settings ? (
-            <div>
-              <h3 id={roleLabelId} className="text-label text-text">
-                Role for new people
-              </h3>
-              <Select
-                aria-labelledby={roleLabelId}
-                aria-describedby={roleHelpId}
-                className="mt-1.5"
-                allLabel="No role"
-                value={nextRoleId}
-                options={
-                  currentRoleId &&
-                  !options.some((o) => o.value === currentRoleId)
-                    ? [
-                        ...options,
-                        { value: currentRoleId, label: nameOf(currentRoleId) },
-                      ]
-                    : options
-                }
-                disabled={roleReason !== null || write.isPending}
-                onChange={(roleId) => edit({ roleId })}
-              />
-              <p
-                id={roleHelpId}
-                className="mt-1.5 text-body-sm text-text-faint"
-              >
-                {roleReason ??
-                  'Given at the first sign-in. People already here keep their roles.'}
-              </p>
+                    </label>
+                  );
+                })}
+              </RadioGroup>
             </div>
-          ) : null}
 
-          {conflict ? (
-            <EditConflict
-              title="The policy changed while you were editing"
-              onKeep={() => {
-                setReviewing(false);
-                write.reset();
-                setDraft({ ...draft, etag });
-              }}
-              onDiscard={() => {
-                setReviewing(false);
-                write.reset();
-                setDraft(null);
-              }}
-            >
-              It is now: {MODE_SENTENCE[mode]}{' '}
-              {settings ? describeDefault(settings, roles, starred).text : null}
-            </EditConflict>
-          ) : null}
-          {write.error && !asking ? (
-            <Notice tone="danger" title="Not saved">
-              {accessErrorMessage(write.error)}
-            </Notice>
-          ) : null}
-        </div>
+            {settings ? (
+              <div>
+                <h3 id={roleLabelId} className="text-label text-text">
+                  Role for new people
+                </h3>
+                <Select
+                  aria-labelledby={roleLabelId}
+                  aria-describedby={roleHelpId}
+                  className="mt-1.5"
+                  allLabel="No role"
+                  value={nextRoleId}
+                  options={
+                    currentRoleId &&
+                    !options.some((o) => o.value === currentRoleId)
+                      ? [
+                          ...options,
+                          {
+                            value: currentRoleId,
+                            label: nameOf(currentRoleId),
+                          },
+                        ]
+                      : options
+                  }
+                  disabled={roleReason !== null || write.isPending}
+                  onChange={(roleId) => edit({ roleId })}
+                />
+                <p
+                  id={roleHelpId}
+                  className="mt-1.5 text-body-sm text-text-faint"
+                >
+                  {roleReason ??
+                    'Given at the first sign-in. People already here keep their roles.'}
+                </p>
+              </div>
+            ) : null}
+
+            {conflict ? (
+              <EditConflict
+                title="The policy changed while you were editing"
+                onKeep={() => {
+                  setReviewing(false);
+                  write.reset();
+                  setDraft({ ...draft, etag });
+                }}
+                onDiscard={() => {
+                  setReviewing(false);
+                  write.reset();
+                  setDraft(null);
+                }}
+              >
+                It is now: {MODE_SENTENCE[mode]}{' '}
+                {settings
+                  ? describeDefault(settings, roles, starred).text
+                  : null}
+              </EditConflict>
+            ) : null}
+            {write.error ? (
+              <Notice tone="danger" title="Not saved">
+                {accessErrorMessage(write.error)}
+              </Notice>
+            ) : null}
+          </div>
+        )}
       </Modal>
-      <PolicyReview
-        open={asking}
-        from={mode}
-        to={nextMode}
-        newRoleName={
-          roleChanged ? (target ? nameOf(target.id) : null) : undefined
-        }
-        risk={risk}
-        actors={actors}
-        pending={write.isPending}
-        error={write.error ? accessErrorMessage(write.error) : undefined}
-        onCancel={() => {
-          write.reset();
-          setReviewing(false);
-        }}
-        onConfirm={save}
-      />
       <DirtyGuardDialog guard={guard} subject="the access policy" />
     </>
   );
 }
 
-function PolicyReview({
-  open,
+/** What the chosen policy changes, to be read before it is saved. */
+function reviewOf({
   from,
   to,
   newRoleName,
   risk,
   actors,
-  pending,
-  error,
-  onCancel,
-  onConfirm,
 }: {
-  open: boolean;
   from: RbacMode;
   to: RbacMode;
   /** Undefined when the role for new people stays the same. */
   newRoleName: string | null | undefined;
   risk: DefaultRoleRisk | null;
   actors: readonly ActorAssignment[] | undefined;
-  pending: boolean;
-  error: string | undefined;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
+}): {
+  /** Names the action: the title asks it and the button does it. */
+  action: string;
+  stops: ReactNode[];
+  risky: boolean;
+  permissions: ReactNode;
+} {
   const signedIn = actors?.filter(canSignIn);
   const withoutRole = signedIn?.filter(({ bindings }) => bindings.length === 0);
   const loosens = MODE_RANK[to] < MODE_RANK[from];
@@ -528,40 +577,31 @@ function PolicyReview({
           ? 'Switch to Shadow'
           : 'Turn off permission checks';
   const risky = risk ? [...risk.accessManagement, ...risk.starred] : [];
-  return (
-    <ImpactDialog
-      open={open}
-      title={`${action}?`}
-      stops={stops}
-      confirmLabel={action}
-      tone={
-        loosens || risk?.accessManagement.length || risk?.starred.length
-          ? 'danger'
-          : 'neutral'
-      }
-      pending={pending}
-      error={error}
-      onCancel={onCancel}
-      onConfirm={onConfirm}
-    >
-      {risky.length > 0 ? (
-        <PermissionChange
-          title={`High-risk permissions in ${newRoleName}`}
-          permissions={risky}
-        />
-      ) : null}
-      {risk?.otherWrite.length ? (
-        <PermissionChange
-          title={
-            risky.length > 0
-              ? 'Other changes it allows'
-              : `Changes that ${newRoleName} allows`
-          }
-          permissions={risk.otherWrite}
-        />
-      ) : null}
-    </ImpactDialog>
-  );
+  return {
+    action,
+    stops,
+    risky: loosens || risky.length > 0,
+    permissions: (
+      <>
+        {risky.length > 0 ? (
+          <PermissionChange
+            title={`High-risk permissions in ${newRoleName}`}
+            permissions={risky}
+          />
+        ) : null}
+        {risk?.otherWrite.length ? (
+          <PermissionChange
+            title={
+              risky.length > 0
+                ? 'Other changes it allows'
+                : `Changes that ${newRoleName} allows`
+            }
+            permissions={risk.otherWrite}
+          />
+        ) : null}
+      </>
+    ),
+  };
 }
 
 /** Keeps the sentence's line while the role for new people loads. */

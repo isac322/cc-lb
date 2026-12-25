@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { HistoryData } from '../../lib/hooks/useLimitHistory';
-import { Button, cx, Notice } from '../ui/primitives';
+import { LoadFailure } from '../ui/LoadFailure';
+import { cx } from '../ui/primitives';
 import { type LimitRowData, LimitRows, LimitRowsSkeleton } from './LimitRows';
 import { QuotaChart, QuotaChartSkeleton } from './QuotaChart';
 
@@ -70,10 +71,10 @@ export function QuotaPanel({
             </div>
           ) : failed ? (
             failureShown ? null : (
-              <Notice
-                tone="danger"
-                title="Could not load usage"
-                action={<Button onClick={history.refetch}>Retry</Button>}
+              <LoadFailure
+                what="usage"
+                error={history.error}
+                onRetry={history.refetch}
               />
             )
           ) : (

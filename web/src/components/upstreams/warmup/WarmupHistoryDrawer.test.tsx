@@ -144,7 +144,7 @@ describe('WarmupHistoryDrawer runs', () => {
     ).toBeNull();
   });
 
-  test('counts both kinds of failure together', () => {
+  test('counts each kind of result as its filter does', () => {
     setAttemptsQuery([
       makeAttempt({ id: 'ok-1' }),
       makeAttempt({ id: 'ok-2' }),
@@ -166,7 +166,7 @@ describe('WarmupHistoryDrawer runs', () => {
     ]);
     renderDrawer();
     expect(screen.getByText('5 runs').parentElement?.textContent).toBe(
-      '5 runs in the last 24 hours: 2 worked, 2 failed, 1 skipped.',
+      '5 runs in the last 24 hours: 2 worked, 1 will retry, 1 failed, 1 skipped.',
     );
   });
 });
@@ -368,6 +368,15 @@ describe('WarmupHistoryDrawer ranges', () => {
     );
   });
 
+  test('a result filter names what it counts', () => {
+    setAttemptsQuery([]);
+    renderDrawer();
+    fireEvent.click(screen.getByRole('radio', { name: 'Failed' }));
+    expect(screen.getByText('No failed runs').parentElement?.textContent).toBe(
+      'No failed runs in the last 24 hours.',
+    );
+  });
+
   test('keeps the existing empty state for a range with no attempts', () => {
     setAttemptsQuery([]);
     renderDrawer();
@@ -375,6 +384,6 @@ describe('WarmupHistoryDrawer ranges', () => {
     fireEvent.click(screen.getByRole('radio', { name: '7d' }));
 
     expect(screen.getByText('No warm-up ran in this range')).toBeTruthy();
-    expect(screen.getByText('0 runs')).toBeTruthy();
+    expect(screen.getByText('No runs')).toBeTruthy();
   });
 });

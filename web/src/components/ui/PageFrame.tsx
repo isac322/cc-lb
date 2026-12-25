@@ -1,11 +1,13 @@
 import { Link } from '@tanstack/react-router';
-import { ArrowUpRight } from 'lucide-react';
 import {
+  type ComponentProps,
   createContext,
   type ReactNode,
   type RefCallback,
   useCallback,
+  useContext,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { cx, PageHeader } from './primitives';
@@ -15,6 +17,7 @@ import {
   Tabs,
   tabPanelProps,
 } from './Tabs';
+import { pageThroughRows, useConsolePanes } from './useConsolePane';
 
 export interface FrameTrailingLink {
   to: string;
@@ -114,7 +117,6 @@ export function DocumentFrame<T extends string = string>(
             ) : (
               <span>{link.label}</span>
             )}
-            <ArrowUpRight className="size-4" aria-hidden="true" />
           </Link>
         ) : null}
         {actions}
@@ -165,17 +167,47 @@ export function DocumentFrame<T extends string = string>(
   );
 }
 
+/** Whether only the rows of the surrounding console page scroll. */
+const ConsolePanesContext = createContext(false);
+
 /**
- * The rows of a console page, as a direct child of the `fill` inspector. The
- * 12px side room holds the mark of the open row.
+ * The rows of a console page. The 12px side room holds the mark of the open
+ * row.
  */
-export const CONSOLE_PANE_CLASS =
-  '-mx-3 min-w-0 px-3 tall:min-h-0 tall:flex-1 tall:overflow-y-auto tall:[--shell-bottom:0px] tall:[--shell-top:0px]';
+export function ConsolePane({
+  label,
+  ref,
+  children,
+  onKeyDown,
+  ...rest
+}: Omit<ComponentProps<'section'>, 'className' | 'aria-label' | 'tabIndex'> & {
+  /** Names the scrolling region, e.g. "Requests". */
+  label: string;
+}) {
+  const panes = useContext(ConsolePanesContext);
+  return (
+    <section
+      {...rest}
+      ref={ref}
+      aria-label={label}
+      tabIndex={panes ? 0 : -1}
+      data-console-pane=""
+      data-scroll-restoration-id="console-rows"
+      onKeyDown={(event) => {
+        onKeyDown?.(event);
+        pageThroughRows(event);
+      }}
+      className="-mx-3 min-w-0 rounded-xs px-3 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent in-data-panes:min-h-0 in-data-panes:flex-1 in-data-panes:overflow-y-auto in-data-panes:[--shell-bottom:0px] in-data-panes:[--shell-top:0px]"
+    >
+      {children}
+    </section>
+  );
+}
 
 /**
  * Closed page frame for a stream (`/logs`, `/audit`): 12px between toolbar and
- * feed. In a tall window it fills the screen and only `CONSOLE_PANE_CLASS`
- * scrolls; in a low one the page does.
+ * feed. While the rows keep a useful height the frame fills the screen and only
+ * `ConsolePane` scrolls; otherwise the page does. Never both.
  */
 export function ConsoleFrame({
   title,
@@ -190,19 +222,30 @@ export function ConsoleFrame({
   children: ReactNode;
   'data-testid'?: string;
 }) {
+  const frameRef = useRef<HTMLDivElement>(null);
+  const roomRef = useRef<HTMLDivElement>(null);
+  const panes = useConsolePanes(frameRef, roomRef);
   return (
-    <div
-      data-frame="console"
-      data-scroll-policy="panes-when-tall"
-      data-testid={testId}
-      className={cx(
-        'flex min-h-0 flex-col gap-3 pt-4 pb-4 tall:h-shell md:pt-6 lg:pt-7',
-        FRAME_CLASS,
-      )}
-    >
-      <PageHeader title={title} description={subtitle} actions={actions} />
-      {children}
-    </div>
+    <ConsolePanesContext.Provider value={panes}>
+      <div
+        ref={frameRef}
+        data-frame="console"
+        data-scroll-policy="panes-when-roomy"
+        data-testid={testId}
+        className={cx(
+          'flex min-h-0 flex-col gap-3 pt-4 pb-4 data-panes:h-shell md:pt-6 lg:pt-7',
+          FRAME_CLASS,
+        )}
+      >
+        <PageHeader title={title} description={subtitle} actions={actions} />
+        {children}
+        <div
+          ref={roomRef}
+          aria-hidden="true"
+          className="pointer-events-none invisible fixed top-0 left-0 h-shell w-0"
+        />
+      </div>
+    </ConsolePanesContext.Provider>
   );
 }
 

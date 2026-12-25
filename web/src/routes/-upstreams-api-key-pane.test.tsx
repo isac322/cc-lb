@@ -330,8 +330,12 @@ describe('Vertex AI', () => {
           name: 'Edit fallback locations',
         }),
       );
-      const dialog = await screen.findByRole('dialog');
-      expect(within(dialog).getByLabelText('Fallback locations')).toBeDefined();
+      // In place, with the cursor in the field whose Edit was pressed.
+      const field = await within(connection).findByRole('textbox', {
+        name: /^Fallback locations/,
+      });
+      expect(document.activeElement).toBe(field);
+      expect(screen.queryByRole('dialog')).toBeNull();
     },
   );
 

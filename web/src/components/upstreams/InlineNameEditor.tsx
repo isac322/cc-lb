@@ -4,10 +4,16 @@ import { type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ApiError } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
-import { isStaleRevision, serverSentence } from '../../lib/errors';
+import {
+  isStaleRevision,
+  reportFailure,
+  serverSentence,
+} from '../../lib/errors';
 import { type Upstream, useUpdateUpstream } from '../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
+import { undoToast } from '../kit/undoToast';
 import { cx, Spinner } from '../ui/primitives';
+import { useUndoRevision } from './undoRevision';
 
 type Props = {
   upstream: Upstream;
@@ -34,9 +40,12 @@ export function InlineNameEditor({ upstream, className }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const returnFocusRef = useRef(false);
+  // The ref stops a second save in the same event; the state feeds the guard.
   const saveStartedRef = useRef(false);
+  const [saving, setSaving] = useState(false);
   const mountedRef = useRef(true);
   const updateUpstream = useUpdateUpstream({ inlineError: true });
+  const undoRevision = useUndoRevision();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -60,10 +69,13 @@ export function InlineNameEditor({ upstream, className }: Props) {
     setIsEditing(false);
   };
 
-  // A name still being typed is saved on blur; a refused one would be lost.
+  const typed = name.trim();
+  // Leaving without a blur (Back, a shortcut) would drop a typed name; a save
+  // on its way reports its own outcome.
   const guard = useDirtyGuard({
-    dirty: isEditing && failure !== undefined,
+    dirty: isEditing && !saving && typed !== '' && typed !== upstream.name,
     onDiscard: stopEditing,
+    searchKeys: ['selectedId', 'view'],
   });
 
   useEffect(() => {
@@ -73,15 +85,32 @@ export function InlineNameEditor({ upstream, className }: Props) {
   }, [upstream.name, isEditing]);
 
   const save = async (newName: string) => {
+    const previous = upstream.name;
     try {
-      await updateUpstream.mutateAsync({
+      const saved = await updateUpstream.mutateAsync({
         id: upstream.id,
         body: { name: newName },
         spec_revision: upstream.spec_revision,
       });
-      toast.success('Name updated');
+      undoToast({
+        key: `upstream:${upstream.id}:name`,
+        message: `Renamed ${previous} to ${newName}`,
+        onUndo: () => {
+          updateUpstream
+            .mutateAsync({
+              id: upstream.id,
+              body: { name: previous },
+              spec_revision: undoRevision(saved, (now) => now.name === newName),
+            })
+            .catch((error: unknown) =>
+              reportFailure(`${newName} was not renamed back`, error),
+            );
+        },
+      });
+      setSaving(false);
       stopEditing();
     } catch (error) {
+      setSaving(false);
       const problem = renameProblem(error);
       // Opening another upstream saves on blur and removes this field.
       if (!mountedRef.current) {
@@ -100,23 +129,21 @@ export function InlineNameEditor({ upstream, className }: Props) {
 
   const handleSave = () => {
     if (saveStartedRef.current) return;
-
-    const trimmedNewName = name.trim();
     saveStartedRef.current = true;
-
-    if (!trimmedNewName || trimmedNewName === upstream.name) {
+    if (!typed || typed === upstream.name) {
       stopEditing();
       setName(upstream.name);
       return;
     }
-
     setFailure(undefined);
-    void save(trimmedNewName);
+    setSaving(true);
+    void save(typed);
   };
 
-  // Leaving the field must not send the refused name again.
+  // Leaving the field must not send the refused name again, nor answer the
+  // question about unsaved changes that just took the focus.
   const handleBlur = () => {
-    if (name.trim() !== failure?.name) handleSave();
+    if (!guard.asking && typed !== failure?.name) handleSave();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -125,9 +152,15 @@ export function InlineNameEditor({ upstream, className }: Props) {
       handleSave();
     } else if (e.key === 'Escape') {
       e.preventDefault();
-      saveStartedRef.current = true;
-      setName(upstream.name);
-      stopEditing();
+      // A running save cannot be taken back; it reports its outcome.
+      if (saving) return;
+      guard.guardClose(() => {
+        saveStartedRef.current = true;
+        setName(upstream.name);
+        stopEditing();
+        // Discarding has already put the name back; the question had focus.
+        buttonRef.current?.focus({ preventScroll: true });
+      });
     }
   };
 

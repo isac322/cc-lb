@@ -21,7 +21,7 @@ import { PluginDetail } from './PluginDetail';
 
 vi.mock('@tanstack/react-router', async () => ({
   ...(await vi.importActual<object>('@tanstack/react-router')),
-  Link: (await import('../../lib/test-utils/router')).Link,
+  ...(await import('../../lib/test-utils/router')),
 }));
 
 const clients: QueryClient[] = [];
@@ -74,6 +74,7 @@ function usageResponse(rows = references): Response {
 
 let writes: { url: string; method: string; headers: Headers; body: unknown }[];
 let write: () => Promise<Response>;
+let upstreams: object[];
 
 function stubApi(referenceRequest: () => Promise<Response>) {
   vi.stubGlobal(
@@ -91,6 +92,7 @@ function stubApi(referenceRequest: () => Promise<Response>) {
         return write();
       }
       if (url === `${REGISTRY}/references`) return referenceRequest();
+      if (url === '/admin/v1/upstreams') return json({ upstreams });
       if (url.startsWith('/admin/v1/plugins/default-chains?')) {
         return json({ entries: [] });
       }
@@ -147,6 +149,7 @@ async function openDeleteDialog() {
 
 beforeEach(() => {
   writes = [];
+  upstreams = [];
   write = async () => json({});
 });
 
@@ -202,7 +205,7 @@ test('a failed usage refresh keeps the last list and retries once', async () => 
   await act(async () => {
     await client.refetchQueries({ queryKey: qk.pluginReferences(plugin.id) });
   });
-  await screen.findByText('Could not refresh this list');
+  await screen.findByText('Could not refresh where it is used');
   expect(user()).not.toBeNull();
 
   const retry = () => screen.getByRole('button', { name: 'Retry' });
@@ -215,7 +218,7 @@ test('a failed usage refresh keeps the last list and retries once', async () => 
   // The library's count is older than this answer: nothing uses it now.
   await act(async () => recovery.resolve(usageResponse([])));
   expect(await screen.findByText(UNUSED)).toBeDefined();
-  expect(screen.queryByText('Could not refresh this list')).toBeNull();
+  expect(screen.queryByText('Could not refresh where it is used')).toBeNull();
   expect(user()).toBeNull();
 });
 
@@ -253,6 +256,42 @@ test('Add to defaults appends the plugin', async () => {
     url: '/admin/v1/plugins/default-chains',
     body: { slot: 'router', wasm_registry_id: 'plugin-1', position: 'last' },
   });
+});
+
+test('a double click adds it to the defaults once', async () => {
+  stubApi(async () => usageResponse());
+  renderDetail();
+  const add = await screen.findByRole('button', { name: 'Add to defaults' });
+  act(() => {
+    add.click();
+    add.click();
+  });
+  await waitFor(() => expect(writes).toHaveLength(1));
+  await act(async () => {});
+  expect(writes).toHaveLength(1);
+});
+
+test('offers for warm-up only upstreams that the plugin can serve', async () => {
+  upstreams = [
+    { id: 'u-claude', name: 'claude-max', kind: 'anthropic_oauth' },
+    { id: 'u-codex', name: 'codex-team', kind: 'openai_oauth' },
+  ];
+  stubApi(async () => usageResponse([]));
+  renderDetail({
+    supported_slots: ['shape'],
+    hook_metadata: {
+      shape_openai: { wire_version: 2, description: '', usage: '' },
+    },
+  } as Partial<PluginEntry>);
+  await createSdkUser().click(
+    await screen.findByRole('button', { name: 'Choose an upstream' }),
+  );
+  const menu = await screen.findByRole('menu');
+  expect(
+    within(menu)
+      .getAllByRole('menuitem')
+      .map((item) => item.textContent),
+  ).toEqual(['codex-team']);
 });
 
 test('the label draft survives a failed save and cannot be sent twice', async () => {
@@ -326,15 +365,48 @@ test('delete waits for the list of uses, then removes exactly those', async () =
 
 test('a failed delete stays open with the reason', async () => {
   stubApi(async () => usageResponse());
-  write = async () => json({ message: 'The plugin changed' }, 409);
+  write = async () => json({ message: 'The database is busy' }, 503);
   const { onBack } = renderDetail();
   const dialog = await openDeleteDialog();
   await within(dialog).findByText(/loses this router filter/);
   fireEvent.click(
     within(dialog).getByRole('button', { name: 'Delete First plugin' }),
   );
-  expect(await within(dialog).findByText('The plugin changed')).toBeDefined();
+  expect(await within(dialog).findByText('The database is busy')).toBeDefined();
   expect(onBack).not.toHaveBeenCalled();
+});
+
+test('when the uses changed meanwhile, delete lists them again and then works', async () => {
+  let changed = false;
+  stubApi(async () =>
+    changed
+      ? json({
+          registry: { ...plugin, revision: 4 },
+          refcount: 1,
+          reference_fingerprint: 'references-v2',
+          references: [{ ...references[0], principal_name: 'Other principal' }],
+        })
+      : usageResponse(),
+  );
+  write = async () => json({ error: 'references_changed' }, 409);
+  const { onBack } = renderDetail();
+  const dialog = await openDeleteDialog();
+  await within(dialog).findByText(/^Production principal loses/);
+  changed = true;
+  const confirm = within(dialog).getByRole('button', {
+    name: 'Delete First plugin',
+  });
+  fireEvent.click(confirm);
+  await within(dialog).findByText('Its uses changed. Check the list.');
+  await within(dialog).findByText(/^Other principal loses/);
+  expect(within(dialog).queryByText(/references_changed/)).toBeNull();
+
+  write = async () => json({});
+  fireEvent.click(confirm);
+  await waitFor(() => expect(onBack).toHaveBeenCalledTimes(1));
+  expect(writes[1]?.headers.get('X-Reference-Fingerprint')).toBe(
+    'references-v2',
+  );
 });
 
 test('a plugin whose uses cannot be read is not deletable until they are', async () => {

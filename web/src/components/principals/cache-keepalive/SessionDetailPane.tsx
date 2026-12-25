@@ -1,17 +1,18 @@
 import { ArrowLeft, Check, Copy } from 'lucide-react';
-import type { ReactNode, Ref } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import { ApiError } from '../../../lib/api';
 import type {
   CacheKeepaliveHorizon,
   CacheKeepaliveRow,
   CacheKeepaliveTurn,
 } from '../../../lib/cacheKeepaliveApi';
-import { useTimezone } from '../../../lib/locale';
 import { useNumbers } from '../../../lib/numbers';
 import { useCacheKeepaliveSessionDetail } from '../../../lib/queries';
 import { useCopyButton } from '../../../lib/useCopyButton';
+import { LoadFailure } from '../../ui/LoadFailure';
 import {
   Button,
+  cx,
   IconButton,
   Notice,
   Skeleton,
@@ -25,7 +26,12 @@ import {
   TableHeadCell,
   TableRow,
 } from '../../ui/Table';
-import { fmtUsdSigned, savedBreakdown, savedHeadline } from './money';
+import {
+  fmtUsdPlain,
+  fmtUsdSigned,
+  savedBreakdown,
+  savedHeadline,
+} from './money';
 import { sessionReason, sessionStateDisplay } from './sessionStateDisplay';
 import {
   followUpLabel,
@@ -44,10 +50,11 @@ interface Props {
   rowFingerprint?: string | null;
   rowLifecycle?: Pick<CacheKeepaliveRow, 'generation' | 'state' | 'is_active'>;
   onClose: () => void;
-  /** Receives focus when the detail replaces the list. */
-  titleRef?: Ref<HTMLHeadingElement>;
+  /** The detail replaced the list: its title takes focus once it is there. */
+  takeFocus?: boolean;
 }
 
+/** The way back where the detail replaced the list; not beside it. */
 export function BackToSessions({
   onClick,
   className,
@@ -58,7 +65,7 @@ export function BackToSessions({
   return (
     <Button
       variant="ghost"
-      className={className}
+      className={cx('md:hidden', className)}
       iconLeft={<ArrowLeft aria-hidden="true" strokeWidth={1.75} />}
       onClick={onClick}
     >
@@ -79,12 +86,11 @@ const renewed = (turn: CacheKeepaliveTurn) => turn.renewals > 0;
 function RenewalTable({
   label,
   turns,
-  timeZone,
 }: {
   label: string;
   turns: CacheKeepaliveTurn[];
-  timeZone: string;
 }) {
+  const numbers = useNumbers();
   const ordered = [...turns].sort((a, b) => a.time_ms - b.time_ms);
   return (
     <div className="min-w-0 tabular-nums">
@@ -113,11 +119,11 @@ function RenewalTable({
               </TableCell>
               <TableCell>
                 <time dateTime={new Date(turn.time_ms).toISOString()}>
-                  {railTime(turn.time_ms, timeZone, ordered[0]?.time_ms)}
+                  {railTime(turn.time_ms, numbers, ordered[0]?.time_ms)}
                 </time>
               </TableCell>
               <TableCell>{followUpLabel(turn)}</TableCell>
-              <TableCell numeric>{fmtUsdSigned(turn.pnl)}</TableCell>
+              <TableCell numeric>{fmtUsdSigned(turn.pnl, numbers)}</TableCell>
             </TableRow>
           ))}
         </tbody>
@@ -133,8 +139,9 @@ export function SessionDetailPane({
   rowFingerprint,
   rowLifecycle,
   onClose,
-  titleRef,
+  takeFocus = false,
 }: Props) {
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const query = useCacheKeepaliveSessionDetail(
     principalId,
     sessionId,
@@ -142,9 +149,12 @@ export function SessionDetailPane({
     rowFingerprint,
     rowLifecycle,
   );
-  const { effective: timeZone } = useTimezone();
   const numbers = useNumbers();
   const { copied, copy } = useCopyButton();
+  const loaded = query.data !== undefined;
+  useEffect(() => {
+    if (takeFocus && loaded) titleRef.current?.focus();
+  }, [takeFocus, loaded]);
 
   if (query.isLoading) {
     return (
@@ -157,7 +167,7 @@ export function SessionDetailPane({
         <span className="sr-only" role="status">
           Loading session detail
         </span>
-        <BackToSessions onClick={onClose} className="mb-2 -ml-3 md:hidden" />
+        <BackToSessions onClick={onClose} className="mb-2 -ml-3" />
         <Skeleton className="h-5 w-64 max-w-full" />
         <Skeleton className="mt-3 h-4 w-48" />
         <Skeleton className="mt-2 h-4 w-72 max-w-full" />
@@ -184,24 +194,28 @@ export function SessionDetailPane({
         aria-label="Session detail"
         aria-busy="false"
       >
-        <div role="alert">
-          <p className="text-title-card text-text">
-            {gone
-              ? 'This session is no longer available'
-              : 'Could not load the session'}
-          </p>
-          <p className="mt-1 text-body text-text-muted">
-            {gone
-              ? 'Its record was removed.'
-              : (query.error?.message ?? 'The server sent no session.')}
-          </p>
-        </div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <Button onClick={() => query.refetch()}>
-            {gone ? 'Check again' : 'Retry'}
-          </Button>
-          <BackToSessions onClick={onClose} />
-        </div>
+        <BackToSessions onClick={onClose} className="mb-2 -ml-3" />
+        {gone ? (
+          <>
+            <div role="alert">
+              <p className="text-title-card text-text">
+                This session is no longer available
+              </p>
+              <p className="mt-1 text-body text-text-muted">
+                Its record was removed.
+              </p>
+            </div>
+            <Button className="mt-3" onClick={() => query.refetch()}>
+              Check again
+            </Button>
+          </>
+        ) : (
+          <LoadFailure
+            what="the session"
+            error={query.error}
+            onRetry={query.refetch}
+          />
+        )}
       </section>
     );
   }
@@ -280,7 +294,7 @@ export function SessionDetailPane({
       aria-label="Session detail"
       aria-busy="false"
     >
-      <BackToSessions onClick={onClose} className="mb-2 -ml-3 md:hidden" />
+      <BackToSessions onClick={onClose} className="mb-2 -ml-3" />
       <header className="tabular-nums">
         <div className="flex items-start justify-between gap-2">
           <h3
@@ -288,7 +302,7 @@ export function SessionDetailPane({
             tabIndex={-1}
             className="min-w-0 rounded-xs text-title-section text-text [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
           >
-            {savedHeadline(session.net_pnl, numbers)}
+            {savedHeadline(session.net_pnl, numbers, fmtUsdPlain)}
           </h3>
           <span className="flex min-h-6 shrink-0 items-center">
             <StatusBadge
@@ -298,7 +312,12 @@ export function SessionDetailPane({
           </span>
         </div>
         <p className="mt-0.5 max-w-[65ch] text-body text-text-muted">
-          {savedBreakdown(session.total_avoided, session.total_spent, numbers)}
+          {savedBreakdown(
+            session.total_avoided,
+            session.total_spent,
+            numbers,
+            fmtUsdPlain,
+          )}
         </p>
         <p className="mt-2 text-body-sm text-text-muted">
           Last request <RelativeTime ts={session.last_message_at_ms} />
@@ -330,14 +349,12 @@ export function SessionDetailPane({
 
       <div className="mt-4 flex flex-col gap-6">
         {query.isError ? (
-          <Notice
-            tone="danger"
-            variant="banner"
-            title="Refresh failed."
-            action={<Button onClick={() => query.refetch()}>Retry</Button>}
-          >
-            Last detail read.
-          </Notice>
+          <LoadFailure
+            stale
+            what="the session"
+            error={query.error}
+            onRetry={query.refetch}
+          />
         ) : null}
         {session.error !== null ? (
           <Notice tone="danger" title="The last renewal failed">
@@ -383,7 +400,6 @@ export function SessionDetailPane({
                         gap.ending_kind === 'scheduled_waiting'
                       }
                       placeDetailsBelow={index === 0}
-                      timeZone={timeZone}
                     />
                   </section>
                 );
@@ -402,7 +418,6 @@ export function SessionDetailPane({
                 key={cycleId ?? 'unknown-cycle'}
                 label={labelOf(cycleId)}
                 turns={turnsByCycle.get(cycleId) ?? []}
-                timeZone={timeZone}
               />
             ))}
           </section>
@@ -434,12 +449,14 @@ export function SessionDetailPane({
                     dateTime={new Date(turn.time_ms).toISOString()}
                     className="text-text-muted"
                   >
-                    {fullTimestamp(turn.time_ms, timeZone)}
+                    {fullTimestamp(turn.time_ms, numbers)}
                   </time>
                   <span className="text-text-muted">
                     Next message: {followUpLabel(turn).toLowerCase()}
                   </span>
-                  <span className="text-text">{fmtUsdSigned(turn.pnl)}</span>
+                  <span className="text-text">
+                    {fmtUsdSigned(turn.pnl, numbers)}
+                  </span>
                 </li>
               ))}
             </ul>

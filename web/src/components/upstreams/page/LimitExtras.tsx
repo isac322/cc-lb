@@ -1,14 +1,22 @@
-import { useMemo } from 'react';
+import { type ReactNode, useMemo } from 'react';
 import { useUpstreamCouponInventory } from '../../../lib/couponInventory';
+import { useNumbers } from '../../../lib/numbers';
 import type { UpstreamState } from '../../../lib/upstreamState';
 import { CodexCreditSummary, selectCodexCredits } from '../codexCredits';
 import { isOverageActive } from '../quotaWindowVisibility';
 import { formatMinorUnits } from './money';
 import { useQuotaLatest } from './useQuotaLatest';
 
+type PeerLink = NonNullable<UpstreamState['upstream']['links']>[number];
+
 /** Credits, extra usage and limit resets left, for the comparison table. */
-export function useLimitExtras(states: readonly UpstreamState[]) {
+export function useLimitExtras(
+  states: readonly UpstreamState[],
+  /** The other upstream's name, as a link that opens it. */
+  renderPeer: (state: UpstreamState, link: PeerLink) => ReactNode,
+) {
   const latest = useQuotaLatest();
+  const numbers = useNumbers();
   const upstreams = useMemo(
     () => states.map((state) => state.upstream),
     [states],
@@ -36,7 +44,7 @@ export function useLimitExtras(states: readonly UpstreamState[]) {
       ) : null,
       extra && isOverageActive(extra) && used != null ? (
         <span key="extra" className="block tabular-nums">
-          {formatMinorUnits(used)} extra usage
+          {formatMinorUnits(used, numbers)} extra usage
         </span>
       ) : null,
       resets ? (
@@ -48,7 +56,7 @@ export function useLimitExtras(states: readonly UpstreamState[]) {
         .filter((link) => link.direction === 'outgoing')
         .map((link) => (
           <span key={link.peer_id} className="block wrap-anywhere">
-            Credits for {link.peer_name}
+            Credits for {renderPeer(state, link)}
           </span>
         )),
     ].filter((line) => line !== null);

@@ -47,6 +47,8 @@ import {
 import { capabilitiesOf, providerOf } from '../../lib/providers';
 import type { Upstream } from '../../lib/queries';
 import { ImpactDialog } from '../kit/ImpactDialog';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
+import { LoadFailure } from '../ui/LoadFailure';
 import { Button, cx, Drawer, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Select } from '../ui/Select';
@@ -239,6 +241,17 @@ export function LimitResetAction({
   useEffect(() => {
     onOpenChange?.(dialogOpen);
   }, [dialogOpen, onOpenChange]);
+  const dialogOpenRef = useRef(dialogOpen);
+  useEffect(() => {
+    dialogOpenRef.current = dialogOpen;
+  }, [dialogOpen]);
+  /** The open dialog asks about it itself. */
+  const reportUnconfirmed = () => {
+    if (dialogOpenRef.current) return;
+    toast.error(
+      'The provider did not confirm the reset. Open it again to check or dismiss it.',
+    );
+  };
   const [pendingOp, setPendingOp] = useState<PendingLimitResetOp | null>(() =>
     loadPendingLimitResetOp(upstream.id),
   );
@@ -426,6 +439,15 @@ export function LimitResetAction({
     setDialogOpen(true);
   };
 
+  const closeDialog = () => {
+    setClaimFeedback(null);
+    setDialogOpen(false);
+    setSurface('history');
+  };
+  useOverlayHistory(dialogOpen, () => {
+    if (!claimInFlight) closeDialog();
+  });
+
   if (!isOauth) return null;
 
   const runClaim = (
@@ -493,9 +515,7 @@ export function LimitResetAction({
               }
               break;
             case 'unknown':
-              toast.error(
-                'The provider did not confirm the reset. Open it again to check or dismiss it.',
-              );
+              reportUnconfirmed();
               break;
             default:
               clearPendingLimitResetOp(upstream.id);
@@ -515,9 +535,7 @@ export function LimitResetAction({
         },
         onError: (error) => {
           if (isUnknownClaimError(error)) {
-            toast.error(
-              'The provider did not confirm the reset. Open it again to check or dismiss it.',
-            );
+            reportUnconfirmed();
             return;
           }
           // Definite outcome: the server rejected the request without
@@ -633,11 +651,6 @@ export function LimitResetAction({
       ? `${ownedCount != null && ownedCount > 1 ? 'one expires' : 'expires'} ${formatWait(nudge.expiresSoonAt - nowMs)}`
       : null;
 
-  const closeDialog = () => {
-    setClaimFeedback(null);
-    setDialogOpen(false);
-    setSurface('history');
-  };
   const historyButton = (
     <Button
       variant="ghost"
@@ -812,7 +825,6 @@ export function LimitResetAction({
           finalFocus={restoreFocus}
           title={`Use a limit reset on ${upstream.name}?`}
           stops={[]}
-          tone="neutral"
           confirmLabel="Use 1 limit reset"
           confirmDisabledReason={confirmDisabledReason}
           pending={claimInFlight}
@@ -826,24 +838,17 @@ export function LimitResetAction({
             </Notice>
           ) : null}
           {queryError && !inFlightView ? (
-            <Notice
-              tone="danger"
-              title="Could not load the limit resets"
-              action={
-                <Button
-                  loading={resetsQ.isFetching}
-                  onClick={() => void resetsQ.refetch()}
-                >
-                  Retry
-                </Button>
-              }
-            >
-              {resetsQ.error instanceof ApiError && resetsQ.error.status === 404
-                ? 'This server does not support limit resets.'
-                : resetsQ.error instanceof Error
-                  ? resetsQ.error.message
-                  : 'The request failed.'}
-            </Notice>
+            resetsQ.error instanceof ApiError &&
+            resetsQ.error.status === 404 ? (
+              <Notice title="This server does not support limit resets" />
+            ) : (
+              <LoadFailure
+                what="the limit resets"
+                error={resetsQ.error}
+                retrying={resetsQ.isFetching}
+                onRetry={() => void resetsQ.refetch()}
+              />
+            )
           ) : null}
           {notConnected && !inFlightView ? (
             <Notice tone="warning" title="No account connected">

@@ -1,5 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router';
+import {
   act,
   fireEvent,
   render,
@@ -7,8 +15,6 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
-import type React from 'react';
-import { useState } from 'react';
 import { toast } from 'sonner';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { subscriptionPreference } from '../../e2e/issue1297Fixture';
@@ -25,33 +31,38 @@ interface SearchState {
   action?: 'upload';
   tab?: 'defaults';
 }
-interface NavigateArgs {
-  replace?: boolean;
-  search: (previous: SearchState) => SearchState;
-}
-
-const navigateMock = vi.fn<(args: NavigateArgs) => void>();
-let currentSearch: SearchState = {};
-
 vi.mock('sonner', () => ({
-  toast: { custom: vi.fn(), error: vi.fn(), success: vi.fn() },
+  toast: {
+    custom: vi.fn(),
+    dismiss: vi.fn(),
+    error: vi.fn(),
+    success: vi.fn(),
+  },
 }));
 
-vi.mock('@tanstack/react-router', async () => ({
-  ...(await vi.importActual<object>('@tanstack/react-router')),
-  Link: (await import('../lib/test-utils/router')).Link,
-  useNavigate: () => navigateMock,
-}));
+const rootRoute = createRootRoute({ component: Outlet });
+const pluginsRoute = Route.update({
+  id: '/plugins',
+  path: '/plugins',
+  getParentRoute: () => rootRoute,
+} as never);
+const elsewhere = ['/principals', '/upstreams', '/audit'].map((path) =>
+  createRoute({ getParentRoute: () => rootRoute, path }),
+);
 
-const Component = Route.options.component as React.ComponentType;
-
-function Page() {
-  const [search, setSearch] = useState(currentSearch);
-  currentSearch = search;
-  navigateMock.mockImplementation((args) => setSearch(args.search));
-  Object.assign(Route, { useSearch: () => search });
-  return <Component />;
+function createPage(search: SearchState) {
+  return createRouter({
+    routeTree: rootRoute.addChildren([pluginsRoute as never, ...elsewhere]),
+    history: createMemoryHistory({
+      initialEntries: [
+        `/plugins?${new URLSearchParams(Object.entries(search))}`,
+      ],
+    }),
+  });
 }
+
+let router: ReturnType<typeof createPage>;
+const address = () => router.state.location.search as SearchState;
 
 const pluginEntry: PluginEntry = {
   id: 'plugin-1',
@@ -87,7 +98,11 @@ const references: PluginReference[] = [
 ];
 
 let entries: PluginEntry[];
-let writes: { url: string; body: BodyInit | null | undefined }[];
+let writes: {
+  url: string;
+  body: BodyInit | null | undefined;
+  ifMatch: string | null;
+}[];
 /** Answers to the writes, in order. */
 let answers: Array<Response | Promise<Response>>;
 
@@ -109,14 +124,25 @@ const uploaded = (id: string, filename: string, action = 'created') =>
     action,
   });
 
-const wasm = (name: string) =>
-  new File([name], name, { type: 'application/wasm' });
+/** A plugin file as the SDK writes it: a header, then its metadata section. */
+function wasm(name: string, metadata?: { name: string; version: string }) {
+  const bytes = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+  if (metadata) {
+    const encoder = new TextEncoder();
+    const section = encoder.encode('cc_lb.plugin.v2');
+    const data = encoder.encode(JSON.stringify(metadata));
+    const payload = [section.length, ...section, ...data];
+    // Two bytes of LEB128 hold any length used here.
+    const length = payload.length;
+    bytes.push(0, (length & 0x7f) | 0x80, length >> 7, ...payload);
+  }
+  return new File([new Uint8Array(bytes)], name, { type: 'application/wasm' });
+}
 
 const form = (index: number) => writes[index]?.body as FormData;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  currentSearch = {};
   entries = [pluginEntry];
   writes = [];
   answers = [];
@@ -125,7 +151,11 @@ beforeEach(() => {
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
       if ((init?.method ?? 'GET') !== 'GET') {
-        writes.push({ url, body: init?.body });
+        writes.push({
+          url,
+          body: init?.body,
+          ifMatch: new Headers(init?.headers).get('If-Match'),
+        });
         const answer = answers.shift();
         if (!answer) throw new Error(`Unexpected write: ${url}`);
         return answer;
@@ -142,6 +172,7 @@ beforeEach(() => {
       if (url.startsWith('/admin/v1/plugins/default-chains?')) {
         return json({ entries: [] });
       }
+      if (url === '/admin/v1/upstreams') return json({ upstreams: [] });
       throw new Error(`Unexpected read: ${url}`);
     }),
   );
@@ -151,19 +182,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderPage(search: SearchState = {}, session?: AuthSession) {
-  currentSearch = search;
+function renderPage(
+  search: SearchState = {},
+  session?: AuthSession,
+  openSearch?: (query?: string) => void,
+) {
+  router = createPage(search);
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  const page = (
+    <OpenSearchContext value={openSearch ?? null}>
+      <RouterProvider router={router as never} />
+    </OpenSearchContext>
+  );
   render(
     <QueryClientProvider client={client}>
       {session ? (
         <AuthSessionProvider session={session} refreshSession={async () => {}}>
-          <Page />
+          {page}
         </AuthSessionProvider>
       ) : (
-        <Page />
+        page
       )}
     </QueryClientProvider>,
   );
@@ -184,20 +224,18 @@ test('?action=upload opens the dialog once and keeps the open plugin', async () 
   await waitFor(() =>
     expect(dialog.contains(document.activeElement)).toBe(true),
   );
-  expect(currentSearch).toEqual({ plugin: 'plugin-1', action: undefined });
-  expect(navigateMock).toHaveBeenCalledTimes(1);
-  expect(navigateMock.mock.lastCall?.[0]).toMatchObject({ replace: true });
+  await waitFor(() => expect(address()).toEqual({ plugin: 'plugin-1' }));
   expect(writes).toHaveLength(0);
 
   fireEvent.click(within(dialog).getByRole('button', { name: 'Close dialog' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-  expect(navigateMock).toHaveBeenCalledTimes(1);
+  expect(address()).toEqual({ plugin: 'plugin-1' });
 });
 
 test('without the upload permission the link opens no dialog', async () => {
   renderPage({ action: 'upload' }, sessionWith(['plugins:read']));
   await screen.findByRole('row', { name: /My Plugin/ });
-  expect(currentSearch.action).toBeUndefined();
+  await waitFor(() => expect(address().action).toBeUndefined());
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Upload plugin' })).toBeNull();
   expect(
@@ -213,24 +251,24 @@ test('a running upload blocks a second one and then opens the plugin', async () 
 
   await waitFor(() => expect(input.disabled).toBe(true));
   const close = within(dialog).getByRole('button', { name: 'Close dialog' });
-  expect(close.hasAttribute('disabled')).toBe(true);
+  expect(close.matches(':disabled, [aria-disabled=true]')).toBe(true);
   choose(input, wasm('duplicate.wasm'));
   fireEvent.drop(
-    within(dialog).getByRole('button', { name: 'Uploading plugin' }),
+    within(dialog).getByRole('button', { name: 'Uploading and checking' }),
     { dataTransfer: { files: [wasm('dropped.wasm')] } },
   );
   fireEvent.click(close);
   expect(dialog.isConnected).toBe(true);
-  expect(writes).toHaveLength(1);
+  await waitFor(() => expect(writes).toHaveLength(1));
 
   entries = [{ ...pluginEntry, id: 'uploaded-plugin', name: 'First' }];
   await act(async () =>
     request.resolve(uploaded('uploaded-plugin', 'first.wasm')),
   );
   expect(await screen.findByRole('heading', { name: 'First' })).toBeDefined();
-  expect(currentSearch.plugin).toBe('uploaded-plugin');
+  expect(address().plugin).toBe('uploaded-plugin');
   expect(screen.queryByRole('dialog')).toBeNull();
-  expect(toast.success).toHaveBeenCalledWith('Uploaded first.wasm');
+  expect(toast.success).toHaveBeenCalledWith('first.wasm uploaded');
 });
 
 test('a failed upload says why in the dialog and takes the same file again', async () => {
@@ -248,7 +286,7 @@ test('a failed upload says why in the dialog and takes the same file again', asy
   expect(input.disabled).toBe(false);
 
   await user.upload(input, file);
-  await waitFor(() => expect(currentSearch.plugin).toBe('plugin-1'));
+  await waitFor(() => expect(address().plugin).toBe('plugin-1'));
   expect(form(1).get('bytes')).toEqual(form(0).get('bytes'));
 });
 
@@ -283,14 +321,14 @@ test('replacing a plugin needs a second confirmation of what is replaced', async
   fireEvent.click(
     within(dialog).getByRole('button', { name: 'Replace My Plugin' }),
   );
-  await waitFor(() => expect(currentSearch.plugin).toBe('plugin-1'));
+  await waitFor(() => expect(address().plugin).toBe('plugin-1'));
   expect(Object.fromEntries(form(1))).toMatchObject({
     original_filename: 'replacement.wasm',
     confirm_replacement: 'true',
     replace_registry_id: 'plugin-1',
     expected_revision: '7',
   });
-  expect(toast.success).toHaveBeenCalledWith('Replaced My Plugin');
+  expect(toast.success).toHaveBeenCalledWith('My Plugin replaced');
 });
 
 test('deleting an open plugin names what stops and returns to the library', async () => {
@@ -314,8 +352,8 @@ test('deleting an open plugin names what stops and returns to the library', asyn
     within(dialog).getByRole('button', { name: 'Delete My Plugin' }),
   );
   expect(await screen.findByText('No plugins yet')).toBeDefined();
-  expect(currentSearch.plugin).toBeUndefined();
-  expect(toast.success).toHaveBeenCalledWith('Deleted My Plugin');
+  expect(address().plugin).toBeUndefined();
+  expect(toast.success).toHaveBeenCalledWith('My Plugin deleted');
 });
 
 test('clean-up asks first, and a failure stays in the dialog', async () => {
@@ -345,7 +383,11 @@ test('clean-up asks first, and a failure stays in the dialog', async () => {
     name: 'Clean up old uploads',
   });
   await user.click(confirm);
-  expect(await within(dialog).findByText('storage is busy')).toBeDefined();
+  expect(
+    await within(dialog).findByText(
+      'The old uploads were not deleted. storage is busy',
+    ),
+  ).toBeDefined();
   await user.click(confirm);
   await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
   expect(writes.map((write) => write.url)).toEqual([
@@ -381,25 +423,110 @@ test('a row opens the full explanation of its plugin', async () => {
     expect(screen.getByText(text)).toBeDefined();
   }
 
-  fireEvent.click(screen.getByRole('button', { name: 'Back to plugins' }));
-  expect(document.activeElement).toBe(
-    await screen.findByRole('row', { name: /subscription-preference/ }),
-  );
+  // It is part of cc-lb, so its hash says nothing about a file.
+  expect(screen.queryByText('SHA-256')).toBeNull();
+
+  fireEvent.click(screen.getByRole('link', { name: 'All plugins' }));
+  const back = await screen.findByRole('row', {
+    name: /subscription-preference/,
+  });
+  await waitFor(() => expect(document.activeElement).toBe(back));
 });
 
 test('a principal for a plugin is chosen in search, not for the operator', async () => {
   const openSearch = vi.fn();
-  currentSearch = { plugin: pluginEntry.id };
-  entries = [pluginEntry];
-  render(
-    <QueryClientProvider client={new QueryClient()}>
-      <OpenSearchContext value={openSearch}>
-        <Page />
-      </OpenSearchContext>
-    </QueryClientProvider>,
-  );
+  renderPage({ plugin: pluginEntry.id }, undefined, openSearch);
   fireEvent.click(
     await screen.findByRole('button', { name: 'Choose a principal' }),
   );
   expect(openSearch).toHaveBeenCalledExactlyOnceWith('Edit routing of ');
+});
+
+test('a newer version of a plugin in use is not replaced without asking', async () => {
+  entries = [{ ...pluginEntry, version: '0.1.0', revision: 7 }];
+  answers = [uploaded('plugin-1', 'my-plugin.wasm', 'replaced')];
+  const { input } = await openUpload();
+  choose(input, wasm('any-name.wasm', { name: 'My Plugin', version: '0.2.0' }));
+
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Replace My Plugin?',
+  });
+  expect(writes).toHaveLength(0);
+  expect(dialog.textContent).toContain('It is in use 2 times.');
+  expect(dialog.textContent).toMatch(/Version 0\.1\.0.*Version 0\.2\.0/);
+
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: 'Replace My Plugin' }),
+  );
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(Object.fromEntries(form(0))).toMatchObject({
+    confirm_replacement: 'true',
+    replace_registry_id: 'plugin-1',
+    expected_revision: '7',
+  });
+});
+
+test('a new plugin, or one that nothing uses, uploads at once', async () => {
+  entries = [{ ...pluginEntry, version: '0.1.0', refcount: 0 }];
+  answers = [uploaded('plugin-1', 'my-plugin.wasm', 'replaced')];
+  const { input } = await openUpload();
+  choose(
+    input,
+    wasm('my-plugin.wasm', { name: 'My Plugin', version: '0.2.0' }),
+  );
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(form(0).has('confirm_replacement')).toBe(false);
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('My Plugin replaced'),
+  );
+});
+
+test('a file dropped beside the dialog is taken, and one that is no plugin refused', async () => {
+  const { dialog } = await openUpload();
+  // The browser would open the file as a page unless the drop is taken.
+  expect(
+    fireEvent.drop(document.body, {
+      dataTransfer: { files: [new File(['hello'], 'notes.txt')] },
+    }),
+  ).toBe(false);
+  expect(
+    await within(dialog).findByText('This is not a WebAssembly file.'),
+  ).toBeDefined();
+  expect(writes).toHaveLength(0);
+});
+
+test('a changed label is not lost without asking, and saves after a conflict', async () => {
+  renderPage({ plugin: 'plugin-1' });
+  const user = createSdkUser();
+  await user.click(await screen.findByRole('button', { name: /Edit label/ }));
+  const input = () =>
+    screen.getByRole<HTMLInputElement>('textbox', { name: 'Plugin label' });
+  await user.type(input(), 'canary');
+
+  await user.keyboard('{Escape}');
+  await user.click(await screen.findByRole('button', { name: 'Keep editing' }));
+  await user.click(screen.getByRole('link', { name: 'All plugins' }));
+  await user.click(await screen.findByRole('button', { name: 'Keep editing' }));
+  expect(address().plugin).toBe('plugin-1');
+  expect(input().value).toBe('canary');
+
+  entries = [{ ...pluginEntry, revision: 5 }];
+  answers = [json({ error: 'stale_revision' }, 409), json(entries[0])];
+  const save = () => user.click(screen.getByRole('button', { name: 'Save' }));
+  await save();
+  await screen.findByText('5');
+  expect(input().value).toBe('canary');
+  await save();
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Label saved'),
+  );
+  expect(writes[1]?.ifMatch).toContain('5');
+});
+
+test('the way back names the list it goes to', async () => {
+  renderPage({ plugin: 'plugin-1', tab: 'defaults' });
+  fireEvent.click(
+    await screen.findByRole('link', { name: 'Defaults for new principals' }),
+  );
+  await waitFor(() => expect(address()).toEqual({ tab: 'defaults' }));
 });

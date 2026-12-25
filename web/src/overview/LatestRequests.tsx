@@ -81,6 +81,7 @@ export function LatestRequests({
       <RequestEventsFeed
         feed={feed}
         onHeldChange={setHeld}
+        label={ofUpstream ? 'Requests' : 'Latest requests'}
         compact
         boxed
         olderLink={

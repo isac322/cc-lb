@@ -15,6 +15,8 @@ export interface SettingsDraft {
   /** The server version the edits started from. */
   readonly base: JsonObject;
   readonly value: JsonObject;
+  /** The config file on disk when the edits started. */
+  readonly file: JsonObject;
   readonly revision: number;
   /** `base` is a draft kept by the server, not the config file. */
   readonly onServer: boolean;

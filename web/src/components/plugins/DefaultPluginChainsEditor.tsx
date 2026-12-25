@@ -13,7 +13,8 @@ import {
   useReplaceDefaultShape,
 } from '../../lib/queries';
 import { undoToast } from '../kit/undoToast';
-import { Button, cx, Notice, Skeleton } from '../ui/primitives';
+import { LoadFailure } from '../ui/LoadFailure';
+import { cx, Skeleton } from '../ui/primitives';
 import {
   AddFilterMenu,
   ChainAdd,
@@ -23,7 +24,11 @@ import {
   ShapeChoice,
 } from './slots/ChainPath';
 import { pluginSummary, supportsSlot } from './slots/model';
+import { useSteadyMoves } from './slots/useSteadyMoves';
 
+/** Filters share their revisions, so only the last change can be undone. */
+export const FILTERS_UNDO = 'plugin-defaults:router';
+const SHAPE_UNDO = 'plugin-defaults:shape';
 const NO_EDIT = 'You need permission to change plugin chains.';
 
 function inOrder(entries: readonly DefaultPluginChainEntry[] | undefined) {
@@ -74,7 +79,11 @@ export function DefaultPluginChainsEditor({
   const remove = useDeleteDefaultChainEntry();
   const replaceShape = useReplaceDefaultShape();
   const [savingShape, setSavingShape] = useState<string | null>();
+  const steadyMoves = useSteadyMoves();
   const pathRef = useRef<HTMLDivElement>(null);
+  // One write at a time. The pending state arrives a render late, so a quick
+  // second click would pass it.
+  const writing = useRef(false);
 
   const steps = useMemo(() => inOrder(router.data?.entries), [router.data]);
   const shapeEntry = useMemo(
@@ -94,21 +103,13 @@ export function DefaultPluginChainsEditor({
   );
   if (failed.length > 0) {
     return (
-      <Notice
-        tone="danger"
-        title="Could not load the defaults"
-        action={
-          <Button
-            onClick={() => {
-              for (const query of failed) void query.refetch();
-            }}
-          >
-            Retry
-          </Button>
-        }
-      >
-        New principals still get them. Check the admin connection and try again.
-      </Notice>
+      <LoadFailure
+        what="the defaults"
+        error={failed[0]?.error}
+        onRetry={() => {
+          for (const query of failed) void query.refetch();
+        }}
+      />
     );
   }
 
@@ -128,13 +129,24 @@ export function DefaultPluginChainsEditor({
           ? 'Changing the shape'
           : '';
 
+  const start = () => {
+    if (busy || writing.current) return false;
+    writing.current = true;
+    return true;
+  };
+  const onSettled = () => {
+    writing.current = false;
+  };
+
   const addFilter = (plugin: PluginEntry) => {
-    if (busy) return;
+    if (!start()) return;
     insert.mutate(
       { slot: 'router', wasm_registry_id: plugin.id, position: 'last' },
       {
+        onSettled,
         onSuccess: (created) =>
           undoToast({
+            key: FILTERS_UNDO,
             message: `${plugin.name} added`,
             onUndo: () =>
               remove.mutate({ id: created.id, revision: created.revision }),
@@ -146,13 +158,15 @@ export function DefaultPluginChainsEditor({
   const moveStep = (index: number, direction: -1 | 1) => {
     const entry = steps[index];
     const other = steps[index + direction];
-    if (busy || !entry || !other) return;
+    if (!entry || !other || !start()) return;
     const next = [...steps];
     next[index] = other;
     next[index + direction] = entry;
     reorder.mutate(reorderBody(next), {
+      onSettled,
       onSuccess: (saved) =>
         undoToast({
+          key: FILTERS_UNDO,
           message: `${nameOf(entry.wasm_registry_id)} is now step ${index + direction + 1}`,
           onUndo: () => {
             const byEntryId = new Map(
@@ -168,15 +182,17 @@ export function DefaultPluginChainsEditor({
 
   const removeStep = (index: number) => {
     const entry = steps[index];
-    if (busy || !entry) return;
+    if (!entry || !start()) return;
     const before = steps[index + 1]?.id;
     const after = steps[index - 1]?.id;
     remove.mutate(
       { id: entry.id, revision: entry.revision },
       {
+        onSettled,
         onSuccess: () => {
           pathRef.current?.focus({ preventScroll: true });
           undoToast({
+            key: FILTERS_UNDO,
             message: `${nameOf(entry.wasm_registry_id)} removed`,
             onUndo: () =>
               insert.mutate({
@@ -215,10 +231,12 @@ export function DefaultPluginChainsEditor({
 
   const chooseShape = async (pluginId: string | null) => {
     const previous = shapeEntry;
-    if (pluginId === (previous?.wasm_registry_id ?? null)) return;
+    if (pluginId === (previous?.wasm_registry_id ?? null) || !start()) return;
     const saved = await writeShape(pluginId, previous);
+    onSettled();
     if (!saved) return;
     undoToast({
+      key: SHAPE_UNDO,
       message: pluginId ? `${nameOf(pluginId)} set as shape` : 'Shape removed',
       onUndo: () =>
         void writeShape(
@@ -241,6 +259,7 @@ export function DefaultPluginChainsEditor({
         tabIndex={-1}
         className="rounded-xs outline-none"
         aria-busy={busy || undefined}
+        onClickCapture={steadyMoves}
       >
         <ChainPath ariaLabel="How a new principal's request finds its upstream">
           <ChainNode label="Request arrives" />
@@ -290,7 +309,7 @@ export function DefaultPluginChainsEditor({
               )}
               value={shapeEntry?.wasm_registry_id ?? null}
               pendingValue={savingShape}
-              disabled={!canEdit || replaceShape.isPending}
+              disabled={!canEdit}
               onChange={(id) => void chooseShape(id)}
             />
           </ChainNode>

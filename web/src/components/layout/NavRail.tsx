@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { PanelLeft } from 'lucide-react';
-import { type ReactNode, useId } from 'react';
+import { type ReactNode, useEffect, useId, useRef } from 'react';
 import {
   type PageAccess,
   useDesignNavigation,
@@ -129,6 +129,17 @@ export function NavRail({
   const { groups, current, providers, provider } = useDesignNavigation();
   const accessOf = usePageAccess();
   const headingId = useId();
+  const navRef = useRef<HTMLElement>(null);
+  const place = provider ?? current?.path;
+  // Providers arrive later and push the pages under them down.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `providers.length` runs it again then.
+  useEffect(() => {
+    if (place === undefined) return;
+    // A low window cuts the rail; the page that is open stays in view.
+    navRef.current
+      ?.querySelector('[aria-current=page]')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [place, providers.length]);
   return (
     <aside
       className={cx(
@@ -170,6 +181,7 @@ export function NavRail({
         </Hint>
       </div>
       <nav
+        ref={navRef}
         aria-label="Main"
         className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 py-1"
       >

@@ -7,6 +7,7 @@ import type { NavItem } from '../../designs/types';
 import { PreviewControls } from '../../lib/previewControls';
 import { PROVIDER_LABELS } from '../../lib/providers';
 import { useElementWidth } from '../kit/useElementWidth';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { cx, Drawer } from '../ui/primitives';
 import { useConnection } from './connection';
@@ -46,6 +47,7 @@ export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
   const headingId = useId();
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  useOverlayHistory(open, () => setOpen(false));
   const [measureRef, width, scale] = useElementWidth<HTMLElement>();
   const navRef = useCallback(
     (nav: HTMLElement | null) => {

@@ -1,10 +1,13 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { ArrowUpRight, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { ApiError } from '../../../lib/api';
+import { useNumbers } from '../../../lib/numbers';
 import { type Principal, useCreatePrincipal } from '../../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import { DefaultPluginChainsSummary } from '../../plugins/DefaultPluginChainsEditor';
 import {
   Button,
@@ -17,8 +20,9 @@ import {
 } from '../../ui/primitives';
 import {
   type CapDraft,
+  capsReady,
   filledCaps,
-  focusBlankCap,
+  focusCapProblem,
   LimitsEditor,
 } from '../LimitsEditor';
 import { useZeroCapConfirm } from '../ZeroCapConfirm';
@@ -38,8 +42,9 @@ export function CreatePrincipalDialog({
 }: {
   open: boolean;
   onClose: () => void;
-  onCreated: (id: string) => void;
+  onCreated: (created: Principal) => void;
 }) {
+  const numbers = useNumbers();
   const create = useCreatePrincipal();
   // `isPending` is published a render late; a second click must not create two.
   const inFlight = useRef(false);
@@ -55,6 +60,7 @@ export function CreatePrincipalDialog({
   const [showCaps, setShowCaps] = useState(false);
   const [missing, setMissing] = useState(false);
   const saving = create.isPending;
+  const taken = create.error instanceof ApiError && create.error.status === 409;
 
   const close = () => {
     setName('');
@@ -67,12 +73,14 @@ export function CreatePrincipalDialog({
     onClose();
   };
   const guard = useDirtyGuard({
-    dirty: open && (name.trim() !== '' || filled.length > 0),
+    dirty:
+      open &&
+      (name.trim() !== '' || caps.some((cap) => cap.cap_micros !== null)),
     onDiscard: close,
   });
-  const requestClose = () => {
+  useOverlayHistory(open, () => {
     if (!saving) guard.guardClose(close);
-  };
+  });
   const submit = async () => {
     if (inFlight.current) return;
     if (!name.trim()) {
@@ -80,10 +88,10 @@ export function CreatePrincipalDialog({
       nameRef.current?.focus();
       return;
     }
-    if (filled.length < caps.length) {
+    if (!capsReady(caps)) {
       setShowBlank(true);
       setShowCaps(true);
-      requestAnimationFrame(() => focusBlankCap(capsRef.current));
+      requestAnimationFrame(() => focusCapProblem(capsRef.current));
       return;
     }
     if (!(await zeroCaps.confirm(name.trim(), filled))) return;
@@ -97,7 +105,12 @@ export function CreatePrincipalDialog({
           toast.success(`${created.name} added`);
           guard.release();
           close();
-          onCreated(created.id);
+          onCreated(created);
+        },
+        onError: (error) => {
+          if (!(error instanceof ApiError && error.status === 409)) return;
+          // The field is locked until the failure is on screen.
+          requestAnimationFrame(() => nameRef.current?.focus());
         },
         onSettled: () => {
           inFlight.current = false;
@@ -112,12 +125,12 @@ export function CreatePrincipalDialog({
         open={open}
         preventDismiss={saving}
         onOpenChange={(next) => {
-          if (!next) requestClose();
+          if (!next) guard.guardClose(close);
         }}
         title="Add principal"
         footer={
           <>
-            <Button disabled={saving} onClick={requestClose}>
+            <Button disabled={saving} onClick={close}>
               Cancel
             </Button>
             <Button
@@ -141,7 +154,13 @@ export function CreatePrincipalDialog({
           <Field
             label="Name"
             required
-            error={missing ? 'Enter a name.' : undefined}
+            error={
+              missing
+                ? 'Enter a name.'
+                : taken
+                  ? saveErrorText(create.error)
+                  : undefined
+            }
             hint="Cannot be changed later."
           >
             <Input
@@ -157,6 +176,7 @@ export function CreatePrincipalDialog({
               onChange={(event) => {
                 setName(event.target.value);
                 setMissing(false);
+                if (create.isError) create.reset();
               }}
             />
           </Field>
@@ -204,7 +224,7 @@ export function CreatePrincipalDialog({
               <span className="min-w-0 text-text-faint">
                 {filled.length === 0
                   ? 'none, optional'
-                  : filled.map(capSentence).join('; ')}
+                  : filled.map((cap) => capSentence(cap, numbers)).join('; ')}
               </span>
             </button>
             {showCaps ? (
@@ -238,17 +258,12 @@ export function CreatePrincipalDialog({
                     className={SECTION_LINK_CLASS}
                   >
                     Edit defaults
-                    <ArrowUpRight
-                      aria-hidden="true"
-                      className="size-4"
-                      strokeWidth={1.75}
-                    />
                   </Link>
                 }
               />
             </div>
           </div>
-          {create.error ? (
+          {create.error && !taken ? (
             <Notice tone="danger" title="Not added">
               {saveErrorText(create.error)}
             </Notice>

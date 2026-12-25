@@ -1,3 +1,5 @@
+import { type LinkProps, useRouter } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { ChevronLeft, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -6,7 +8,7 @@ import { useOrdinaryPermission } from '../../../lib/authSession';
 import { reportFailure } from '../../../lib/errors';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { useNumbers } from '../../../lib/numbers';
-import { providerOf } from '../../../lib/providers';
+import { PROVIDER_FAMILIES, providerOf } from '../../../lib/providers';
 import {
   type Upstream,
   useCreateUpstreamLink,
@@ -20,6 +22,7 @@ import {
   billingGap,
   scopeBilling,
 } from '../../../overview/BillingNotice';
+import { useShellTitle } from '../../layout/shellTitle';
 import { UpstreamsListEmpty } from '../../onboarding/ListEmptyStates';
 import { focusDetailTitle } from '../../ui/DetailPane';
 import {
@@ -27,7 +30,9 @@ import {
   EntityList,
   type EntityListViewConfig,
 } from '../../ui/EntityList';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { NoMatches } from '../../ui/NoMatches';
+import { NoticeDetails } from '../../ui/NoticeDetails';
 import {
   DocumentFrame,
   SplitFrame,
@@ -46,10 +51,9 @@ import {
   facetCounts,
   groupLabels,
   matchesFacets,
-  UPSTREAM_COMPARE,
+  upstreamOrders,
   upstreamSearchText,
 } from './listModel';
-import { NoticeDetails } from './NoticeDetails';
 import {
   facetsOf,
   type UpstreamSearch,
@@ -57,7 +61,7 @@ import {
   upstreamsRoute,
 } from './search';
 import { upstreamRow } from './UpstreamRow';
-import { UpstreamsTable } from './UpstreamsTable';
+import { hasSortColumn, UpstreamsTable } from './UpstreamsTable';
 import { UpstreamToolbar } from './UpstreamToolbar';
 import { usage7dByUpstream } from './usage7d';
 import { useListCredits } from './useListCredits';
@@ -72,6 +76,36 @@ const NO_FACETS = {
 } as const satisfies Partial<UpstreamSearch>;
 
 const stateId = (state: UpstreamState) => state.upstream.id;
+
+/** Another upstream on this page, with the filters and the view kept. */
+const linkTo = (selectedId: string): LinkProps => ({
+  to: '/upstreams',
+  search: (previous) => ({ ...previous, selectedId, request: undefined }),
+});
+
+/**
+ * One way back per place that opened another in its stead: closing returns to
+ * the history entry it came from, however many tabs were visited since, so the
+ * browser's Back never reopens what was just closed.
+ */
+function useWayBack(view: string) {
+  const router = useRouter();
+  const opened = useRef<{ index: number; view: string } | null>(null);
+  const here = () => router.history.location.state.__TSR_index;
+  return {
+    mark: () => {
+      opened.current = { index: here(), view };
+    },
+    /** False when there is no such entry, or its filters were changed since. */
+    goBack: () => {
+      const from = opened.current;
+      opened.current = null;
+      if (!from || from.view !== view || here() <= from.index) return false;
+      router.history.go(from.index - here());
+      return true;
+    },
+  };
+}
 
 /** The connect dialog and everything that opens it. */
 function useConnectFlow(onCreated: (id: string) => void) {
@@ -126,7 +160,11 @@ function useConnectFlow(onCreated: (id: string) => void) {
           ? target
           : null
       }
-      onClose={() => setTarget(null)}
+      onClose={(unfinished) => {
+        setTarget(null);
+        // It waits for its key in the list, so show it.
+        if (unfinished) onCreated(unfinished.id);
+      }}
       onCreated={async (created) => {
         const source =
           target?.mode === 'create' ? target.linkFromUpstream : undefined;
@@ -161,26 +199,6 @@ function useConnectFlow(onCreated: (id: string) => void) {
   };
 }
 
-function LoadError({
-  error,
-  onRetry,
-  stale = false,
-}: {
-  error: Error | null;
-  onRetry: () => void;
-  stale?: boolean;
-}) {
-  return (
-    <Notice
-      title={stale ? 'Could not refresh upstreams' : 'Could not load upstreams'}
-      action={<Button onClick={onRetry}>Retry</Button>}
-    >
-      {stale ? <p>Last list that loaded.</p> : null}
-      <NoticeDetails code={error?.message} />
-    </Notice>
-  );
-}
-
 export function UpstreamsPage() {
   const can = useOrdinaryPermission();
   const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
@@ -208,22 +226,39 @@ export function UpstreamsPage() {
     facets.status !== 'all' ||
     facets.auth !== 'all' ||
     facets.provider !== 'all';
-  const counts = useMemo(() => facetCounts(states), [states]);
-  const result = useMemo(() => {
+  const providers = useMemo(
+    () =>
+      PROVIDER_FAMILIES.filter((id) =>
+        states.some((state) => state.provider === id),
+      ),
+    [states],
+  );
+  const found = useMemo(() => {
     const config: EntityListViewConfig<UpstreamState, 'all', UpstreamSort> = {
       searchText: (state) => upstreamSearchText(state, mayReadAccount),
       alwaysShowToolbar: true,
       defaultFilter: 'all',
       filters: { all: () => true },
-      sorts: UPSTREAM_COMPARE,
+      sorts: upstreamOrders(usage),
     };
-    const view = applyEntityListView(
-      states.filter((state) => matchesFacets(state, facets)),
+    return applyEntityListView(
+      states,
       { q: query, filter: 'all', sort },
       config,
     );
-    return { ...view, narrowed: view.narrowed || narrowed };
-  }, [states, facets, query, sort, narrowed, mayReadAccount]);
+  }, [states, query, sort, usage, mayReadAccount]);
+  const counts = useMemo(
+    () => facetCounts(found.visible, facets),
+    [found, facets],
+  );
+  const result = useMemo(
+    () => ({
+      ...found,
+      visible: found.visible.filter((state) => matchesFacets(state, facets)),
+      narrowed: found.narrowed || narrowed,
+    }),
+    [found, facets, narrowed],
+  );
 
   // `resetScroll: false`: scroll restoration would snap the list back to its
   // top on every selection.
@@ -236,12 +271,34 @@ export function UpstreamsPage() {
       }),
     [navigate],
   );
-  const change = (next: Partial<UpstreamSearch>) => patch(next, true);
-  const select = (selectedId: string | undefined) => patch({ selectedId });
-  const connect = useConnectFlow(select);
-
+  const change = useCallback(
+    (next: Partial<UpstreamSearch>) => patch(next, true),
+    [patch],
+  );
   const { selectedId } = search;
   const selected = selectedId ? byId.get(selectedId) : undefined;
+  useShellTitle(null, selected?.upstream.name);
+  const view = JSON.stringify([query, sort, facets, search.column]);
+  const detailWay = useWayBack(view);
+  const compareWay = useWayBack(view);
+  const select = (id: string) => {
+    if (id === selectedId) return;
+    if (!selectedId) detailWay.mark();
+    patch({ selectedId: id, request: undefined });
+  };
+  // One just added is never hidden by the filters it does not match.
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  useEffect(() => {
+    if (createdId === null || !byId.has(createdId)) return;
+    setCreatedId(null);
+    if (!result.visible.some(({ upstream }) => upstream.id === createdId)) {
+      change({ q: '', ...NO_FACETS });
+    }
+  }, [createdId, byId, result, change]);
+  const connect = useConnectFlow((id) => {
+    setCreatedId(id);
+    select(id);
+  });
   // A link to an upstream that is gone says so; it never opens another one.
   // The one being deleted here is no such link.
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -250,21 +307,23 @@ export function UpstreamsPage() {
     !selected &&
     selectedId !== deletingId &&
     inventory.data !== undefined;
-  const leave = (id: string) =>
-    void navigate({
-      resetScroll: false,
-      search: (previous) =>
-        previous.selectedId === id
-          ? { ...previous, selectedId: undefined }
-          : previous,
-    });
+  const leave = () => {
+    if (detailWay.goBack()) return;
+    patch({ selectedId: undefined, request: undefined }, true);
+  };
   // Beside the list the detail is never blank. Groups follow readings, so
   // wait for them; an earlier pick would then sort away from the top.
-  const autoSelect = !comparing && measured.sideBySide;
+  // While one is being deleted, its place is taken by `afterDelete`.
+  const autoSelect =
+    !comparing &&
+    measured.sideBySide &&
+    (deletingId === null || deletingId !== selectedId);
   const firstId = result.visible[0]?.upstream.id;
   useEffect(() => {
     if (!autoSelect || inventory.isLoading || limitsPending) return;
-    if (!selected && !missing && firstId) patch({ selectedId: firstId }, true);
+    if (!selected && !missing && firstId) {
+      patch({ selectedId: firstId, request: undefined }, true);
+    }
   }, [
     autoSelect,
     inventory.isLoading,
@@ -290,6 +349,17 @@ export function UpstreamsPage() {
 
   // Back from a detail that replaced the table: return to its row.
   const openedFromTable = useRef<string | null>(null);
+  // The one below takes the place of a deleted one, and the focus with it.
+  const afterDelete = (id: string) => {
+    const ids = result.visible.map(stateId);
+    const at = ids.indexOf(id);
+    const next = ids[at + 1] ?? ids[at - 1];
+    openedFromTable.current = next ?? null;
+    if (layout.sideBySide && next) {
+      patch({ selectedId: next, request: undefined }, true);
+      focusDetailTitle(next);
+    } else leave();
+  };
   const retryUsage = useRetryUsage();
   const billingChecks = {
     ...scopeBilling(billing, undefined, byId),
@@ -305,11 +375,22 @@ export function UpstreamsPage() {
   const unavailable = denied ? (
     <PermissionState />
   ) : failed && inventory.data === undefined ? (
-    <LoadError error={inventory.error} onRetry={retry} />
+    <LoadFailure
+      what="upstreams"
+      error={inventory.error}
+      retrying={inventory.isFetching}
+      onRetry={retry}
+    />
   ) : undefined;
   const staleNotice =
     failed && !unavailable ? (
-      <LoadError stale error={inventory.error} onRetry={retry} />
+      <LoadFailure
+        stale
+        what="upstreams"
+        error={inventory.error}
+        retrying={inventory.isFetching}
+        onRetry={retry}
+      />
     ) : null;
 
   const addButton =
@@ -328,19 +409,26 @@ export function UpstreamsPage() {
       query={query}
       facets={facets}
       sort={sort}
-      counts={settled ? counts : { ...counts, action: 0 }}
+      byColumn={wide && hasSortColumn(result.visible, search.column)}
+      providers={providers}
+      counts={settled ? counts : { ...counts, action: undefined }}
       action={wide ? undefined : addButton}
       wide={wide}
       onChange={change}
     />
   );
-  const total = `${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`;
   const empty = (
     <UpstreamsListEmpty
       onCreate={connect.mayCreate ? connect.create : undefined}
     />
   );
   const clear = () => change({ q: '', ...NO_FACETS });
+  // One column while there is nothing to open beside the list.
+  const alone = !!unavailable || (!inventory.isLoading && states.length === 0);
+  const layout: SplitLayout =
+    comparing || alone
+      ? { frameRef: measured.frameRef, sideBySide: false }
+      : measured;
 
   if (showTable) {
     const loading = inventory.isLoading;
@@ -351,6 +439,28 @@ export function UpstreamsPage() {
           {unavailable}
           {staleNotice}
           {ready ? <BillingNotice billing={billingChecks} /> : null}
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <SdkButton
+                ref={backRef}
+                type="button"
+                className="-ml-1 flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8"
+                onClick={() => {
+                  if (!compareWay.goBack()) patch({ compare: false }, true);
+                }}
+              >
+                <ChevronLeft className="size-4" strokeWidth={1.75} /> All
+                upstreams
+              </SdkButton>
+              {ready ? (
+                <p className="text-body-sm text-text-faint tabular-nums">
+                  {`${states.length} ${states.length === 1 ? 'upstream' : 'upstreams'}`}
+                </p>
+              ) : null}
+              <div className="ml-auto">{addButton}</div>
+            </div>
+            {ready && states.length > 0 ? toolbar(true) : null}
+          </div>
           {loading ? (
             <div aria-hidden="true" className="flex flex-col gap-3">
               {Array.from({ length: 6 }, (_, index) => (
@@ -361,35 +471,27 @@ export function UpstreamsPage() {
           {ready && states.length === 0 ? empty : null}
           {ready && states.length > 0 ? (
             <div className="flex flex-col gap-8">
-              <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-                  <Button
-                    ref={backRef}
-                    iconLeft={<ChevronLeft />}
-                    onClick={() => patch({ compare: false })}
-                  >
-                    Back to list
-                  </Button>
-                  <p className="text-body-sm text-text-faint tabular-nums">
-                    {total}
-                  </p>
-                  <div className="ml-auto">{addButton}</div>
-                </div>
-                {toolbar(true)}
-              </div>
               <LimitsNotice
                 stale={states.some(({ limits }) => limits.length > 0)}
               />
               {result.visible.length === 0 ? (
-                <NoMatches noun="upstreams" query={query} onClear={clear} />
+                <NoMatches
+                  noun="upstreams"
+                  query={query}
+                  filtered={narrowed}
+                  onClear={clear}
+                />
               ) : (
                 <UpstreamsTable
                   states={result.visible}
                   pending={limitsPending && !limitsFailed}
                   usage={usage}
                   returnTo={openedFromTable.current}
-                  onOpen={(id) => {
-                    openedFromTable.current = id;
+                  column={search.column}
+                  onSort={(column) => change({ column })}
+                  linkTo={linkTo}
+                  onOpen={(id, from = id) => {
+                    openedFromTable.current = from;
                     focusDetailTitle(id);
                     select(id);
                   }}
@@ -403,12 +505,6 @@ export function UpstreamsPage() {
     );
   }
 
-  // One column while there is nothing to open beside the list.
-  const alone = !!unavailable || (!inventory.isLoading && states.length === 0);
-  const layout: SplitLayout =
-    comparing || alone
-      ? { frameRef: measured.frameRef, sideBySide: false }
-      : measured;
   const purpose = (
     <div className="flex flex-col gap-3">
       {staleNotice}
@@ -431,19 +527,17 @@ export function UpstreamsPage() {
           <BillingNotice billing={billingChecks} />
         )}
       </div>
-      <div className="flex flex-col gap-1 text-body-sm">
-        <p className="flex flex-wrap items-center justify-between gap-x-4 text-text-faint tabular-nums">
-          {total}
-          <button
-            ref={compareRef}
-            type="button"
-            className="touch-target min-h-6 rounded-xs font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-            onClick={() => patch({ compare: true, selectedId: undefined })}
-          >
-            Compare limits
-          </button>
-        </p>
-      </div>
+      <button
+        ref={compareRef}
+        type="button"
+        className="touch-target min-h-6 w-fit rounded-xs text-body-sm font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        onClick={() => {
+          compareWay.mark();
+          patch({ compare: true, selectedId: undefined, request: undefined });
+        }}
+      >
+        Compare limits
+      </button>
       {toolbar(false)}
     </div>
   );
@@ -453,13 +547,15 @@ export function UpstreamsPage() {
         <EntityList<UpstreamState, 'all', UpstreamSort>
           title="Upstreams"
           noun="upstreams"
-          action={null}
+          // Once loaded it stands beside the search.
+          action={inventory.isLoading ? addButton : null}
           groupLabel={groupLabels(result.visible, sort)}
           loading={inventory.isLoading}
           totalCount={states.length}
           result={result}
           toolbar={{
             view: { q: query, filter: 'all', sort },
+            filtered: narrowed,
             filterOptions: [],
             sortOptions: [],
             onViewChange: change,
@@ -478,6 +574,7 @@ export function UpstreamsPage() {
             });
           }}
           selectedId={selected?.upstream.id}
+          rowLink={(state) => linkTo(state.upstream.id)}
           onSelect={select}
           empty={empty}
           unavailable={unavailable}
@@ -493,11 +590,11 @@ export function UpstreamsPage() {
           {selected ? (
             <DetailView
               upstream={selected.upstream}
-              onBack={() => leave(selected.upstream.id)}
+              onBack={leave}
+              onDeleted={() => afterDelete(selected.upstream.id)}
               onDeleting={(deleting) =>
                 setDeletingId(deleting ? selected.upstream.id : null)
               }
-              onSelectUpstream={select}
               onConnect={() => connect.reconnect(selected.upstream)}
               onCreateAndLinkWif={(source) =>
                 connect.createLinked(source, 'wif')
@@ -513,7 +610,7 @@ export function UpstreamsPage() {
                 title="This upstream no longer exists"
                 description="Deleted, or the link is wrong."
                 action={
-                  <Button onClick={() => leave(selectedId)}>
+                  <Button onClick={leave}>
                     {layout.sideBySide
                       ? 'Open the first upstream'
                       : 'All upstreams'}

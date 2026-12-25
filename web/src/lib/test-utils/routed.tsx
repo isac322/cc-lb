@@ -17,6 +17,8 @@ export function renderRouted(
     routeTree: createRootRoute(),
     history: createMemoryHistory(),
   });
+  // The app's router follows Back by itself.
+  router.history.subscribe(() => void router.load());
   const wrap = (children: ReactNode) => (
     <QueryClientProvider client={client}>
       <RouterContextProvider router={router}>{children}</RouterContextProvider>

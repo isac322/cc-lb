@@ -19,6 +19,7 @@ import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { StepList } from '../../kit/StepList';
 import { filledCaps } from '../../principals/LimitsEditor';
 import { useZeroCapConfirm } from '../../principals/ZeroCapConfirm';
+import { CopyLabel } from '../../ui/CopyLabel';
 import { DetailRow, DetailRows } from '../../ui/DetailPane';
 import { DocumentFrame } from '../../ui/PageFrame';
 import {
@@ -33,7 +34,7 @@ import {
 } from '../../ui/primitives';
 import { EmptyValue } from '../../ui/Table';
 import { Tabs, tabPanelProps } from '../../ui/Tabs';
-import { accountIssuerUrl } from '../consoleSteps';
+import { accountIssuerUrl, entraTenantId } from '../consoleSteps';
 import {
   type AdminIdpPreset,
   type AdminSetupInput,
@@ -43,7 +44,12 @@ import {
   resolveEffectiveJwksUri,
   validateEndpointInput,
 } from '../setupGenerators';
-import { AgentQuestions, accountError, ProviderTiles } from './AgentSetup';
+import {
+  AgentQuestions,
+  accountError,
+  hasQuestions,
+  ProviderTiles,
+} from './AgentSetup';
 import {
   type ConditionField,
   claimsOf,
@@ -66,7 +72,7 @@ import {
   templateOf,
   ttlSecs,
 } from './drafts';
-import { NEW_PRINCIPALS, RulePreview } from './EditorDrawers';
+import { NEW_PRINCIPALS, RulePreview, useTaken } from './EditorDrawers';
 import { errorText } from './errors';
 import { IssuerFields } from './IssuerFields';
 import { Disclosure, focusFirstError, useShownErrors } from './parts';
@@ -74,20 +80,28 @@ import { PRESET_GUIDES, type PresetGuide, presetDrafts } from './presets';
 import { RuleFields } from './RuleFields';
 import type { FederationData } from './useFederationData';
 
-type Step = 'provider' | 'details' | 'finish';
+export type WizardStep = 'provider' | 'details' | 'finish';
 type Ending = 'here' | 'commands';
 export type AddPath = 'agent' | 'manual';
+/** A tab of the page and, by hand, its step: the address has both. */
+export interface WizardPlace {
+  path: AddPath;
+  step: WizardStep;
+}
 /** Its title takes focus when the page swaps to this view. */
 export const ADD_PROVIDER_TITLE_ID = 'add-provider-title';
 
-const STEPS: readonly { id: Step; label: string }[] = [
+const STEPS: readonly { id: WizardStep; label: string }[] = [
   { id: 'provider', label: 'Provider' },
   { id: 'details', label: 'Details' },
   { id: 'finish', label: 'Finish' },
 ];
+export const WIZARD_STEPS = STEPS.map(({ id }) => id);
 const PANEL_FOCUS_CLASS =
   'rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-4';
-const GUARDED_SEARCH = ['tab', 'selectedId'] as const;
+/** The two tabs and the steps work on the same draft. */
+const leavesWizard = (_: unknown, { tab }: Record<string, unknown>) =>
+  tab !== 'setup' && tab !== 'manual';
 
 const SNIPPET_WORDS: Record<
   string,
@@ -175,6 +189,8 @@ function claimInput(
   rule: RuleDraft,
   errors: RuleErrors,
   preset: AdminIdpPreset,
+  /** Known when the account was given as a tenant ID. */
+  tenantId: string | null,
 ): Pick<AdminSetupInput, 'matchHint' | 'allowUnrestricted'> {
   if (rule.conditions.length === 0) return { allowUnrestricted: true };
   const claims = claimsOf({
@@ -188,6 +204,7 @@ function claimInput(
             claim: row.claim.trim() || '<claim>',
             values: [],
             value:
+              (row.claim.trim() === 'tid' ? tenantId : null) ??
               OPEN_CLAIM_VALUES[row.claim.trim()] ??
               (preset === 'cloudflare_access' && row.field === 'sub_exact'
                 ? '<cloudflare-access-sub>'
@@ -282,18 +299,22 @@ function CopyButton({
         });
       }}
     >
-      {copied ? 'Copied' : label}
+      <CopyLabel copied={copied} label={label} />
     </Button>
   );
 }
 
 export function AddProvider({
-  initialPath,
+  path,
+  place,
+  onGo,
   data,
   canCreate,
   onLeave,
 }: {
-  initialPath: AddPath;
+  path: AddPath;
+  place: WizardStep;
+  onGo: (place: WizardPlace, options?: { replace: boolean }) => void;
   data: FederationData;
   canCreate: boolean;
   /** Back to the page, on the given provider if there is one. */
@@ -305,17 +326,23 @@ export function AddProvider({
   const pending = createIssuer.isPending || createRule.isPending;
   const zeroCaps = useZeroCapConfirm();
 
-  const [path, setPath] = useState<AddPath>(initialPath);
   const [preset, setPreset] = useState<AdminIdpPreset | null>(
-    initialPath === 'agent' ? 'google_workspace' : null,
+    path === 'agent' ? 'google_workspace' : null,
   );
   const [account, setAccount] = useState('');
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [commandsOpen, setCommandsOpen] = useState(false);
-  const [step, setStep] = useState<Step>('provider');
+  // Reloading loses the draft, and the later steps are about its provider.
+  const step = preset ? place : 'provider';
+  const setStep = (next: WizardStep) => onGo({ path: 'manual', step: next });
+  const lost = place !== step;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, when the draft turns out to be gone.
+  useEffect(() => {
+    if (lost) onGo({ path: 'manual', step: 'provider' }, { replace: true });
+  }, [lost]);
   const [ending, setEnding] = useState<Ending>(canCreate ? 'here' : 'commands');
   const [start, setStart] = useState(() =>
-    draftsFor(preset ?? 'custom_oidc', initialPath),
+    draftsFor(preset ?? 'custom_oidc', path),
   );
   const [issuer, setIssuer] = useState<IssuerDraft>(start.issuer);
   const [rule, setRule] = useState<RuleDraft>(start.rule);
@@ -324,7 +351,8 @@ export function AddProvider({
   /** Blank required fields count as errors once the user came back to fill them. */
   const [strict, setStrict] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [handedOver, setHandedOver] = useState(false);
+  /** What the copied prompt was made of; later edits are unsaved again. */
+  const [handedOver, setHandedOver] = useState<unknown>(null);
   const [adminUrl, setAdminUrl] = useState(() => window.location.origin);
   const [typedProxyUrl, setProxyUrl] = useState<string | null>(null);
   const defaultProxyUrl = resolveDefaultProxyOrigin(
@@ -337,27 +365,36 @@ export function AddProvider({
   const detailsRef = useRef<HTMLDivElement>(null);
   const stepRef = useRef<HTMLDivElement>(null);
   const firstRender = useRef(true);
+  const showErrors = useRef(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: focus follows the step.
   useEffect(() => {
     if (firstRender.current) {
       firstRender.current = false;
       return;
     }
+    if (showErrors.current) {
+      showErrors.current = false;
+      focusFirstError(detailsRef.current);
+      return;
+    }
     stepRef.current?.focus({ preventScroll: true });
     window.scrollTo({ top: 0 });
   }, [step]);
 
+  const work = [issuer, rule, ruleLater, account.trim()];
   const guard = useDirtyGuard({
     dirty:
-      !handedOver &&
+      !(handedOver && sameValue(work, handedOver)) &&
       !(
         sameValue(issuer, start.issuer) &&
         sameValue(rule, start.rule) &&
         !ruleLater &&
         !account.trim()
       ),
-    searchKeys: GUARDED_SEARCH,
+    leaves: leavesWizard,
   });
+  const leaveTo = (issuerId?: string) =>
+    guard.guardClose(() => onLeave(issuerId));
 
   const guide = PRESET_GUIDES.find(({ id }) => id === preset);
   const issuers = data.issuersQuery.data?.issuers;
@@ -409,34 +446,57 @@ export function AddProvider({
     pick(id);
     setStep('details');
   };
-  const switchPath = (next: AddPath) => {
-    if (preset && next !== path) {
-      const { name } = draftsFor(preset, next).issuer;
-      const untouched = issuer.name === start.issuer.name;
-      // By hand there is no question about the account, only the issuer URL.
-      const issuerUrl =
-        next === 'manual' && !issuer.issuerUrl.trim()
-          ? accountIssuerUrl(preset, account)
-          : null;
-      setIssuer({
-        ...issuer,
-        ...(untouched ? { name } : {}),
-        ...(issuerUrl ? { issuerUrl } : {}),
-      });
-      setStart({ ...start, issuer: { ...start.issuer, name } });
+  const convertTo = (next: AddPath) => {
+    if (!preset) {
+      if (next === 'agent') pick('google_workspace', next);
+      return;
     }
-    if (next === 'agent' && !preset) pick('google_workspace', next);
-    setPath(next);
+    const { name } = draftsFor(preset, next).issuer;
+    const untouched = issuer.name === start.issuer.name;
+    // By hand there is no question about the account, only the issuer URL and
+    // the tenant in the rule.
+    const byHand = next === 'manual';
+    const issuerUrl =
+      byHand && !issuer.issuerUrl.trim()
+        ? accountIssuerUrl(preset, account)
+        : null;
+    const tenantId = byHand ? entraTenantId(account) : null;
+    setIssuer({
+      ...issuer,
+      ...(untouched ? { name } : {}),
+      ...(issuerUrl ? { issuerUrl } : {}),
+    });
+    if (tenantId) {
+      setRule({
+        ...rule,
+        conditions: rule.conditions.map((row) =>
+          row.claim.trim() === 'tid' && !row.value.trim()
+            ? { ...row, value: tenantId }
+            : row,
+        ),
+      });
+    }
+    setStart({ ...start, issuer: { ...start.issuer, name } });
   };
+  // The address decides the tab, also after Back.
+  const [shownPath, setShownPath] = useState(path);
+  if (shownPath !== path) {
+    setShownPath(path);
+    convertTo(path);
+  }
 
   const audiences = splitList(issuer.audiences);
-  const typedIssuerErrors = issuerErrors(issuer, { allowBlank: true });
+  const taken = useTaken(issuer);
+  const typedIssuerErrors = {
+    ...issuerErrors(issuer, { allowBlank: true }),
+    ...taken.errors,
+  };
   const typedRuleErrors = ruleErrors(rule, {
     audiences,
     allowBlank: true,
     github: preset === 'github_actions',
   });
-  const allIssuerErrors = issuerErrors(issuer);
+  const allIssuerErrors = { ...issuerErrors(issuer), ...taken.errors };
   const allRuleErrors = ruleErrors(rule, {
     audiences,
     github: preset === 'github_actions',
@@ -478,7 +538,7 @@ export function AddProvider({
     setStep('details');
     issuerShown.showAll();
     ruleShown.showAll();
-    requestAnimationFrame(() => focusFirstError(detailsRef.current));
+    showErrors.current = true;
   };
 
   const presetId = preset ?? 'custom_oidc';
@@ -486,6 +546,17 @@ export function AddProvider({
     ? resolveEffectiveJwksUri(IDP_PRESETS[presetId], issuer.issuerUrl)
     : null;
 
+  // The pending state arrives a render late; a double click is faster.
+  const creating = useRef(false);
+  const add = async () => {
+    if (creating.current) return;
+    creating.current = true;
+    try {
+      await create();
+    } finally {
+      creating.current = false;
+    }
+  };
   const create = async () => {
     if (
       !ruleLater &&
@@ -506,6 +577,10 @@ export function AddProvider({
         setCreated(target);
       }
     } catch (cause) {
+      if (taken.note(cause)) {
+        backToDetails();
+        return;
+      }
       setError(errorText(cause, 'Could not add the identity provider.'));
       return;
     }
@@ -520,7 +595,7 @@ export function AddProvider({
       }
     }
     toast.success(
-      `Added ${target.name}${target.enabled ? '' : ', turned off'}${ruleLater ? ', without a rule' : ''}`,
+      `${target.name} added${target.enabled ? '' : ', turned off'}${ruleLater ? ', without a rule' : ''}`,
     );
     guard.release();
     onLeave(target.id);
@@ -554,7 +629,12 @@ export function AddProvider({
       jwksUri: usable('jwksUri'),
       inlineJwks: usable('inlineJwks'),
       issuerEnabled: issuer.enabled,
-      ...claimInput(rule, typedRuleErrors, presetId),
+      ...claimInput(
+        rule,
+        typedRuleErrors,
+        presetId,
+        entraTenantId(usableAccount),
+      ),
       rule: ruleLater
         ? null
         : {
@@ -614,10 +694,10 @@ export function AddProvider({
   const connectNext = (
     <Link
       to="/connect"
-      search={{ auth: 'federation' } as never}
+      search={{ auth: 'federation' }}
       className={cx(SECTION_LINK_CLASS, 'self-start')}
     >
-      Set up a client in Connect
+      Set up a tool in Connect
     </Link>
   );
   const adminField = (
@@ -736,7 +816,7 @@ export function AddProvider({
       tone="warning"
       title={`${twin.name} already uses this address`}
       action={
-        <Button onClick={() => onLeave(twin.id)}>{`Open ${twin.name}`}</Button>
+        <Button onClick={() => leaveTo(twin.id)}>{`Open ${twin.name}`}</Button>
       }
     >
       Add a rule there instead of adding it twice.
@@ -783,6 +863,7 @@ export function AddProvider({
     presetId === 'github_actions' ||
     (presetId === 'custom_oidc' && rule.mode === 'explicit_principal')
   );
+  const asks = askAdmin || askProxy || hasQuestions(presetId, ruleLater);
   const agentPath = (prompt: string) => (
     <div
       ref={detailsRef}
@@ -793,45 +874,49 @@ export function AddProvider({
         {loadNotice}
         <ProviderTiles value={presetId} onChange={(id) => pick(id)} />
       </Section>
-      <AgentQuestions
-        key={presetId}
-        preset={presetId}
-        account={account}
-        onAccount={setAccount}
-        issuer={issuer}
-        onIssuer={(patch) => setIssuer({ ...issuer, ...patch })}
-        issuerError={typedIssuerErrors.issuerUrl}
-        rule={rule}
-        onRule={(patch) => setRule({ ...rule, ...patch })}
-        ruleErrors={typedRuleErrors}
-        ruleLater={ruleLater}
-        principals={data.principalsQuery.data?.principals ?? null}
-        addresses={
-          askAdmin || askProxy ? (
-            <>
-              {askAdmin ? adminField : null}
-              {askProxy ? proxyField : null}
-            </>
-          ) : null
-        }
-      />
+      {asks ? (
+        <AgentQuestions
+          key={presetId}
+          preset={presetId}
+          account={account}
+          onAccount={setAccount}
+          issuer={issuer}
+          onIssuer={(patch) => setIssuer({ ...issuer, ...patch })}
+          issuerError={typedIssuerErrors.issuerUrl}
+          rule={rule}
+          onRule={(patch) => setRule({ ...rule, ...patch })}
+          ruleErrors={typedRuleErrors}
+          ruleLater={ruleLater}
+          principals={data.principalsQuery.data?.principals ?? null}
+          addresses={
+            askAdmin || askProxy ? (
+              <>
+                {askAdmin ? adminField : null}
+                {askProxy ? proxyField : null}
+              </>
+            ) : null
+          }
+        />
+      ) : null}
       {twin ? (
         <Notice
           title={`${twin.name} is already added`}
           action={
-            <Button onClick={() => onLeave(twin.id)}>
+            <Button onClick={() => leaveTo(twin.id)}>
               {`Open ${twin.name}`}
             </Button>
           }
         ></Notice>
       ) : null}
-      <Section title="3. Copy the prompt and paste it into your coding agent">
+      <Section
+        title={`${asks ? 3 : 2}. Copy the prompt and paste it into your coding agent`}
+      >
         <div className="flex flex-col gap-4">
           <CopyButton
             text={prompt}
             label="Copy setup prompt"
             noun="Setup prompt"
-            onCopied={() => setHandedOver(true)}
+            onCopied={() => setHandedOver(work)}
           />
           <p className="max-w-[65ch] text-body-sm text-text-muted">
             Needs {agentBrowses ? 'a browser tool and ' : ''}
@@ -925,7 +1010,8 @@ export function AddProvider({
           </div>
         </Disclosure>
       </div>
-      {connectNext}
+      {/* Nothing to connect to before the agent has set it up. */}
+      {handedOver ? connectNext : null}
     </div>
   );
 
@@ -938,7 +1024,7 @@ export function AddProvider({
           variant="ghost"
           className="-ml-3 max-w-none self-start !whitespace-nowrap"
           iconLeft={<ChevronLeft strokeWidth={1.75} />}
-          onClick={() => onLeave(created?.id)}
+          onClick={() => leaveTo(created?.id)}
         >
           All identity providers
         </Button>
@@ -956,7 +1042,7 @@ export function AddProvider({
           ariaLabel="How to add it"
           idPrefix="add-provider"
           value={path}
-          onChange={switchPath}
+          onChange={(next) => onGo({ path: next, step: 'provider' })}
           items={[
             { value: 'agent', label: 'Automated setup' },
             { value: 'manual', label: 'By hand' },
@@ -975,7 +1061,9 @@ export function AddProvider({
             steps={STEPS.map((item) =>
               item.id === 'provider' && guide
                 ? { ...item, summary: guide.name }
-                : item,
+                : item.id === 'details'
+                  ? { ...item, incomplete: mistyped || missing.length > 0 }
+                  : item,
             )}
             current={step}
             onSelect={(id) => {
@@ -1153,7 +1241,7 @@ export function AddProvider({
                           variant="primary"
                           loading={pending}
                           disabled={!canCreate || missing.length > 0}
-                          onClick={() => void create()}
+                          onClick={() => void add()}
                         >
                           {!created
                             ? `Add ${issuer.name.trim() || 'identity provider'}`
@@ -1169,7 +1257,6 @@ export function AddProvider({
                           Back
                         </Button>
                       </div>
-                      {connectNext}
                     </>
                   ) : (
                     <>
@@ -1194,7 +1281,12 @@ export function AddProvider({
                       ) : null}
                       {commands}
                       <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-5">
-                        <Button onClick={() => onLeave()}>
+                        <Button
+                          onClick={() => {
+                            guard.release();
+                            onLeave();
+                          }}
+                        >
                           Done, show identity providers
                         </Button>
                         <Button
@@ -1204,7 +1296,6 @@ export function AddProvider({
                           Back
                         </Button>
                       </div>
-                      {connectNext}
                     </>
                   )}
                 </div>
@@ -1213,7 +1304,15 @@ export function AddProvider({
           </div>
         </div>
       )}
-      <DirtyGuardDialog guard={guard} subject="the new identity provider" />
+      {created ? (
+        <DirtyGuardDialog
+          guard={guard}
+          title="Leave without a rule?"
+          confirmLabel="Leave without a rule"
+        />
+      ) : (
+        <DirtyGuardDialog guard={guard} subject="the new identity provider" />
+      )}
       {zeroCaps.dialog}
     </DocumentFrame>
   );

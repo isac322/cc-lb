@@ -11,13 +11,14 @@ import type {
   CacheKeepaliveGap,
   CacheKeepaliveTurn,
 } from '../../../lib/cacheKeepaliveApi';
+import { useNumbers } from '../../../lib/numbers';
 import { cx } from '../../ui/primitives';
 import { fmtUsdPlain, fmtUsdSigned } from './money';
 import {
   buildRailPoints,
-  compactTokens,
   deltaLabel,
   fullTimestamp,
+  inSentence,
   type RailPoint,
   railTime,
 } from './sessionTimeline';
@@ -116,6 +117,7 @@ function PointDetails({
   placeBelow: boolean;
   id: string;
 }) {
+  const numbers = useNumbers();
   const rows: [string, string][] = [
     ['Time', point.absTime],
     ['Since the last message', point.sinceUserReq],
@@ -125,9 +127,9 @@ function PointDetails({
     rows.push(
       [
         point.spendEstimated ? 'Spent (estimate)' : 'Spent',
-        fmtUsdPlain(point.spent ?? null),
+        fmtUsdPlain(point.spent ?? null, numbers),
       ],
-      ['Net', fmtUsdSigned(point.net ?? null)],
+      ['Net', fmtUsdSigned(point.net ?? null, numbers)],
       ['Next message', point.followUp ?? 'Unknown'],
     );
   }
@@ -178,9 +180,9 @@ function PointDetails({
 const outcomeOf = (gap: CacheKeepaliveGap, at: string) => {
   switch (gap.ending_kind) {
     case 'followup_hit':
-      return `Next message at ${at}`;
+      return `Next message ${at}`;
     case 'followup_before_expiry':
-      return `Not needed, next message at ${at}`;
+      return `Not needed, next message ${at}`;
     case 'followup_pending':
       return 'Waiting to confirm the next message';
     case 'scheduled_waiting':
@@ -203,7 +205,6 @@ export function TimeRail({
   maxAttempts,
   renewalScheduled,
   placeDetailsBelow,
-  timeZone,
   turns,
   synthesized,
 }: {
@@ -214,23 +215,17 @@ export function TimeRail({
   maxAttempts: number;
   renewalScheduled: boolean;
   placeDetailsBelow: boolean;
-  timeZone: string;
   turns: Array<CacheKeepaliveTurn | undefined>;
   synthesized: boolean;
 }) {
+  const numbers = useNumbers();
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
   const [stopId, setStopId] = useState('start');
   const railRef = useRef<HTMLDivElement>(null);
   const detailsId = useId();
-  const points = buildRailPoints(
-    gap,
-    maxAttempts,
-    timeZone,
-    turns,
-    synthesized,
-  );
+  const points = buildRailPoints(gap, maxAttempts, numbers, turns, synthesized);
   const activeId = pinnedId ?? hoveredId ?? focusedId;
   const activePoint = points.find((point) => point.id === activeId) ?? null;
   const tabStop = points.some((point) => point.id === stopId)
@@ -296,14 +291,14 @@ export function TimeRail({
         <div className="flex flex-wrap items-baseline gap-x-2">
           <h4 className="text-body font-medium text-text">{title}</h4>
           <span className="text-body-sm text-text-muted">
-            idle from {railTime(gap.pause_at_ms, timeZone)}
+            idle from {inSentence(railTime(gap.pause_at_ms, numbers))}
             {showTokens && gap.cached_tokens > 0
-              ? `, ${compactTokens(gap.cached_tokens)} tokens cached`
+              ? `, ${numbers.compact(gap.cached_tokens)} tokens cached`
               : ''}
           </span>
         </div>
         <span className="text-body font-medium text-text">
-          {fmtUsdSigned(gap.net_pnl_usd)}
+          {fmtUsdSigned(gap.net_pnl_usd, numbers)}
         </span>
       </div>
       <div
@@ -375,7 +370,7 @@ export function TimeRail({
       <div className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 text-body-sm text-text-muted">
         <span>
           {count > 0
-            ? `${count} ${count === 1 ? 'renewal' : 'renewals'}, ${fmtUsdPlain(gap.spent_usd)} spent`
+            ? `${count} ${count === 1 ? 'renewal' : 'renewals'}, ${fmtUsdPlain(gap.spent_usd, numbers)} spent`
             : renewalScheduled
               ? `Next renewal ${length} after the last message`
               : 'No renewals'}
@@ -383,7 +378,7 @@ export function TimeRail({
         <span>
           {outcomeOf(
             gap,
-            railTime(gap.ending_at_ms, timeZone, gap.pause_at_ms),
+            inSentence(railTime(gap.ending_at_ms, numbers, gap.pause_at_ms)),
           )}
           {count > 0 || !renewalScheduled ? `, ${length} idle` : ''}
         </span>
@@ -396,7 +391,7 @@ export function TimeRail({
               {' '}
               until{' '}
               <time dateTime={new Date(gap.natural_expiry_ms).toISOString()}>
-                {fullTimestamp(gap.natural_expiry_ms, timeZone)}
+                {inSentence(fullTimestamp(gap.natural_expiry_ms, numbers))}
               </time>
             </>
           ) : null}

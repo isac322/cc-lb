@@ -1,6 +1,7 @@
 // This calendar month (UTC) of an API-key upstream: tokens, cost at list price
 // and the balance, which no provider API returns. A billing stop replaces the
 // balance, with its remedy below.
+
 import { ExternalLink } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type {
@@ -14,28 +15,12 @@ import {
   pricingQualifier,
 } from '../../lib/pricingCompleteness';
 import type { ProviderFamily } from '../../lib/providers';
-import {
-  Button,
-  buttonClassName,
-  cx,
-  Notice,
-  Skeleton,
-  StatusBadge,
-} from '../ui/primitives';
+import { LoadFailure } from '../ui/LoadFailure';
+import { NoticeDetails } from '../ui/NoticeDetails';
+import { buttonClassName, cx, Skeleton, StatusBadge } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { CONSOLE_BILLING_URL } from './connect/apiKeyCopy';
 import { ConsoleLink } from './connect/parts';
-import { NoticeDetails } from './page/NoticeDetails';
-
-/** `Nov 1`: months and grants begin and end at UTC midnight. */
-export function utcDay(unixSecs: number, year = false): string {
-  return new Date(unixSecs * 1000).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    ...(year ? { year: 'numeric' } : {}),
-    timeZone: 'UTC',
-  });
-}
 
 const STOP_LABEL: Record<KeyBillingStopKind, string> = {
   credits_exhausted: 'Out of credits',
@@ -312,7 +297,7 @@ export function CreditStrip({
   /** Beside the balance, e.g. "Track credit grant". */
   balanceAction?: ReactNode;
 }) {
-  const { compact, exact, cost } = useNumbers();
+  const { compact, exact, cost, utcDay } = useNumbers();
   const loading = month === undefined && isLoading;
   // A stale report is still the provider's own figure.
   const reported =
@@ -464,20 +449,12 @@ export function CreditStrip({
         </p>
       ) : null}
       {!loading && loadError ? (
-        <Notice
-          title={
-            month === undefined
-              ? 'Could not load this month'
-              : 'Could not refresh usage'
-          }
-          action={
-            <Button aria-label="Retry this month" onClick={onRetry}>
-              Retry
-            </Button>
-          }
-        >
-          <NoticeDetails code={loadError} />
-        </Notice>
+        <LoadFailure
+          what={month === undefined ? 'this month' : 'usage'}
+          stale={month !== undefined}
+          error={new Error(loadError)}
+          onRetry={onRetry}
+        />
       ) : null}
     </div>
   );

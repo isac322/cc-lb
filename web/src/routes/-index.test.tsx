@@ -746,7 +746,7 @@ describe('Provider page', () => {
       expect(names()).toEqual(['Zero', 'Known', 'Unknown']);
     });
 
-    it('opens the exact cost by category, with what was never split', async () => {
+    it('opens the cost by category, with what was never split', async () => {
       const user = userEvent.setup();
       overviewServer({
         upstreams: [claude],
@@ -764,11 +764,11 @@ describe('Provider page', () => {
         },
       });
       await openPage();
-      await user.click(
-        await screen.findByRole('button', {
-          name: 'Ada cost $0.8000, show breakdown',
-        }),
-      );
+      const cost = await screen.findByRole('button', {
+        name: 'Ada cost $0.80, show breakdown',
+      });
+      cost.focus();
+      await user.keyboard('{Enter}');
       const popover = (await screen.findByText('Total')).closest(
         '[role="dialog"], [data-popup], [popover]',
       );
@@ -802,7 +802,7 @@ describe('Provider page', () => {
       expect(open).toHaveBeenCalledExactlyOnceWith(
         expect.stringContaining('/principals?selectedId=a'),
         '_blank',
-        'noopener,noreferrer',
+        'noopener',
       );
       expect(router.state.location.pathname).toBe('/providers/anthropic');
       await user.click(cell);
@@ -810,6 +810,87 @@ describe('Provider page', () => {
         expect(router.state.location.href).toBe('/principals?selectedId=a'),
       );
     });
+  });
+
+  it('leaves no trap for Back behind a provider that is not set up', async () => {
+    overviewServer({ upstreams: [claude, codex] });
+    const { router } = await renderOverview('/logs');
+    await router.navigate({ to: '/providers/gemini' as never });
+    await waitFor(() => expect(router.state.location.pathname).toBe('/'));
+    router.history.back();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/logs'));
+  });
+
+  describe('what the address keeps', () => {
+    const three = {
+      upstreams: [claude],
+      principals: { a: 'Ada', b: 'Bob' },
+      use: {
+        anthropic: {
+          a: { request_count: 1, virtual_cost_micros: 5_000_000 },
+          b: { request_count: 9, virtual_cost_micros: 1_000_000 },
+        },
+      },
+    };
+
+    it('brings the order of the principals back after Back', async () => {
+      const user = userEvent.setup();
+      overviewServer(three);
+      const { router } = await openPage();
+      await user.click(await screen.findByRole('button', { name: 'Requests' }));
+      await waitFor(() =>
+        expect(router.state.location.search).toMatchObject({
+          sort: 'requests',
+        }),
+      );
+      await user.click(screen.getAllByTestId('top-principal-row')[0]!);
+      await waitFor(() =>
+        expect(router.state.location.href).toBe('/principals?selectedId=b'),
+      );
+      router.history.back();
+      const rows = await screen.findAllByTestId('top-principal-row');
+      expect(rows[0]?.textContent).toContain('Bob');
+    });
+
+    it('names requests and tokens on phones too, where their columns are gone', async () => {
+      overviewServer(three);
+      await openPage();
+      const [row] = await screen.findAllByTestId('top-principal-row');
+      expect(row?.textContent).toContain('1 request, 0 tokens');
+      expect(
+        screen.getByRole('combobox', { name: 'Sort principals' }),
+      ).toBeDefined();
+      expect(
+        within(await section('Top principals'))
+          .getByRole('link', { name: /View all/ })
+          .getAttribute('href'),
+      ).toBe('/principals?sort=cost');
+    });
+  });
+
+  it('shows the newest step as soon as the traffic cursor has focus', async () => {
+    const user = userEvent.setup();
+    overviewServer({
+      upstreams: [claude],
+      summary: summary({ request_count: 5 }, [
+        bucket({ bucket_start_unix_secs: nowSecs() - 2 * HOUR }),
+        bucket({ request_count: 5 }),
+      ]),
+    });
+    await openPage();
+    const slider = await screen.findByRole('slider', {
+      name: 'Traffic time cursor',
+    });
+    slider.focus();
+    await waitFor(() =>
+      expect(slider.getAttribute('aria-valuetext')).toContain('Requests'),
+    );
+    const newest = Number(slider.getAttribute('aria-valuenow'));
+    await user.keyboard('{ArrowLeft}');
+    const before = Number(slider.getAttribute('aria-valuenow'));
+    expect(before).toBeLessThan(newest);
+    await user.keyboard('{ArrowRight}');
+    expect(Number(slider.getAttribute('aria-valuenow'))).toBe(newest);
   });
 
   describe('upstreams', () => {
@@ -1076,5 +1157,55 @@ describe('Provider page', () => {
       expect(document.querySelectorAll('[data-request-id]')).toHaveLength(60);
       expect(screen.queryByText('No older requests')).toBeNull();
     });
+  });
+});
+
+describe('Principal usage on Overview', () => {
+  const crowd = () => {
+    const ids = Array.from({ length: 12 }, (_, index) => `p${index}`);
+    return {
+      upstreams: [claude, codex],
+      principals: Object.fromEntries(ids.map((id) => [id, `Team ${id}`])),
+      use: {
+        anthropic: Object.fromEntries(
+          ids.map((id) => [
+            id,
+            { request_count: 1, virtual_cost_micros: 1_000_000 },
+          ]),
+        ),
+      },
+    };
+  };
+
+  it('holds its height while it is filtered, and says whose the sum is', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(640);
+    overviewServer(crowd());
+    const { router } = await renderOverview();
+    const field = await screen.findByRole('searchbox', {
+      name: 'Filter principals by name',
+    });
+    const usage = within(await section('Principal usage'));
+    expect(usage.getByText('Total')).toBeDefined();
+    await user.type(field, 'p11');
+    const row = usage.getByTestId('multi-provider-principal-row');
+    expect(row.closest<HTMLElement>('[style]')?.style.minHeight).toBe('640px');
+    expect(usage.queryByText('Total')).toBeNull();
+    expect(usage.getByText('All principals')).toBeDefined();
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ q: 'p11' }),
+    );
+
+    // Back from a principal finds the filter as it was.
+    await user.click(row);
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe('/principals'),
+    );
+    router.history.back();
+    expect(
+      await screen.findByRole<HTMLInputElement>('searchbox', {
+        name: 'Filter principals by name',
+      }),
+    ).toHaveProperty('value', 'p11');
   });
 });

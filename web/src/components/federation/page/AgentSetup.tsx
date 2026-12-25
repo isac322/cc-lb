@@ -147,6 +147,19 @@ function WhoField({
   );
 }
 
+/** Without a rule, some providers leave nothing to ask. */
+export function hasQuestions(
+  preset: AdminIdpPreset,
+  ruleLater: boolean,
+): boolean {
+  return (
+    !ruleLater ||
+    preset === 'okta' ||
+    preset === 'entra_id' ||
+    preset === 'custom_oidc'
+  );
+}
+
 /**
  * Only what neither the agent nor the provider can know. The prompt below
  * leaves out an unusable value at once, so its error shows at once too.
@@ -182,10 +195,10 @@ export function AgentQuestions({
   const who = { rule, onRule, errors: ruleErrors };
   const shared = rule.mode === 'explicit_principal';
 
-  const accountField = (label: string, placeholder: string) => {
+  const accountField = (label: string, placeholder: string, hint?: string) => {
     const error = accountError(preset, account);
     return (
-      <Field label={label} error={error}>
+      <Field label={label} hint={hint} error={error}>
         <Input
           value={account}
           placeholder={placeholder}
@@ -202,11 +215,7 @@ export function AgentQuestions({
     <WhoField
       {...who}
       label="Company email domain"
-      hint={
-        preset === 'entra_id' && !rule.allowUnverifiedEmail
-          ? 'Also needs Accept unverified email, under More options.'
-          : 'Everyone at this domain may sign in.'
-      }
+      hint="Everyone at this domain may sign in."
       placeholder="company.com"
       field="email_domain"
     />
@@ -256,11 +265,12 @@ export function AgentQuestions({
           </>
         );
       case 'entra_id':
-        return (
-          <>
-            {accountField('Tenant domain or ID', 'company.com')}
-            {ruleLater ? null : emailDomain}
-          </>
+        return accountField(
+          'Tenant domain or ID',
+          'company.com',
+          !ruleLater && askedCondition(rule, 'exact_claim', 'tid')
+            ? 'Everyone in this tenant may sign in.'
+            : undefined,
         );
       case 'github_actions':
         return ruleLater ? null : (
@@ -310,7 +320,6 @@ export function AgentQuestions({
       }
     }
   };
-  const content = questions();
 
   return (
     <Section title="2. Fill in what you know (optional)">
@@ -339,14 +348,10 @@ export function AgentQuestions({
             ]}
           />
         ) : null}
-        {content || addresses ? (
-          <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
-            {content}
-            {addresses}
-          </div>
-        ) : (
-          <p className="text-body text-text-muted">Nothing.</p>
-        )}
+        <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
+          {questions()}
+          {addresses}
+        </div>
       </div>
     </Section>
   );

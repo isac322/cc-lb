@@ -1,8 +1,17 @@
 import { Link } from '@tanstack/react-router';
-import { Copy, History, Link2, Pencil, Plus, Trash2 } from 'lucide-react';
+import {
+  Copy,
+  History,
+  Link2,
+  Pencil,
+  Plus,
+  Power,
+  Trash2,
+} from 'lucide-react';
 import { type FederationIssuer, isPermissionDenied } from '../../../lib/api';
 import { auditLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
+import { useFederationConnect } from '../../../lib/queries';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu } from '../../kit/OverflowMenu';
 import { type StatusPart, StatusSentence } from '../../kit/StatusSentence';
@@ -13,20 +22,19 @@ import {
   DetailRows,
   DetailSection,
 } from '../../ui/DetailPane';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { PermissionState } from '../../ui/PermissionState';
 import {
   Button,
   EmptyState,
-  Notice,
   SECTION_LINK_CLASS,
   Skeleton,
 } from '../../ui/primitives';
 import { ConnectChoice } from './ConnectChoice';
-import { errorText } from './errors';
 import type { EditorRequest } from './FederationPage';
 import { IdentityTable } from './IdentityTable';
 import { CopyValue } from './parts';
-import type { RiskyAction } from './RiskDialogs';
+import { ADD_RULE_ID, type RiskyAction } from './RiskDialogs';
 import { RuleList } from './RuleList';
 import { countOf } from './ruleWords';
 import type { FederationData } from './useFederationData';
@@ -91,7 +99,11 @@ export function IssuerDetail({
   onRisk: (action: RiskyAction) => void;
 }) {
   const { copy } = useCopyButton();
-  const { momentLabel } = useNumbers();
+  const { momentLabel, exact, context } = useNumbers();
+  const connect = useFederationConnect().data;
+  // Connect would open on another provider.
+  const inConnect =
+    issuer.enabled && !connect?.hidden_issuer_ids.includes(issuer.id);
   const { rulesQuery, identitiesQuery } = data;
   const rules = data.rulesByIssuer?.get(issuer.id) ?? [];
   const identities = data.identitiesByIssuer?.get(issuer.id) ?? [];
@@ -105,6 +117,7 @@ export function IssuerDetail({
     onEdit({ kind: 'rule', issuerId: issuer.id, ruleId: null });
   const addRuleButton = (
     <Button
+      id={ADD_RULE_ID}
       iconLeft={<Plus strokeWidth={1.75} />}
       disabled={!canEditRules}
       onClick={addRule}
@@ -147,12 +160,14 @@ export function IssuerDetail({
                   id: 'copy-url',
                   label: 'Copy issuer URL',
                   icon: <Link2 />,
+                  description: issuer.issuer_url,
                   onSelect: () => void copy(issuer.issuer_url, 'Issuer URL'),
                 },
                 {
                   id: 'copy-id',
                   label: 'Copy ID',
                   icon: <Copy />,
+                  description: issuer.id,
                   onSelect: () => void copy(issuer.id, 'Identity provider ID'),
                 },
                 {
@@ -160,6 +175,14 @@ export function IssuerDetail({
                   label: 'Open in Audit',
                   icon: <History />,
                   to: auditLink({ kind: 'issuer', id: issuer.id }),
+                },
+                {
+                  id: 'power',
+                  label: issuer.enabled ? 'Turn off' : 'Turn on',
+                  icon: <Power />,
+                  disabledReason: editReason,
+                  onSelect: () =>
+                    onRisk({ kind: 'switch-issuer', id: issuer.id }),
                 },
                 {
                   id: 'delete',
@@ -170,7 +193,7 @@ export function IssuerDetail({
                   disabledReason:
                     editReason ??
                     (rules.length > 0
-                      ? `Delete its ${countOf(rules.length, 'rule')} first`
+                      ? `Delete its ${countOf(rules.length, 'rule', context)} first`
                       : undefined),
                   onSelect: () =>
                     onRisk({ kind: 'delete-issuer', id: issuer.id }),
@@ -193,15 +216,12 @@ export function IssuerDetail({
         {isPermissionDenied(rulesQuery.error) ? (
           <PermissionState headingLevel={4} />
         ) : rulesQuery.isError ? (
-          <Notice
-            tone="danger"
-            title="Could not load the rules"
-            action={
-              <Button onClick={() => void rulesQuery.refetch()}>Retry</Button>
-            }
-          >
-            {errorText(rulesQuery.error, 'The server did not answer.')}
-          </Notice>
+          <LoadFailure
+            what="the rules"
+            error={rulesQuery.error}
+            onRetry={rulesQuery.refetch}
+            retrying={rulesQuery.isFetching}
+          />
         ) : null}
         {rulesQuery.isError ? null : !data.rulesByIssuer ? (
           <SectionSkeleton label="Loading rules" />
@@ -234,29 +254,26 @@ export function IssuerDetail({
           data.identitiesCapped ? 'from the 200 latest identities' : undefined
         }
         action={
-          <Link
-            to="/connect"
-            search={{ auth: 'federation' } as never}
-            className={SECTION_LINK_CLASS}
-          >
-            Set up a client in Connect
-          </Link>
+          inConnect ? (
+            <Link
+              to="/connect"
+              search={{ auth: 'federation', issuer: issuer.id }}
+              className={SECTION_LINK_CLASS}
+            >
+              Set up a tool in Connect
+            </Link>
+          ) : undefined
         }
       >
         {isPermissionDenied(identitiesQuery.error) ? (
           <PermissionState headingLevel={4} />
         ) : identitiesQuery.isError ? (
-          <Notice
-            tone="danger"
-            title="Could not load who signed in"
-            action={
-              <Button onClick={() => void identitiesQuery.refetch()}>
-                Retry
-              </Button>
-            }
-          >
-            {errorText(identitiesQuery.error, 'The server did not answer.')}
-          </Notice>
+          <LoadFailure
+            what="who signed in"
+            error={identitiesQuery.error}
+            onRetry={identitiesQuery.refetch}
+            retrying={identitiesQuery.isFetching}
+          />
         ) : !data.identitiesByIssuer ? (
           <SectionSkeleton label="Loading identities" />
         ) : identities.length === 0 ? (
@@ -331,7 +348,7 @@ export function IssuerDetail({
             <CopyValue value={issuer.id} label="identity provider ID" />
           </DetailRow>
           <DetailRow label="Revision">
-            {`${issuer.revision}, changed ${momentLabel(issuer.updated_at_unix_secs)}`}
+            {`${exact(issuer.revision)}, changed ${momentLabel(issuer.updated_at_unix_secs)}`}
             {issuer.seeded_by_config ? '. First created from cc-lb.toml.' : ''}
           </DetailRow>
         </DetailRows>

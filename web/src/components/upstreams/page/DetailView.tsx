@@ -68,6 +68,7 @@ import {
   UsageReportLinkGuide,
   UsageReportSetupProgress,
 } from '../UsageReportLink';
+import { useUndoRevision } from '../undoRevision';
 import { WifDetailSection } from '../WifDetailSection';
 import { WarmupCardMinimal } from '../warmup/WarmupCardMinimal';
 import { ConnectionDetails } from './ConnectionDetails';
@@ -216,7 +217,7 @@ export function DetailView({
   upstream,
   onBack,
   onConnect,
-  onSelectUpstream,
+  onDeleted = onBack,
   onCreateAndLinkWif,
   onCreateAndLinkApiKey,
   onDeleting,
@@ -225,7 +226,8 @@ export function DetailView({
   onBack: () => void;
   /** Opens the shared connect dialog for this provider. */
   onConnect: () => void;
-  onSelectUpstream?: (id: string) => void;
+  /** After a delete; the list decides what opens next and takes focus. */
+  onDeleted?: () => void;
   onCreateAndLinkWif?: (source: Upstream) => void;
   onCreateAndLinkApiKey?: (source: Upstream) => void;
   /** Told while a delete runs, and with false when it failed. */
@@ -268,17 +270,11 @@ export function DetailView({
   const identity = useIdentity(upstream, isSubscription);
   const wif = useWifAvailability(upstream);
 
-  const select = (selectedId: string) =>
-    onSelectUpstream
-      ? onSelectUpstream(selectedId)
-      : void navigate({ search: (previous) => ({ ...previous, selectedId }) });
-
   // ─── Layout ────────────────────────────────────────────────────────────────
-  const { view } = search;
+  const { view, metric } = search;
   const tab = view === 'setup' ? 'setup' : 'usage';
   const setTab = (next: 'usage' | 'setup') =>
     void navigate({
-      replace: true,
       resetScroll: false,
       search: (previous) => ({ ...previous, view: next }),
     });
@@ -316,8 +312,6 @@ export function DetailView({
   const [reportingOpen, setReportingOpen] = useState(false);
   const [usageGuideOpen, setUsageGuideOpen] = useState(false);
   const replace = () => setChange('replace');
-  const mayChange =
-    change === 'replace' && !isWif ? canReplace || mayEditTarget : canReplace;
   const toWif = change === 'to-wif' || (change === 'replace' && isWif);
 
   const handledReconnect = useRef(false);
@@ -361,7 +355,6 @@ export function DetailView({
   };
 
   // ─── API usage ─────────────────────────────────────────────────────────────
-  const [metric, setMetric] = useState<'tokens' | 'cost'>('tokens');
   const usageQ = useUpstreamKeyUsage(
     isSubscription ? null : upstream.id,
     range,
@@ -398,6 +391,7 @@ export function DetailView({
 
   // ─── On, off, delete ───────────────────────────────────────────────────────
   const toggle = useUpdateUpstreamWarmupSettings();
+  const undoRevision = useUndoRevision();
   const remove = useDeleteUpstream();
   const [risky, setRisky] = useState<RiskyAction | null>(null);
   const saveEnabled = (
@@ -423,12 +417,22 @@ export function DetailView({
       );
       setRisky(null);
       undoToast({
+        key: `upstream:${upstream.id}:enabled`,
         message: `${upstream.name} is ${enabled ? 'on' : 'off'}${
           warmup ? `, and its warm-up is ${enabled ? 'on' : 'off'} too` : ''
         }`,
         onUndo: () => {
-          saveEnabled(!enabled, warmup, updated.spec_revision).catch(
-            (error: unknown) => reportFailure(notSwitched(!enabled), error),
+          saveEnabled(
+            !enabled,
+            warmup,
+            undoRevision(
+              updated,
+              (now) =>
+                now.enabled === enabled &&
+                (!warmup || now.warmup_enabled === enabled),
+            ),
+          ).catch((error: unknown) =>
+            reportFailure(notSwitched(!enabled), error),
           );
         },
       });
@@ -454,7 +458,7 @@ export function DetailView({
       id: 'logs',
       label: 'Open in Logs',
       icon: <ScrollText />,
-      to: logsLink({ upstream: upstream.id, range }),
+      to: logsLink({ upstream: upstream.id }),
     },
     {
       id: 'audit',
@@ -504,7 +508,13 @@ export function DetailView({
       range={range}
       onRangeChange={setRange}
       metric={metric}
-      onMetricChange={setMetric}
+      onMetricChange={(next) =>
+        void navigate({
+          replace: true,
+          resetScroll: false,
+          search: (previous) => ({ ...previous, metric: next }),
+        })
+      }
       provenance={provenance}
       month={usageQ.data?.month}
       monthLoading={usageQ.data === undefined && usageQ.isPending}
@@ -522,7 +532,7 @@ export function DetailView({
       }
       wifBillingRecovery={wifRecovery}
       creditGrant={usageQ.data?.credit_grant ?? null}
-      upstreamId={upstream.id}
+      upstream={upstream}
       canEditBudget={canEdit}
       budgetEditorOpen={budgetEditing}
       onBudgetEditorOpenChange={setBudgetEditing}
@@ -622,7 +632,6 @@ export function DetailView({
           canCreate={can('upstreams:create')}
           wifRuntimeEnabled={wif.enabled}
           hasCompatibleWifIdentity={wif.compatible}
-          onSelectUpstream={select}
           onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
           onCreateAndLinkApiKey={
             isSubscription
@@ -739,7 +748,7 @@ export function DetailView({
       {isSubscription ? null : (
         <UpstreamConnectDialog
           target={
-            change === null || !mayChange
+            change === null || !canReplace
               ? null
               : { mode: toWif ? 'wif-replace' : 'replace', upstream }
           }
@@ -771,6 +780,7 @@ export function DetailView({
       ) : null}
       <UpstreamImpactDialog
         state={state}
+        creditGrant={usageQ.data?.credit_grant ?? null}
         action={risky}
         pending={toggle.isPending || remove.isPending}
         error={
@@ -793,7 +803,7 @@ export function DetailView({
             .then(
               () => {
                 toast.success(`${upstream.name} deleted`);
-                onBack();
+                onDeleted();
               },
               () => onDeleting?.(false),
             );

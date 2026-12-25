@@ -26,8 +26,8 @@ export interface CostRow {
   logo?: ReactNode;
   /** The name is an identifier, such as a model. */
   mono?: boolean;
-  /** Set where Logs can filter by it. */
-  provider?: ProviderFamily;
+  /** How Logs filters by it, where it can. */
+  filter?: LogsFilter;
   totals: UsageTotals;
 }
 
@@ -38,8 +38,10 @@ interface CostGroup {
   rows: readonly CostRow[];
 }
 
+type LogsFilter = { provider: ProviderFamily } | { model: string };
+
 type LinkFor = (
-  provider: ProviderFamily,
+  filter: LogsFilter,
   status?: 'errors',
 ) => ReturnType<typeof logsLink>;
 
@@ -144,7 +146,7 @@ function CostRows({
           {title}
         </th>
       </tr>
-      {shown.map(({ id, name, mono, logo, provider, totals }) => {
+      {shown.map(({ id, name, mono, logo, filter, totals }) => {
         const unknown = isIndeterminatePricing(
           totals.pricing.pricing_completeness,
         );
@@ -174,8 +176,8 @@ function CostRows({
             className={NARROW_ROW}
           >
             <TableCell className="@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1 @max-3xl:p-0!">
-              {provider ? (
-                <Link {...linkFor(provider)} className={LINK_CLASS}>
+              {filter ? (
+                <Link {...linkFor(filter)} className={LINK_CLASS}>
                   {label}
                 </Link>
               ) : (
@@ -225,7 +227,7 @@ function CostRows({
             <TableCell numeric className={NARROW_FACT}>
               <Errors
                 totals={totals}
-                to={provider ? linkFor(provider, 'errors') : undefined}
+                to={filter ? linkFor(filter, 'errors') : undefined}
               />
             </TableCell>
           </TableRow>
@@ -261,7 +263,7 @@ function CostRows({
               {open
                 ? 'Show fewer'
                 : [
-                    plural(folded.length, `more ${noun}`),
+                    plural(numbers, folded.length, `more ${noun}`),
                     numbers.cost(foldedCost),
                     shareText(foldedCost),
                   ]
@@ -300,7 +302,7 @@ function Errors({
     </>
   );
   return to && errors > 0 ? (
-    <Link {...to} className={LINK_CLASS}>
+    <Link {...to} className={cx(LINK_CLASS, 'text-accent-text')}>
       <span>{text}</span>
     </Link>
   ) : (

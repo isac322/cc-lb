@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useNumbers } from '../../lib/numbers';
 import type { PrincipalDefaultLimit } from '../../lib/queries';
 import { ImpactDialog } from '../kit/ImpactDialog';
 import { capSentence } from './page/model';
@@ -14,6 +15,7 @@ interface Question {
  * `confirm` resolves to true at once when no cap is 0.
  */
 export function useZeroCapConfirm() {
+  const numbers = useNumbers();
   const [question, setQuestion] = useState<Question | null>(null);
   const [open, setOpen] = useState(false);
   const settle = (confirmed: boolean) => {
@@ -38,7 +40,7 @@ export function useZeroCapConfirm() {
         open={open}
         title={`Refuse every request from ${question.who}?`}
         stops={question.caps.map(
-          (cap) => `${capSentence(cap)}: every request is refused.`,
+          (cap) => `${capSentence(cap, numbers)}: every request is refused.`,
         )}
         confirmLabel="Save with a cap of 0"
         onCancel={() => settle(false)}

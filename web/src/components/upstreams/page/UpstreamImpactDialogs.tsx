@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import type { CreditGrantUsage } from '../../../lib/api';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import {
   capabilitiesOf,
@@ -9,6 +10,7 @@ import {
 import { type Upstream, usePrincipals } from '../../../lib/queries';
 import { isServing, type UpstreamState } from '../../../lib/upstreamState';
 import { ImpactDialog } from '../../kit/ImpactDialog';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import { type ServingImpact, servingImpact } from './servingImpact';
 
 export type RiskyAction = 'turn-off' | 'delete';
@@ -104,6 +106,7 @@ function principalSentences(
 /** Asks before an upstream stops serving, for now or for good. */
 export function UpstreamImpactDialog({
   state,
+  creditGrant,
   action,
   pending,
   error,
@@ -112,6 +115,8 @@ export function UpstreamImpactDialog({
   onCancel,
 }: {
   state: UpstreamState;
+  /** Entered by hand, and gone with the upstream it is kept for. */
+  creditGrant: CreditGrantUsage | null;
   action: RiskyAction | null;
   pending: boolean;
   error: string | null;
@@ -123,6 +128,9 @@ export function UpstreamImpactDialog({
   const provider = providerOf(upstream.kind);
   const { byId, billing } = useUpstreamStates();
   const principals = usePrincipals(action !== null);
+  useOverlayHistory(action !== null, () => {
+    if (!pending) onCancel();
+  });
   const impact = useMemo(
     () =>
       servingImpact(
@@ -172,6 +180,13 @@ export function UpstreamImpactDialog({
   const lost = deleting
     ? [
         credentialLost(upstream),
+        ...(creditGrant
+          ? [
+              creditGrant.label
+                ? `The credit grant “${creditGrant.label}”.`
+                : 'The credit grant.',
+            ]
+          : []),
         ...(links.length > 0
           ? [
               `Its ${links.length === 1 ? 'link' : `${links.length} links`} to ${nameList(links.map((link) => link.peer_name))}. The linked ${links.length === 1 ? 'upstream stays' : 'upstreams stay'}.`,

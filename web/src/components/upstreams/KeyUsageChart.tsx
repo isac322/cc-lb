@@ -1,10 +1,17 @@
-import { useMemo, useState } from 'react';
+import {
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Area,
   AreaChart,
   CartesianGrid,
   ResponsiveContainer,
-  Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
@@ -21,15 +28,10 @@ import type { TimePreset } from '../../lib/timePresets';
 import { niceCeiling, timeTicks } from '../kit/historyGeometry';
 import { PresetRange } from '../kit/PresetRange';
 import { useElementWidth } from '../kit/useElementWidth';
-import { CHART_AXIS, CHART_CURSOR, CHART_GRID } from '../ui/charts';
+import { CHART_AXIS, CHART_GRID } from '../ui/charts';
 import { DetailSection } from '../ui/DetailPane';
-import {
-  Button,
-  cx,
-  Notice,
-  SegmentedControl,
-  Skeleton,
-} from '../ui/primitives';
+import { LoadFailure } from '../ui/LoadFailure';
+import { cx, SegmentedControl, Skeleton } from '../ui/primitives';
 import {
   EmptyValue,
   Table,
@@ -55,49 +57,46 @@ const PERIOD: Record<TimePreset, string> = {
 };
 
 // Model colours share no hue with the quota windows, which keep theirs on every
-// page. A family always starts from its own; its newest model claims it first
-// and the others take free ones, so a model keeps its colour when the range
-// changes and no two rows share a swatch.
+// page. A model's name picks its colour, whatever else is on the chart.
+const MODEL_HUES = [1, 2, 3, 4, 5, 6].map((hue) => `var(--color-model-${hue})`);
 const MODEL_COLORS = [
-  'var(--color-model-1)',
-  'var(--color-model-2)',
-  'var(--color-model-3)',
-  'var(--color-model-4)',
-  'var(--color-model-5)',
-  'var(--color-model-6)',
-] as const;
-const FAMILY_COLOR: readonly [family: string, color: number][] = [
+  ...MODEL_HUES,
+  ...MODEL_HUES.map(
+    (hue) => `color-mix(in oklab, ${hue} 55%, var(--color-text))`,
+  ),
+];
+const FAMILY_HUE: readonly [family: string, hue: number][] = [
   ['opus', 0],
   ['sonnet', 1],
   ['haiku', 2],
   ['fable', 3],
 ];
+/** Colours already given: two names that pick the same one do not share it. */
+const givenColors = new Map<string, number>();
 
 /** Half the width of an axis character, rounded up. */
 const HALF_CHAR_PX = 3.5;
 
-function seriesColors(models: readonly string[]): string[] {
-  const chosen = new Map<string, number>();
-  const taken = new Set<number>();
-  const newestFirst = [...models].sort((a, b) =>
-    b.localeCompare(a, 'en', { numeric: true }),
-  );
-  const claim = (model: string, color: number) => {
-    chosen.set(model, color);
-    taken.add(color);
-  };
-  for (const model of newestFirst) {
-    const own = FAMILY_COLOR.find(([family]) =>
-      model.toLowerCase().includes(family),
-    )?.[1];
-    if (own !== undefined && !taken.has(own)) claim(model, own);
+function colorOf(model: string): string {
+  let color = givenColors.get(model);
+  if (color === undefined) {
+    let hash = 0x811c9dc5;
+    for (const char of model) {
+      hash = Math.imul(hash ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0;
+    }
+    const family = FAMILY_HUE.find(([name]) =>
+      model.toLowerCase().includes(name),
+    );
+    const count = MODEL_COLORS.length;
+    const own = family
+      ? family[1] + (hash % 2) * MODEL_HUES.length
+      : hash % count;
+    const taken = new Set(givenColors.values());
+    color = own;
+    while (taken.size < count && taken.has(color)) color = (color + 1) % count;
+    givenColors.set(model, color);
   }
-  for (const [index, model] of newestFirst.entries()) {
-    if (chosen.has(model)) continue;
-    const free = MODEL_COLORS.findIndex((_, color) => !taken.has(color));
-    claim(model, free === -1 ? index % MODEL_COLORS.length : free);
-  }
-  return models.map((model) => MODEL_COLORS[chosen.get(model) ?? 0] as string);
+  return MODEL_COLORS[color] as string;
 }
 
 interface Model {
@@ -108,6 +107,145 @@ interface Model {
   latest: number | null;
   /** "2 of 9 requests unpriced", when the cost is a lower bound. */
   qualifier: string | undefined;
+}
+
+/** Where the plot stands in its frame; the cursor lies exactly over it. */
+const PLOT = { top: 8, right: 4, bottom: 0, left: 0 };
+const VALUE_AXIS = 56;
+const TIME_AXIS = 30;
+const TOOLTIP_WIDTH = 240;
+
+/** Reads one bucket at a time, by pointer or arrow keys. */
+function BucketCursor({
+  times,
+  endsAt,
+  width,
+  textScale,
+  spoken,
+  children,
+}: {
+  /** The start of every bucket, oldest first. */
+  times: readonly number[];
+  endsAt: number;
+  width: number;
+  textScale: number;
+  spoken: (index: number) => string;
+  children: (index: number) => ReactNode;
+}) {
+  const [cursor, setCursor] = useState<number | null>(null);
+  const plotRef = useRef<HTMLDivElement>(null);
+  const last = times.length - 1;
+  const start = times[0] ?? 0;
+  const span = Math.max(1, endsAt - start);
+  // The bucket the cursor stands in: the one before the first later start.
+  const later = times.findIndex((time) => cursor !== null && time > cursor);
+  const index =
+    cursor === null ? null : Math.max(0, later === -1 ? last : later - 1);
+
+  // Touch has no leave event: a tap elsewhere puts the cursor away.
+  const shown = index !== null;
+  useEffect(() => {
+    if (!shown) return;
+    const away = (event: globalThis.PointerEvent) => {
+      if (!plotRef.current?.contains(event.target as Node)) setCursor(null);
+    };
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  }, [shown]);
+
+  const move = (event: PointerEvent<HTMLElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    if (box.width === 0) return;
+    const ratio = (event.clientX - box.left) / box.width;
+    setCursor(start + Math.min(1, Math.max(0, ratio)) * span);
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Escape' && shown) {
+      event.preventDefault();
+      event.stopPropagation();
+      setCursor(null);
+      return;
+    }
+    const from = index ?? last;
+    const page = Math.max(1, Math.round(times.length / 12));
+    const targets: Record<string, number> = {
+      ArrowLeft: from - 1,
+      ArrowDown: from - 1,
+      ArrowRight: from + 1,
+      ArrowUp: from + 1,
+      PageDown: from - page,
+      PageUp: from + page,
+      Home: 0,
+      End: last,
+    };
+    const target = targets[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    setCursor(times[Math.min(last, Math.max(0, target))] ?? null);
+  };
+
+  const x = (unix: number) => ((unix - start) / span) * width;
+  const from = index === null ? 0 : x(times[index] ?? start);
+  const to = index === null ? 0 : x(times[index + 1] ?? endsAt);
+  const tooltip = Math.min(TOOLTIP_WIDTH * textScale, width);
+  const left =
+    to + 8 + tooltip <= width
+      ? to + 8
+      : from - 8 - tooltip >= 0
+        ? from - 8 - tooltip
+        : (from / Math.max(1, width)) * (width - tooltip);
+  return (
+    <div
+      className="absolute"
+      style={{
+        left: VALUE_AXIS,
+        top: PLOT.top,
+        width: Math.max(0, width),
+        bottom: TIME_AXIS,
+      }}
+    >
+      {index === null ? null : (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 border-x border-border-strong bg-overlay-5"
+          style={{ left: from, width: Math.max(1, to - from) }}
+        />
+      )}
+      <div
+        ref={plotRef}
+        role="slider"
+        tabIndex={0}
+        aria-label="Usage by model, time cursor"
+        aria-valuemin={start}
+        aria-valuemax={times[last] ?? start}
+        aria-valuenow={times[index ?? last] ?? start}
+        aria-valuetext={spoken(index ?? last)}
+        onKeyDown={onKeyDown}
+        onFocus={(event) => {
+          if (index === null && event.currentTarget.matches(':focus-visible')) {
+            setCursor(times[last] ?? null);
+          }
+        }}
+        onBlur={() => setCursor(null)}
+        onPointerDown={move}
+        onPointerMove={move}
+        onPointerLeave={(event) => {
+          if (event.pointerType === 'mouse') setCursor(null);
+        }}
+        className="absolute inset-0 touch-pan-y cursor-crosshair rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+      />
+      {index === null ? null : (
+        <div
+          aria-hidden="true"
+          data-testid="usage-chart-tooltip"
+          className="glass-strong pointer-events-none absolute top-1 z-10 rounded-md px-3 py-2 text-body-sm"
+          style={{ left, width: tooltip }}
+        >
+          {children(index)}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** Token or cost use per model over the chosen range. */
@@ -137,7 +275,7 @@ export function KeyUsageChart({
   const { compact, exact, cost, clockTime, dayLabel, momentLabel } =
     useNumbers();
   const [solo, setSolo] = useState<string | null>(null);
-  const { rows, models, latestAt } = useMemo(() => {
+  const { rows, models, latestAt, endsAt } = useMemo(() => {
     const readValue = (buckets: readonly UsageBucket[]): number | null => {
       if (metric === 'tokens') {
         return buckets.reduce((sum, bucket) => sum + sumTokens(bucket), 0);
@@ -178,17 +316,27 @@ export function KeyUsageChart({
       (a, b) => (a.at ?? 0) - (b.at ?? 0),
     );
     const last = sorted.at(-1)?.at;
+    // The newest figure covers its hour or minute as the others do, up to now.
+    const until = Math.min(
+      (last ?? 0) + step,
+      Math.max(
+        (last ?? 0) + 1,
+        Math.min(
+          data?.window_end_unix_secs ?? Number.POSITIVE_INFINITY,
+          Date.now() / 1000,
+        ),
+      ),
+    );
     // Anthropic reports usage without a model as "".
     const labels = series.map(({ key }) => key || 'Other');
-    // One series needs no hue to tell it apart.
-    const colors =
-      series.length === 1 ? ['var(--color-text-muted)'] : seriesColors(labels);
+    // In the order of their names, so the size of a share decides nothing.
+    for (const label of [...labels].sort()) colorOf(label);
     const list = series.map(({ buckets }, index): Model => {
       const pricing = sumBucketPricing(buckets);
       return {
         key: `m${index}`,
         label: labels[index] as string,
-        color: colors[index] as string,
+        color: colorOf(labels[index] as string),
         total: readValue(buckets),
         latest: readValue(
           buckets.filter((bucket) => bucket.bucket_start_unix_secs === last),
@@ -204,21 +352,26 @@ export function KeyUsageChart({
       rows: list.some((model) => model.total !== 0) ? sorted : [],
       models: list,
       latestAt: last,
+      endsAt: until,
     };
   }, [data, estimated, metric]);
 
   const active = models.some((model) => model.key === solo) ? solo : null;
-  const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
+  const [frameRef, frameWidth, textScale] = useElementWidth<HTMLDivElement>();
   const { effective: timeZone } = useTimezone();
+  const drawn = useMemo(
+    () => (rows.length > 0 ? [...rows, { ...rows.at(-1), at: endsAt }] : rows),
+    [rows, endsAt],
+  );
   const { ticks, step } = useMemo(
     () =>
       timeTicks(
         rows[0]?.at ?? 0,
-        rows.at(-1)?.at ?? 0,
+        endsAt,
         Math.max(2, Math.floor((frameWidth - 60) / 80)),
         timeZone,
       ),
-    [rows, frameWidth, timeZone],
+    [rows, endsAt, frameWidth, timeZone],
   );
   const top = useMemo(() => {
     const shown = active === null ? models.map((model) => model.key) : [active];
@@ -240,6 +393,9 @@ export function KeyUsageChart({
   );
   const short = metric === 'cost' ? cost : compact;
   const long = metric === 'cost' ? cost : exact;
+  const readings = models.filter(
+    ({ key }) => active === null || active === key,
+  );
   const latestLabel = `Latest ${data?.step === 'minute' ? 'minute' : 'hour'}`;
   return (
     <DetailSection
@@ -259,14 +415,7 @@ export function KeyUsageChart({
       {loading ? (
         <Skeleton className="h-56 w-full" />
       ) : failed ? (
-        <Notice
-          title="Could not load usage"
-          action={
-            <Button aria-label="Retry usage by model" onClick={onRetry}>
-              Retry
-            </Button>
-          }
-        />
+        <LoadFailure what="usage" error={null} onRetry={onRetry} />
       ) : rows.length === 0 ? (
         <p className="py-6 text-body text-text-muted">
           No usage in the {PERIOD[range]}.
@@ -274,104 +423,110 @@ export function KeyUsageChart({
       ) : (
         <>
           {plotted ? (
-            <div ref={frameRef} className="h-56 w-full" aria-hidden="true">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart
-                  data={rows}
-                  accessibilityLayer={false}
-                  margin={{ top: 8, right: 4, left: 0, bottom: 0 }}
-                >
-                  <CartesianGrid {...CHART_GRID} />
-                  <XAxis
-                    {...CHART_AXIS}
-                    dataKey="at"
-                    type="number"
-                    domain={['dataMin', 'dataMax']}
-                    tick={({ x, y, payload }) => {
-                      const at = Number(payload.value);
-                      const text =
-                        step >= 86_400 ? dayLabel(at) : clockTime(at);
-                      // A label that would leave the plot ends at its edge.
-                      const clipped =
-                        Number(x) + text.length * HALF_CHAR_PX > frameWidth;
-                      return (
-                        <text
-                          x={clipped ? frameWidth : x}
-                          y={y}
-                          dy="0.71em"
-                          textAnchor={clipped ? 'end' : 'middle'}
-                          {...CHART_AXIS.tick}
-                        >
-                          {text}
-                        </text>
-                      );
-                    }}
-                    ticks={ticks}
-                    interval={0}
-                  />
-                  <YAxis
-                    {...CHART_AXIS}
-                    tickFormatter={(value: number) => short(value)}
-                    domain={[0, top]}
-                    ticks={[0, top / 2, top]}
-                    width={56}
-                  />
-                  <Tooltip
-                    cursor={CHART_CURSOR}
-                    isAnimationActive={false}
-                    content={({ active: shown, payload, label }) =>
-                      shown && payload?.length ? (
-                        <div className="glass-strong min-w-48 rounded-md px-3 py-2 text-body-sm">
-                          <div className="mb-1 text-text-muted">
-                            {momentLabel(Number(label))}
-                          </div>
-                          {models
-                            .filter((model) =>
-                              payload.some(
-                                (entry) => entry.dataKey === model.key,
-                              ),
-                            )
-                            .map((model) => {
-                              const value = payload.find(
-                                (entry) => entry.dataKey === model.key,
-                              )?.value;
-                              return (
-                                <div
-                                  key={model.key}
-                                  className="flex items-center justify-between gap-4 py-px"
-                                >
-                                  <span className="flex items-center gap-1.5 text-text-muted">
-                                    <Swatch color={model.color} />
-                                    {model.label}
-                                  </span>
-                                  <span className="text-text tabular-nums">
-                                    {value == null ? '—' : long(Number(value))}
-                                  </span>
-                                </div>
-                              );
-                            })}
-                        </div>
-                      ) : null
-                    }
-                  />
-                  {models.map((model) => (
-                    <Area
-                      key={model.key}
-                      type="stepAfter"
-                      dataKey={model.key}
-                      name={model.label}
-                      stackId="models"
-                      hide={active !== null && active !== model.key}
-                      stroke="none"
-                      fill={model.color}
-                      fillOpacity={1}
-                      connectNulls={false}
-                      isAnimationActive={false}
-                      activeDot={false}
+            <div ref={frameRef} className="relative h-56 w-full">
+              <div aria-hidden="true" className="h-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart
+                    data={drawn}
+                    accessibilityLayer={false}
+                    margin={PLOT}
+                  >
+                    <CartesianGrid {...CHART_GRID} />
+                    <XAxis
+                      {...CHART_AXIS}
+                      dataKey="at"
+                      type="number"
+                      domain={['dataMin', 'dataMax']}
+                      tick={({ x, y, payload }) => {
+                        const at = Number(payload.value);
+                        const text =
+                          step >= 86_400 ? dayLabel(at) : clockTime(at);
+                        // A label that would leave the plot ends at its edge.
+                        const clipped =
+                          Number(x) + text.length * HALF_CHAR_PX > frameWidth;
+                        return (
+                          <text
+                            x={clipped ? frameWidth : x}
+                            y={y}
+                            dy="0.71em"
+                            textAnchor={clipped ? 'end' : 'middle'}
+                            {...CHART_AXIS.tick}
+                          >
+                            {text}
+                          </text>
+                        );
+                      }}
+                      ticks={ticks}
+                      interval={0}
+                      height={TIME_AXIS}
                     />
-                  ))}
-                </AreaChart>
-              </ResponsiveContainer>
+                    <YAxis
+                      {...CHART_AXIS}
+                      tickFormatter={(value: number) => short(value)}
+                      domain={[0, top]}
+                      ticks={[0, top / 2, top]}
+                      width={VALUE_AXIS}
+                    />
+                    {models.map((model) => (
+                      <Area
+                        key={model.key}
+                        type="stepAfter"
+                        dataKey={model.key}
+                        name={model.label}
+                        stackId="models"
+                        hide={active !== null && active !== model.key}
+                        stroke="none"
+                        fill={model.color}
+                        fillOpacity={1}
+                        connectNulls={false}
+                        isAnimationActive={false}
+                        activeDot={false}
+                      />
+                    ))}
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+              <BucketCursor
+                times={rows.map((row) => row.at ?? 0)}
+                endsAt={endsAt}
+                width={frameWidth - VALUE_AXIS - PLOT.right}
+                textScale={textScale}
+                spoken={(index) =>
+                  `${momentLabel(rows[index]?.at)}: ${readings
+                    .map(({ key, label }) => {
+                      const value = rows[index]?.[key];
+                      return `${label} ${value === undefined ? 'unknown' : long(value)}`;
+                    })
+                    .join(', ')}`
+                }
+              >
+                {(index) => (
+                  <>
+                    <div className="mb-1 text-text-muted">
+                      {momentLabel(rows[index]?.at)}
+                    </div>
+                    {readings.map(({ key, label, color }) => {
+                      const value = rows[index]?.[key];
+                      return (
+                        <div
+                          key={key}
+                          className="flex items-center justify-between gap-4 py-px"
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5 text-text-muted">
+                            <Swatch color={color} />
+                            <span className="min-w-0 wrap-anywhere">
+                              {label}
+                            </span>
+                          </span>
+                          <span className="text-text tabular-nums">
+                            {value === undefined ? '—' : long(value)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
+              </BucketCursor>
             </div>
           ) : null}
           <TableScroll label={`Usage by model, ${PERIOD[range]}`}>

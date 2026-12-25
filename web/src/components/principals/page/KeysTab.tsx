@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { getRouteApi, Link } from '@tanstack/react-router';
-import { ArrowUpRight, Ban, Copy, KeyRound } from 'lucide-react';
+import { Ban, Copy, KeyRound } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied, type KeyListResponse } from '../../../lib/api';
@@ -17,12 +17,14 @@ import { useCopyButton } from '../../../lib/useCopyButton';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { OverflowMenu } from '../../kit/OverflowMenu';
 import { DetailSection } from '../../ui/DetailPane';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { CheckboxInput } from '../../ui/NativeControls';
 import { PermissionState } from '../../ui/PermissionState';
 import {
   Button,
   buttonClassName,
   cx,
+  type DialogFinalFocusOption,
   Notice,
   SECTION_LINK_CLASS,
   SkeletonRow,
@@ -89,6 +91,11 @@ export function ProxyKeysSection({
   const [selecting, setSelecting] = useState(false);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [revoking, setRevoking] = useState<readonly ProxyKey[]>([]);
+  /** The keys being revoked were ticked in the list, not chosen in a menu. */
+  const fromSelection = useRef(false);
+  const issueRef = useRef<HTMLButtonElement>(null);
+  const selectRef = useRef<HTMLButtonElement>(null);
+  const selectAllRef = useRef<HTMLLabelElement>(null);
 
   // A link may ask for the dialog; it opens once and leaves the address bar.
   const statusKnown = status.data !== undefined || status.isError;
@@ -126,12 +133,29 @@ export function ProxyKeysSection({
     setSelecting(false);
     setPicked(new Set());
   };
+  // Starting and leaving the selection both remove the button that was pressed.
+  const wasSelecting = useRef(false);
+  useEffect(() => {
+    if (wasSelecting.current === showSelect) return;
+    wasSelecting.current = showSelect;
+    (showSelect
+      ? selectAllRef.current?.querySelector('input')
+      : (selectRef.current ?? issueRef.current)
+    )?.focus();
+  }, [showSelect]);
 
   const row = (key: ProxyKey) => {
     const gone = Boolean(key.revoked_at_unix_secs);
     return (
       <TableRow
         key={key.key_id}
+        interactive={showSelect && !gone}
+        onClick={(event) => {
+          if (!showSelect || gone) return;
+          // The checkbox and its label tick on their own.
+          if ((event.target as Element).closest('label')) return;
+          togglePicked(key.key_id);
+        }}
         className={cx(
           '@max-2xl:flex @max-2xl:h-auto @max-2xl:min-h-14 @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-0.5 @max-2xl:py-2.5',
           gone && 'text-text-faint',
@@ -249,6 +273,19 @@ export function ProxyKeysSection({
   return (
     <DetailSection
       title="Proxy keys"
+      onKeyDown={(event) => {
+        if (
+          event.key !== 'Escape' ||
+          event.defaultPrevented ||
+          !showSelect ||
+          // React also bubbles keys from the dialogs below.
+          !event.currentTarget.contains(event.target as Node)
+        ) {
+          return;
+        }
+        event.preventDefault();
+        stopSelecting();
+      }}
       description={
         all.length === 0
           ? undefined
@@ -264,20 +301,28 @@ export function ProxyKeysSection({
               <Button
                 variant="danger"
                 disabled={chosen.length === 0}
-                onClick={() => setRevoking(chosen)}
+                onClick={() => {
+                  fromSelection.current = true;
+                  setRevoking(chosen);
+                }}
               >
                 {chosen.length === 0
                   ? 'Revoke selected'
-                  : `Revoke ${plural(chosen.length, 'key')}`}
+                  : `Revoke ${plural(numbers, chosen.length, 'key')}`}
               </Button>
             </>
           ) : canSelect ? (
-            <Button variant="ghost" onClick={() => setSelecting(true)}>
+            <Button
+              ref={selectRef}
+              variant="ghost"
+              onClick={() => setSelecting(true)}
+            >
               Select
             </Button>
           ) : null}
           {canIssue && !keysOff && !showSelect ? (
             <Button
+              ref={issueRef}
               iconLeft={<KeyRound aria-hidden="true" strokeWidth={1.75} />}
               onClick={() => setIssueOpen(true)}
             >
@@ -313,10 +358,10 @@ export function ProxyKeysSection({
       {isPermissionDenied(keys.error) ? (
         <PermissionState headingLevel={4} />
       ) : keys.isError && keys.data === undefined ? (
-        <Notice
-          tone="danger"
-          title="Could not load proxy keys"
-          action={<Button onClick={() => void keys.refetch()}>Retry</Button>}
+        <LoadFailure
+          what="proxy keys"
+          error={keys.error}
+          onRetry={keys.refetch}
         />
       ) : !keys.isLoading && all.length === 0 ? (
         <p className="border-y border-row py-3.5 text-body text-text-muted">
@@ -335,7 +380,10 @@ export function ProxyKeysSection({
             <tr className="@max-2xl:flex">
               {showSelect ? (
                 <TableHeadCell className="w-10 @max-2xl:w-auto">
-                  <label className="-m-3 inline-flex cursor-pointer items-center gap-3 p-3">
+                  <label
+                    ref={selectAllRef}
+                    className="-m-3 inline-flex cursor-pointer items-center gap-3 p-3"
+                  >
                     <CheckboxInput
                       aria-label="Select all active keys"
                       className="size-4 cursor-pointer accent-accent"
@@ -390,11 +438,6 @@ export function ProxyKeysSection({
         className={cx(SECTION_LINK_CLASS, 'self-start')}
       >
         Set up a tool in Connect
-        <ArrowUpRight
-          aria-hidden="true"
-          className="size-4"
-          strokeWidth={1.75}
-        />
       </Link>
       <IssueKeyDialog
         open={issueOpen && canIssue}
@@ -413,6 +456,12 @@ export function ProxyKeysSection({
         }
         onClose={() => setRevoking([])}
         onDone={stopSelecting}
+        // Once the selection is done, the button that revoked it is gone.
+        finalFocus={() =>
+          fromSelection.current && !wasSelecting.current
+            ? (issueRef.current ?? selectRef.current)
+            : true
+        }
       />
     </DetailSection>
   );
@@ -424,13 +473,16 @@ function RevokeKeysDialog({
   lastUsed,
   onClose,
   onDone,
+  finalFocus,
 }: {
   principal: Principal;
   targets: readonly ProxyKey[];
   lastUsed: (key: ProxyKey) => string;
   onClose: () => void;
   onDone: () => void;
+  finalFocus: DialogFinalFocusOption;
 }) {
+  const numbers = useNumbers();
   const client = useQueryClient();
   const revoke = useRevokeKey({ inlineError: true });
   const inFlight = useRef(false);
@@ -463,14 +515,14 @@ function RevokeKeysDialog({
     setPending(false);
     const done = left.length - missed.length;
     if (missed.length === 0) {
-      toast.success(`${plural(done, 'key')} revoked`);
+      toast.success(`${plural(numbers, done, 'key')} revoked`);
       onDone();
       close();
       return;
     }
     // The dialog keeps the keys that are still live, ready for another try.
     setFailed(missed);
-    if (done > 0) toast.success(`${plural(done, 'key')} revoked`);
+    if (done > 0) toast.success(`${plural(numbers, done, 'key')} revoked`);
   };
 
   return (
@@ -492,6 +544,7 @@ function RevokeKeysDialog({
             }. Try again.`
           : undefined
       }
+      finalFocus={finalFocus}
       onCancel={close}
       onConfirm={() => void submit()}
     />

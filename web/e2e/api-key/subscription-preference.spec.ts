@@ -165,7 +165,7 @@ async function openRouting(page: Page, principalId: string, provider: Provider) 
   await page.goto(url.toString());
   await page.getByRole('tab', { name: 'Routing' }).click();
   await page
-    .getByRole('button', { name: 'Edit how it picks an upstream' })
+    .getByRole('button', { name: 'Open how it picks an upstream' })
     .click();
   const drawer = page.getByRole('dialog', { name: 'Routing' });
   await expect(drawer).toBeVisible();

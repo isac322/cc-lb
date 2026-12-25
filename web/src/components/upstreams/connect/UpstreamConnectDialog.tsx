@@ -23,6 +23,7 @@ import {
   isDefaultProviderEndpoint,
   isMissingCredentialError,
   PROVIDER_FAMILIES,
+  PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
   upstreamAuthMode,
@@ -54,6 +55,7 @@ import {
   CopyLinkButton,
   CustomEndpointDisclosure,
   DeviceCodePanel,
+  endpointProblem,
   IdentityVerdictNotice,
   oauthNameSuggestion,
   QUIET_LINK_CLASS,
@@ -68,6 +70,7 @@ import {
   WizardDialog,
   type WizardStep,
 } from './parts';
+import { nameConflict, saveErrorMessage } from './saving';
 import { useApiKeyConnect } from './useApiKeyConnect';
 import {
   formatRemaining,
@@ -88,9 +91,6 @@ type StepId =
   | 'vertex'
   | 'wif';
 
-const PENDING_INPUT_CLASS =
-  'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint';
-
 /** What the dialog is opened for; `null` keeps it closed. */
 export type UpstreamConnectTarget =
   | {
@@ -110,7 +110,8 @@ export function UpstreamConnectDialog({
   onCreated,
 }: {
   target: UpstreamConnectTarget | null;
-  onClose: () => void;
+  /** `unfinished`: an upstream this dialog created whose key was not stored. */
+  onClose: (unfinished?: Upstream) => void;
   /** Called with the new upstream so the caller can select it (and finish linking). */
   onCreated: (upstream: Upstream) => void | Promise<void>;
 }) {
@@ -122,7 +123,7 @@ export function UpstreamConnectDialog({
       <ReplaceKeyDialogBody
         key={target.upstream.id}
         upstream={target.upstream}
-        onClose={onClose}
+        onClose={() => onClose()}
       />
     );
   }
@@ -131,7 +132,7 @@ export function UpstreamConnectDialog({
       <WifReplaceDialogBody
         key={target.upstream.id}
         upstream={target.upstream}
-        onClose={onClose}
+        onClose={() => onClose()}
       />
     );
   }
@@ -178,7 +179,7 @@ function WifReplaceDialogBody({
   const wif = useWifConnect({
     replace: upstream,
     provider: providerOf(upstream.kind),
-    onCancel: requestClose,
+    onCancel: onClose,
     onDone: onClose,
   });
   const guard = useDirtyGuard({ dirty: wif.dirty });
@@ -199,6 +200,8 @@ function WifReplaceDialogBody({
         status={wif.statusSlot}
         footer={wif.footer}
         busy={wif.busy}
+        attempt={wif.attempt}
+        onSubmit={wif.submit}
         onClose={requestClose}
       >
         {wif.body}
@@ -219,7 +222,7 @@ function LegacyReplaceKeyDialogBody({
   const requestClose = () => guard.guardClose(onClose);
   const apiKey = useApiKeyConnect({
     replace: upstream,
-    onCancel: requestClose,
+    onCancel: onClose,
     onDone: onClose,
   });
   const guard = useDirtyGuard({ dirty: apiKey.dirty });
@@ -239,9 +242,11 @@ function LegacyReplaceKeyDialogBody({
         }
         steps={apiKey.rail}
         activeIndex={apiKey.activeIndex}
-        stepKey={apiKey.rail[apiKey.activeIndex]?.title ?? apiKey.activeIndex}
+        stepKey={apiKey.stepKey}
         footer={apiKey.footer}
         busy={apiKey.busy}
+        attempt={apiKey.attempt}
+        onSubmit={apiKey.submit}
         onClose={requestClose}
       >
         {apiKey.body}
@@ -260,12 +265,10 @@ function VertexReplaceDialogBody({
 }) {
   const can = useOrdinaryPermission();
   const fromWif = upstream.credential_mode === 'wif';
-  const canEditTarget =
-    !fromWif && upstream.vertex?.express === false && can('upstreams:update');
   const requestClose = () => guard.guardClose(onClose);
   const vertex = useVertexConnect({
     replace: upstream,
-    onCancel: requestClose,
+    onCancel: onClose,
     onDone: onClose,
   });
   const guard = useDirtyGuard({ dirty: vertex.dirty });
@@ -276,10 +279,10 @@ function VertexReplaceDialogBody({
         title={
           fromWif
             ? `Switch ${upstream.name} to a Google credential`
-            : canEditTarget
+            : !can('upstream_credentials:update')
               ? `Edit connection for ${upstream.name}`
               : upstream.kind === 'vertex_credential'
-                ? `${upstream.api_key_access ? 'Replace' : 'Add'} credential for ${upstream.name}`
+                ? `${upstream.api_key_access && !missing ? 'Replace' : 'Add'} credential for ${upstream.name}`
                 : `${missing ? 'Add' : 'Replace'} key for ${upstream.name}`
         }
         description={
@@ -290,6 +293,8 @@ function VertexReplaceDialogBody({
         stepKey={vertex.activeIndex}
         footer={vertex.footer}
         busy={vertex.busy}
+        attempt={vertex.attempt}
+        onSubmit={vertex.submit}
         onClose={requestClose}
       >
         {vertex.body}
@@ -308,7 +313,7 @@ function ConnectDialogBody({
     UpstreamConnectTarget,
     { mode: 'replace' } | { mode: 'wif-replace' }
   >;
-  onClose: () => void;
+  onClose: (unfinished?: Upstream) => void;
   onCreated: (upstream: Upstream) => void | Promise<void>;
 }) {
   const upstream = target.mode === 'reconnect' ? target.upstream : null;
@@ -396,8 +401,18 @@ function ConnectDialogBody({
     { previousAccount, enabled: sessionWanted },
   );
   const createFromDraft = useCreateFromOauthDraft();
+  // Which sign-in page was opened, and whether a code waits in the field:
+  // from then on closing loses something.
+  const sessionId = `${session.authorizeUrl ?? session.verificationUrl}|${session.userCode}`;
+  const [openedSession, setOpenedSession] = useState<string | null>(null);
+  const [codeTyped, setCodeTyped] = useState(false);
+  const signInOpened = () => setOpenedSession(sessionId);
 
   const [oauthName, setOauthName] = useState('');
+  const [oauthNameError, setOauthNameError] = useState<string | null>(null);
+  const [oauthSaveError, setOauthSaveError] = useState<string | null>(null);
+  const [oauthEndpointRefused, setOauthEndpointRefused] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   // Base URL is a rare need: hidden behind "Use a custom endpoint", as in the
   // API-key flow. Anthropic itself (or an empty field) is the default.
   const [oauthEndpointOpen, setOauthEndpointOpen] = useState(false);
@@ -407,10 +422,12 @@ function ConnectDialogBody({
     await onCreated(created);
     onClose();
   };
+  const closeNow = () =>
+    onClose(apiKey.unfinished ?? vertex.unfinished ?? undefined);
   const apiKey = useApiKeyConnect({
     replace: null,
     provider,
-    onCancel: () => requestClose(),
+    onCancel: closeNow,
     onBackToKind: directApiKeyStart ? undefined : () => setStep('kind'),
     onSignInInstead: lockKindForLink
       ? undefined
@@ -424,7 +441,7 @@ function ConnectDialogBody({
   });
   const vertex = useVertexConnect({
     replace: null,
-    onCancel: () => requestClose(),
+    onCancel: closeNow,
     onBackToKind: lockKindForLink ? undefined : () => setStep('kind'),
     onDone: finishCreate,
   });
@@ -433,7 +450,7 @@ function ConnectDialogBody({
     provider,
     initialIdentityId: initialWifIdentityId,
     enabled: step === 'wif',
-    onCancel: () => requestClose(),
+    onCancel: closeNow,
     onBackToKind: directWifStart
       ? undefined
       : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
@@ -459,12 +476,20 @@ function ConnectDialogBody({
     if (step === 'signin') setStep('finish');
   }, [isCreate, outcome, provider, step]);
   const saving = createFromDraft.isPending;
+  // A device sign-in asks again every few seconds; that holds nothing up.
   const busy =
-    session.completing || saving || apiKey.busy || vertex.busy || wif.busy;
+    (session.completing && session.flow !== 'device_code') ||
+    saving ||
+    apiKey.busy ||
+    vertex.busy ||
+    wif.busy;
   const draftExpired =
     isCreate && step === 'finish' && session.phase === 'expired';
-  const needsDiscardConfirm =
-    isCreate && step === 'finish' && outcome !== null && !draftExpired;
+  const signingIn =
+    (step === 'signin' || step === 'paste') && session.phase === 'ready';
+  const losesSignIn =
+    (isCreate && step === 'finish' && outcome !== null && !draftExpired) ||
+    (signingIn && (openedSession === sessionId || codeTyped));
 
   const usesPaste =
     provider !== 'xai' &&
@@ -530,17 +555,13 @@ function ConnectDialogBody({
             : Math.max(0, steps.indexOf(step as (typeof steps)[number]));
 
   const guard = useDirtyGuard({
-    dirty:
-      needsDiscardConfirm ||
-      (step === 'apikey' && apiKey.dirty) ||
-      (step === 'vertex' && vertex.dirty) ||
-      (step === 'wif' && wif.dirty),
+    dirty: losesSignIn || apiKey.dirty || vertex.dirty || wif.dirty,
     // The dialog edits no listed upstream: the page may open the one it just
     // created while its key is still being saved.
     searchKeys: [],
   });
   const requestClose = () => {
-    if (!busy) guard.guardClose(onClose);
+    if (!busy) guard.guardClose(closeNow);
   };
 
   const selectProviderAndContinue = (next: ProviderFamily) => {
@@ -592,7 +613,14 @@ function ConnectDialogBody({
   };
   const saveOauth = async () => {
     const draft = outcome?.draft;
-    if (!draft) return;
+    if (!draft || saving) return;
+    if (oauthEndpointOpen && endpointProblem(oauthBaseUrl) !== null) {
+      setOauthEndpointRefused(true);
+      setAttempt((count) => count + 1);
+      return;
+    }
+    setOauthNameError(null);
+    setOauthSaveError(null);
     try {
       const customBase =
         oauthEndpointOpen && !isDefaultProviderEndpoint(kind, oauthBaseUrl)
@@ -600,14 +628,16 @@ function ConnectDialogBody({
           : null;
       const created = await createFromDraft.mutateAsync({
         state_token: draft.state_token,
-        name: oauthName.trim() || draft.suggested_name,
+        name: oauthName.trim(),
         // Anthropic itself is the default, never stored as a custom value.
         ...(customBase ? { base_url: customBase } : {}),
       });
       toast.success(`${created.name} added`);
       await finishCreate(created);
-    } catch {
-      // The global toast says that nothing was added; stay on the step.
+    } catch (error) {
+      const conflict = nameConflict(error);
+      if (conflict !== null) setOauthNameError(conflict);
+      else setOauthSaveError(saveErrorMessage(error));
     }
   };
 
@@ -619,7 +649,22 @@ function ConnectDialogBody({
   const wizardStepKey =
     step === 'wif'
       ? `${step}:${wif.stepKey}`
-      : `${step}:${stepIndex}:${rail[stepIndex]?.title ?? ''}`;
+      : step === 'apikey'
+        ? `${step}:${apiKey.stepKey}`
+        : `${step}:${stepIndex}:${rail[stepIndex]?.title ?? ''}`;
+  // The steps of a flow with fields of its own; the choices have none.
+  const flow =
+    step === 'apikey'
+      ? apiKey
+      : step === 'vertex'
+        ? vertex
+        : step === 'wif'
+          ? wif
+          : null;
+  const submitOauth =
+    isCreate && step === 'finish' && !draftExpired && oauthName.trim()
+      ? () => void saveOauth()
+      : undefined;
 
   // Back and Cancel are sibling actions: same variant and size.
   const backButton = (to: StepId) => (
@@ -628,7 +673,7 @@ function ConnectDialogBody({
     </Button>
   );
   const cancelButton = (
-    <Button disabled={busy} onClick={requestClose}>
+    <Button disabled={busy} onClick={closeNow}>
       Cancel
     </Button>
   );
@@ -684,8 +729,8 @@ function ConnectDialogBody({
           variant="primary"
           data-testid="upstream-connect-submit"
           loading={createFromDraft.isPending}
-          disabled={!oauthName.trim()}
-          onClick={() => void saveOauth()}
+          disabled={!submitOauth}
+          onClick={submitOauth}
         >
           {createFromDraft.isPending ? 'Adding…' : 'Add upstream'}
         </Button>
@@ -693,7 +738,7 @@ function ConnectDialogBody({
     );
   } else {
     footer = (
-      <Button variant="primary" autoFocus onClick={onClose}>
+      <Button variant="primary" autoFocus onClick={() => onClose()}>
         Done
       </Button>
     );
@@ -709,6 +754,8 @@ function ConnectDialogBody({
         status={step === 'wif' ? wif.statusSlot : undefined}
         footer={footer}
         busy={busy}
+        attempt={flow ? flow.attempt : attempt}
+        onSubmit={flow ? flow.submit : submitOauth}
         onClose={requestClose}
       >
         {linkFromUpstream ? (
@@ -722,7 +769,14 @@ function ConnectDialogBody({
         ) : null}
         {step === 'provider' ? (
           <ProviderStep
-            wifIdentityId={initialWifIdentityId}
+            wifIdentityId={
+              catalogQ.data &&
+              !catalogQ.data.wif_runtime?.identities.some(
+                (item) => item.id === initialWifIdentityId,
+              )
+                ? undefined
+                : initialWifIdentityId
+            }
             loading={
               Boolean(initialWifIdentityId) && Boolean(catalogQ?.isLoading)
             }
@@ -798,33 +852,29 @@ function ConnectDialogBody({
                   </p>
                   <BrowserSignInPanel
                     session={session}
-                    onOpened={() => setStep('paste')}
+                    onOpened={() => {
+                      signInOpened();
+                      setStep('paste');
+                    }}
+                    onHaveAddress={() => setStep('paste')}
                   />
                 </>
               ) : (
-                <>
-                  <p className="max-w-[65ch] text-body text-text-muted">
-                    Open the page and enter this code.
-                  </p>
-                  <DeviceCodePanel session={session} />
-                </>
+                <DeviceCodePanel session={session} onOpened={signInOpened} />
               )
             ) : provider === 'xai' ? (
-              <>
-                <p className="max-w-[65ch] text-body text-text-muted">
-                  Open the page and enter this code.
-                </p>
-                <DeviceCodePanel session={session} label="Sign in with Grok" />
-              </>
+              <DeviceCodePanel
+                session={session}
+                label="Sign in with Grok"
+                onOpened={signInOpened}
+              />
             ) : provider === 'muse' ? (
-              <>
-                <p className="max-w-[65ch] text-body text-text-muted">
-                  Open the page and enter this code. Meta limits this
-                  subscription to requests from Muse Code; other clients need an
-                  API key.
-                </p>
-                <DeviceCodePanel session={session} label="Sign in with Meta" />
-              </>
+              <DeviceCodePanel
+                session={session}
+                label="Sign in with Meta"
+                hint="Open the page and enter this code. Meta limits this subscription to requests from Muse Code; other clients need an API key."
+                onOpened={signInOpened}
+              />
             ) : provider === 'gemini' ? (
               <>
                 <p className="max-w-[65ch] text-body text-text-muted">
@@ -833,7 +883,11 @@ function ConnectDialogBody({
                 </p>
                 <BrowserSignInPanel
                   session={session}
-                  onOpened={() => setStep('paste')}
+                  onOpened={() => {
+                    signInOpened();
+                    setStep('paste');
+                  }}
+                  onHaveAddress={() => setStep('paste')}
                 />
               </>
             ) : (
@@ -845,15 +899,20 @@ function ConnectDialogBody({
                   <SignInLink
                     session={session}
                     className="w-full sm:w-auto"
-                    onOpened={() => setStep('paste')}
+                    onOpened={() => {
+                      signInOpened();
+                      setStep('paste');
+                    }}
                   />
-                  <SdkButton
-                    type="button"
-                    onClick={() => setStep('paste')}
-                    className={QUIET_LINK_CLASS}
-                  >
-                    I already have a code
-                  </SdkButton>
+                  {session.phase === 'ready' ? (
+                    <SdkButton
+                      type="button"
+                      onClick={() => setStep('paste')}
+                      className={QUIET_LINK_CLASS}
+                    >
+                      I already have a code
+                    </SdkButton>
+                  ) : null}
                 </div>
               </>
             )}
@@ -883,22 +942,14 @@ function ConnectDialogBody({
                     : undefined
               }
               onSubmit={(code) => void submitCode(code)}
+              onDirtyChange={setCodeTyped}
             />
-            {session.phase === 'expired' ? (
-              <Button
-                className="self-start"
-                onClick={() => {
-                  void session.restart();
-                  setStep('signin');
-                }}
-              >
-                Sign in again
-              </Button>
-            ) : session.authorizeUrl ? (
+            {session.phase === 'ready' && session.authorizeUrl ? (
               <a
                 href={session.authorizeUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={signInOpened}
                 className={cx(
                   QUIET_LINK_CLASS,
                   'inline-flex items-center gap-1',
@@ -925,15 +976,15 @@ function ConnectDialogBody({
                 label="Connected account"
               />
               <TokenLifetimeNote outcome={outcome} />
-              <Field label="Upstream name">
+              <Field label="Upstream name" error={oauthNameError ?? undefined}>
                 <Input
-                  className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
+                  className={INPUT_CLASS}
                   value={oauthName}
                   autoFocus
-                  disabled={saving}
-                  onChange={(e) => setOauthName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && oauthName.trim()) void saveOauth();
+                  readOnly={saving}
+                  onChange={(e) => {
+                    setOauthName(e.target.value);
+                    setOauthNameError(null);
                   }}
                 />
               </Field>
@@ -941,8 +992,10 @@ function ConnectDialogBody({
                 open={oauthEndpointOpen}
                 value={oauthBaseUrl}
                 busy={saving}
+                showProblem={oauthEndpointRefused}
                 onOpen={() => {
                   setOauthBaseUrl('');
+                  setOauthEndpointRefused(false);
                   setOauthEndpointOpen(true);
                 }}
                 onChange={setOauthBaseUrl}
@@ -962,6 +1015,11 @@ function ConnectDialogBody({
                 </p>
               ) : null}
               <AddedNote />
+              {oauthSaveError ? (
+                <Notice tone="danger" role="alert">
+                  {oauthSaveError}
+                </Notice>
+              ) : null}
             </div>
           ) : (
             <div className="flex flex-col gap-4">
@@ -976,7 +1034,10 @@ function ConnectDialogBody({
                   label="Now"
                 />
               ) : null}
-              <IdentityVerdictNotice outcome={outcome} />
+              <IdentityVerdictNotice
+                outcome={outcome}
+                onRetry={() => void session.retryAccount()}
+              />
               <TokenLifetimeNote outcome={outcome} />
               {upstream.enabled ? null : (
                 <SavingNote>
@@ -996,8 +1057,20 @@ function ConnectDialogBody({
               </Notice>
             ) : null}
             <div className="flex items-center gap-4">
-              <SessionTimer session={session} />
-              {step === 'signin' && provider === 'anthropic' ? (
+              {/* An ended device sign-in says so where its code was. */}
+              {session.phase === 'expired' &&
+              session.flow === 'device_code' ? null : (
+                <SessionTimer
+                  session={session}
+                  onRestart={() => {
+                    void session.restart();
+                    setStep('signin');
+                  }}
+                />
+              )}
+              {step === 'signin' &&
+              provider === 'anthropic' &&
+              session.phase === 'ready' ? (
                 <CopyLinkButton authorizeUrl={session.authorizeUrl} />
               ) : null}
             </div>
@@ -1008,9 +1081,7 @@ function ConnectDialogBody({
 
       <DirtyGuardDialog
         guard={guard}
-        description={
-          needsDiscardConfirm ? 'Closing discards this sign-in.' : null
-        }
+        description={losesSignIn ? 'Closing discards this sign-in.' : null}
       />
     </>
   );
@@ -1035,14 +1106,6 @@ function stepMeta(
       return { title: isCreate ? 'Name' : 'Done' };
   }
 }
-
-const PROVIDER_TITLES: Record<ProviderFamily, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  gemini: 'Google Gemini',
-  xai: 'xAI',
-  muse: 'Muse (Meta)',
-};
 
 function ProviderStep({
   wifIdentityId,
@@ -1089,7 +1152,7 @@ function ProviderStep({
             <ChoiceRow
               key={option}
               icon={<ProviderLogo provider={option} size={18} />}
-              title={PROVIDER_TITLES[option]}
+              title={PROVIDER_LABELS[option]}
               onClick={() => onSelectProvider(option)}
             />
           ))}
@@ -1124,7 +1187,7 @@ function KindStep({
 
   return (
     <div className="flex flex-col gap-4">
-      <StepHeading title={`Sign in to ${PROVIDER_TITLES[provider]}`} />
+      <StepHeading title={`Sign in to ${PROVIDER_LABELS[provider]}`} />
       <ChoiceList legend="Sign-in method">
         {hideSubscription ? null : (
           <ChoiceRow

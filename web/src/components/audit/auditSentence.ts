@@ -126,7 +126,17 @@ export function auditSentence(
     name: parsed.name === 'auth_rejected' ? 'cc-lb' : auditActorLabel(entry),
   };
   const rest = predicate(entry, parsed, maps);
-  if (rest) return [actor, ' ', ...rest];
+  if (rest) {
+    // "added principal " before "principal 9b5bb06f" would say it twice.
+    const said = rest.filter(
+      (part, index) =>
+        index === 0 ||
+        typeof part !== 'string' ||
+        part === '' ||
+        !String(rest[index - 1]).endsWith(` ${part}`),
+    );
+    return [actor, ' ', ...said];
+  }
   const target = auditTargets(entry, parsed, maps)[0];
   return [
     actor,
@@ -501,3 +511,7 @@ export function auditOutcome(
   }
   return { text: 'Failed', tone: 'bad' };
 }
+
+/** The sentence as plain text, for the browser tab. */
+export const sentenceText = (parts: readonly SentencePart[]): string =>
+  parts.map((part) => (typeof part === 'string' ? part : part.name)).join('');

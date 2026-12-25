@@ -73,14 +73,21 @@ const { List: ConfigSearchResults, Option: ConfigSearchOption } = createParts(
 /**
  * Finds any setting by name, key or section. The results float over the page;
  * Escape, a press outside and leaving the field close them and keep the query.
+ * Escape clears the query once the results are closed.
  */
 export function SettingsSearch({
   initialText,
   search,
+  missing,
+  onClear,
   onActivate,
 }: {
   initialText: string;
   search: (query: string) => SettingSearchResult[];
+  /** Why the server's settings are not among the results. */
+  missing: string | null;
+  /** The query was emptied; an address that carries it is out of date. */
+  onClear: () => void;
   onActivate: (result: SettingSearchResult, query: string) => void;
 }) {
   const [searchText, onSearchTextChange] = useState(initialText);
@@ -149,8 +156,14 @@ export function SettingsSearch({
     // The ranked inline options bind only once the overlay mounts.
     const reopenStep = reopenStepRef.current;
     reopenStepRef.current = null;
-    if (showOverlay && reopenStep !== null) api.move(reopenStep);
-  }, [api, listbox, showOverlay, results]);
+    if (!showOverlay) return;
+    // The best match is one Enter away.
+    if (instance.get().highlighted === null || reopenStep !== null)
+      listbox.highlight(
+        (reopenStep === -1 ? results.at(-1) : results[0])?.key ?? null,
+      );
+  }, [instance, listbox, showOverlay, results]);
+  const emptyText = missing ?? 'No settings match this search.';
   const moveActive = (delta: 1 | -1) => {
     if (!hasQuery) return;
     if (!open) {
@@ -165,7 +178,7 @@ export function SettingsSearch({
       ref={wrapperRef}
       className="relative w-full"
       onKeyDown={(event) => {
-        if (event.key === 'Escape') {
+        if (event.key === 'Escape' && !event.defaultPrevented) {
           event.preventDefault();
           onOpenChange(false);
           returnFocusToInput();
@@ -198,6 +211,7 @@ export function SettingsSearch({
         onValueChange={(next) => {
           onSearchTextChange(next);
           onOpenChange(Boolean(next.trim()));
+          if (!next) onClear();
         }}
         onFocus={() => {
           if (suppressNextFocusOpenRef.current) {
@@ -209,8 +223,10 @@ export function SettingsSearch({
         onKeyDown={(event) => {
           switch (event.key) {
             case 'Escape':
-              // Closes the results and keeps the query.
+              // The field itself clears the query when nothing is open.
+              if (!showOverlay) break;
               event.preventDefault();
+              onOpenChange(false);
               break;
             case 'ArrowDown':
               event.preventDefault();
@@ -237,7 +253,7 @@ export function SettingsSearch({
         >
           {results.length
             ? `${results.length} ${results.length === 1 ? 'setting matches' : 'settings match'} this search.`
-            : 'No settings match this search.'}
+            : emptyText}
         </div>
       ) : null}
       {showOverlay ? (
@@ -287,7 +303,7 @@ export function SettingsSearch({
               className="px-3 py-2 text-body-sm text-text-muted"
               onMouseDown={(event) => event.preventDefault()}
             >
-              No settings match this search.
+              {emptyText}
             </div>
           )}
         </ConfigSearchResults>

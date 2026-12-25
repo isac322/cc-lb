@@ -166,7 +166,7 @@ describe('SessionDetailPane', () => {
       error: new Error('offline'),
     });
     renderPane();
-    expect(screen.getByText('Saved $2.50')).toBeDefined();
+    expect(screen.getByText('Saved $2.5000')).toBeDefined();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledOnce();
   });
@@ -182,7 +182,7 @@ describe('SessionDetailPane', () => {
     });
     expect(screen.getByText('Failed')).toBeDefined();
     expect(screen.getByText('renewal dispatch unavailable')).toBeDefined();
-    expect(screen.getByText('Cost $4.04 more than it saved')).toBeDefined();
+    expect(screen.getByText('Cost $4.0400 more than it saved')).toBeDefined();
   });
 
   it('gives every timeline point its time and distances', () => {
@@ -318,7 +318,7 @@ describe('SessionDetailPane', () => {
       const rail = within(timeline());
       expect(rail.queryByText(/Next renewal/) !== null).toBe(promised);
       expect(rail.queryByText('No renewals') !== null).toBe(!promised);
-      expect(rail.getByText('+$0.12')).toBeDefined();
+      expect(rail.getByText('+$0.1200')).toBeDefined();
     },
   );
 
@@ -505,7 +505,7 @@ describe('SessionDetailPane', () => {
     });
     expect(screen.queryByRole('table')).toBeNull();
     for (const [name, net, next] of [
-      ['Pause 1', '+$0.10', 'Seen'],
+      ['Pause 1', '+$0.1000', 'Seen'],
       ['Pause 2', '—', 'Unknown'],
     ]) {
       const tip = openPoint(
@@ -521,7 +521,7 @@ describe('SessionDetailPane', () => {
     );
     expect(other.getAllByRole('listitem')).toHaveLength(1);
     expect(other.getByText('renewed')).toBeDefined();
-    expect(other.getByText('+$0.03')).toBeDefined();
+    expect(other.getByText('+$0.0300')).toBeDefined();
   });
 
   it.each([
@@ -552,8 +552,8 @@ describe('SessionDetailPane', () => {
         }),
       ],
     });
-    expect(screen.getByText(/^idle from 11-10 23:58:00/)).toBeDefined();
-    expect(screen.getByText(/^Next message at 11-11 00:02:00/)).toBeDefined();
+    expect(screen.getByText(/^idle from yesterday, 23:58:00/)).toBeDefined();
+    expect(screen.getByText(/^Next message today, 00:02:00/)).toBeDefined();
     const times = Array.from(
       screen
         .getByRole('region', { name: 'Additional renewal evidence' })
@@ -563,8 +563,8 @@ describe('SessionDetailPane', () => {
       new Date(Date.parse(from) + 30_000).toISOString(),
       new Date(Date.parse(to) - 30_000).toISOString(),
     ]);
-    expect(times[0].textContent).toContain('10 Nov 2026');
-    expect(times[1].textContent).toContain('11 Nov 2026');
+    expect(times[0].textContent).toContain('Yesterday, ');
+    expect(times[1].textContent).toContain('Today, ');
   });
 
   it('leaves the date out of times from today', () => {
@@ -581,8 +581,8 @@ describe('SessionDetailPane', () => {
       ],
     });
     expect(screen.getByText(/^idle from 09:00:00/)).toBeDefined();
-    expect(screen.getByText(/^Next message at 09:04:00/)).toBeDefined();
-    expect(screen.queryByText(/11-11 /)).toBeNull();
+    expect(screen.getByText(/^Next message 09:04:00/)).toBeDefined();
+    expect(screen.queryByText(/Today/)).toBeNull();
   });
 
   it('counts what followed the pauses, leaving out the zeros', () => {
@@ -636,7 +636,7 @@ describe('SessionDetailPane', () => {
         ],
       });
       const label = point('end').getAttribute('aria-label');
-      expect(label).toContain('renewals not needed, -$0.006');
+      expect(label).toContain('renewals not needed, -$0.0060');
       expect(label).not.toContain('saved');
       const warm = screen.getByText(/^The original cache was still warm/);
       expect(warm.querySelector('time')?.dateTime).toBe(
@@ -651,7 +651,7 @@ describe('SessionDetailPane', () => {
       );
       const renewal = openPoint('pulse-1');
       expect(fact(renewal, 'Next message')).toBe('Not needed');
-      expect(fact(renewal, 'Net')).toBe('-$0.006');
+      expect(fact(renewal, 'Net')).toBe('-$0.0060');
     },
   );
 
@@ -712,7 +712,7 @@ describe('SessionDetailPane', () => {
       const details = screen.getByRole('tooltip');
       expect(pulse.getAttribute('aria-describedby')).toBe(details.id);
       expect(tip.getByText(hit ? 'Renewed' : 'Missed')).toBeDefined();
-      expect(fact(tip, 'Time')).toContain('11 Nov 2026');
+      expect(fact(tip, 'Time')).toBe('Nov 11, 09:00:21');
       expect(fact(tip, 'Since the last message')).toBe('+4m 30s');
       expect(fact(tip, 'Since the last renewal')).toBe('First renewal');
       expect(fact(tip, 'Spent')).toBe('$0.0123');
@@ -777,7 +777,7 @@ describe('SessionDetailPane', () => {
     });
     for (const [id, net] of [
       ['pulse-99', '+$0.0326'],
-      ['pulse-2', '+$0.12'],
+      ['pulse-2', '+$0.1200'],
       ['pulse-3', '—'],
     ]) {
       expect(fact(openPoint(id), 'Net')).toBe(net);
@@ -786,8 +786,8 @@ describe('SessionDetailPane', () => {
     const other = within(
       screen.getByRole('region', { name: 'Additional renewal evidence' }),
     );
-    expect(other.getByText('+$9.00')).toBeDefined();
-    expect(other.getByText('+$7.00')).toBeDefined();
+    expect(other.getByText('+$9.0000')).toBeDefined();
+    expect(other.getByText('+$7.0000')).toBeDefined();
   });
 
   it('marks spending divided over old renewals as an estimate', () => {

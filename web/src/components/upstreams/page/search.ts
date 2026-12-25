@@ -24,6 +24,7 @@ const PROVIDER_FILTERS = ['all', ...PROVIDER_FAMILIES] as const;
 const SORTS = ['attention', 'usage', 'name'] as const;
 /** `requests` is a place in the Usage tab; `setup` is the Connection tab. */
 const VIEWS = ['usage', 'requests', 'setup'] as const;
+const METRICS = ['tokens', 'cost'] as const;
 
 export type StatusFilter = (typeof STATUS_FILTERS)[number];
 export type AuthFilter = (typeof AUTH_FILTERS)[number];
@@ -38,14 +39,15 @@ export const UPSTREAM_SEARCH_DEFAULTS = {
   providerFilter: 'all',
   sort: 'attention',
   view: 'usage',
+  metric: 'tokens',
   compare: false,
 } as const;
 
 export const upstreamSearchSchema = z.object({
   selectedId: z.string().optional(),
-  action: z.enum(['new', 'reconnect']).optional(),
+  action: z.enum(['new', 'reconnect']).optional().catch(undefined),
   wifIdentity: z.string().optional(),
-  wifProvider: z.enum(PROVIDER_FAMILIES).optional(),
+  wifProvider: z.enum(PROVIDER_FAMILIES).optional().catch(undefined),
   q: z.string().default('').catch(''),
   filter: z.enum(LEGACY_FILTERS).default('all').catch('all'),
   status: z.enum(STATUS_FILTERS).default('all').catch('all'),
@@ -54,8 +56,14 @@ export const upstreamSearchSchema = z.object({
   sort: z.enum(SORTS).default('attention').catch('attention'),
   /** Which part of the open upstream shows. */
   view: z.enum(VIEWS).default('usage').catch('usage'),
+  /** What the usage chart of an API upstream counts. */
+  metric: z.enum(METRICS).default('tokens').catch('tokens'),
+  /** The request open in the feed of the Usage tab. */
+  request: z.string().optional().catch(undefined),
   /** The list as a full-width comparison of every limit. */
   compare: z.boolean().default(false).catch(false),
+  /** Its column sort, which overrides `sort`: `7d` upwards, `-7d` downwards. */
+  column: z.string().optional().catch(undefined),
   range: z.enum(TIME_PRESETS).optional().catch(undefined),
 });
 

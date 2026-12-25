@@ -11,7 +11,11 @@ import type {
   FederationRule,
   UpdateFederationRuleInput,
 } from '../../../lib/api';
-import { type CapDraft, filledCaps } from '../../principals/LimitsEditor';
+import {
+  type CapDraft,
+  capsReady,
+  filledCaps,
+} from '../../principals/LimitsEditor';
 import {
   isLoopbackHostname,
   normalizeAndValidateFallbackSubjectClaim,
@@ -109,6 +113,8 @@ export function issuerDraft(issuer: FederationIssuer): IssuerDraft {
 function urlError(raw: string): string | undefined {
   let url: URL;
   try {
+    // The browser would encode a space; the server refuses it.
+    if (/\s/.test(raw.trim())) throw new Error('space');
     url = new URL(raw.trim());
   } catch {
     return 'Enter a full address, such as https://idp.example.com';
@@ -548,11 +554,8 @@ export function ruleErrors(
   ) {
     errors.fallback = 'This needs a “Subject is” condition';
   }
-  if (
-    draft.mode === 'jit_human' &&
-    draft.limits.some((cap) => cap.cap_micros === null)
-  ) {
-    errors.limits = 'Enter a number for every cap';
+  if (draft.mode === 'jit_human' && !capsReady(draft.limits)) {
+    errors.limits = 'Complete every cap';
   }
   const secs = ttlSecs(draft);
   if (!Number.isInteger(secs) || secs < 1 || secs > MAX_TTL_SECS) {

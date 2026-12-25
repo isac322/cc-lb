@@ -66,13 +66,13 @@ afterEach(cleanup);
 describe('LimitsEditor', () => {
   // The field starts at "1 minute", so the typed number counts minutes.
   it.each([
-    { text: '0', seconds: 1, shown: '1', shownUnit: 'second' },
-    { text: '1.5', seconds: 90, shown: '90', shownUnit: 'seconds' },
-    { text: '120', seconds: 7200, shown: '2', shownUnit: 'hours' },
-    { text: '999999', seconds: 604_800, shown: '7', shownUnit: 'days' },
+    { text: '1.5', seconds: 90, error: null },
+    { text: '120', seconds: 7200, error: null },
+    { text: '0', seconds: 0, error: '1 second or more' },
+    { text: '10081', seconds: 604_860, error: '7 days at most' },
   ])(
-    'keeps the typed period "$text" until blur, then shows what is saved',
-    async ({ text, seconds, shown, shownUnit }) => {
+    'keeps the period "$text" as typed and says when it cannot be saved',
+    async ({ text, seconds, error }) => {
       const { user, windowInput, expectSaved } = renderEditor();
       expect(windowInput.value).toBe('1');
       expect(unit().textContent).toBe('minute');
@@ -83,8 +83,10 @@ describe('LimitsEditor', () => {
       expect(windowInput.value).toBe(text);
 
       await user.tab();
-      expect(windowInput.value).toBe(shown);
-      expect(unit().textContent).toBe(shownUnit);
+      expect(windowInput.value).toBe(text);
+      expect(unit().textContent).toBe('minutes');
+      if (error) expect(screen.getByText(error)).toBeDefined();
+      expect(windowInput.hasAttribute('aria-invalid')).toBe(error !== null);
       await expectSaved({ window_secs: seconds });
     },
   );
@@ -96,12 +98,13 @@ describe('LimitsEditor', () => {
     await expectSaved({ window_secs: 86_400 });
   });
 
-  it('sends no empty period', async () => {
+  it('does not take an emptied period for a second', async () => {
     const { user, windowInput, expectSaved } = renderEditor();
     await user.clear(windowInput);
     expect(windowInput.value).toBe('');
-    await expectSaved({ window_secs: 1 });
-    expect(windowInput.value).toBe('1');
+    await user.tab();
+    expect(windowInput.value).toBe('');
+    await expectSaved({ window_secs: null });
   });
 
   it.each([

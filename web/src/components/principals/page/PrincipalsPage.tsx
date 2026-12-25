@@ -1,23 +1,26 @@
 import { getRouteApi } from '@tanstack/react-router';
 import { Plus } from 'lucide-react';
-import { useContext, useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
-import { serverSentence } from '../../../lib/errors';
 import { useShownRange } from '../../../lib/hooks/useShownRange';
 import { useNumbers } from '../../../lib/numbers';
 import { isIndeterminatePricing } from '../../../lib/pricingCompleteness';
 import { type Principal, usePrincipals, useUsage } from '../../../lib/queries';
 import { OpenSearchContext } from '../../layout/RouteStates';
+import { useShellTitle } from '../../layout/shellTitle';
 import { PrincipalsListEmpty } from '../../onboarding/ListEmptyStates';
+import { focusDetailTitle } from '../../ui/DetailPane';
 import {
+  applyEntityListView,
   EntityList,
   type EntityListViewConfig,
   useEntityListView,
 } from '../../ui/EntityList';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { SplitFrame, useSplitLayout } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, EmptyState, Notice, Skeleton } from '../../ui/primitives';
+import { Button, EmptyState, Skeleton } from '../../ui/primitives';
 import { EmptyValue } from '../../ui/Table';
 import { countOpenaiOauthCompatOverrides } from '../openai-oauth-compat/fields';
 import { CreatePrincipalDialog } from './CreatePrincipalDialog';
@@ -43,6 +46,12 @@ import { useUsageRange } from './useUsageRange';
 
 const route = getRouteApi('/principals');
 const EMPTY: readonly Principal[] = [];
+const NO_FILTERS = {
+  q: '',
+  status: 'all',
+  kind: 'all',
+  policy: 'all',
+} as const;
 const principalId = (principal: Principal) => principal.id;
 
 function compareNames(a: Principal, b: Principal): number {
@@ -151,11 +160,8 @@ export function PrincipalsPage() {
     }),
     [status, kind, policy, totals, all.length],
   );
-  const listed = useEntityListView(
-    all,
-    { q: search.q, filter: 'all', sort: search.sort },
-    viewConfig,
-  );
+  const listView = { q: search.q, filter: 'all', sort: search.sort } as const;
+  const listed = useEntityListView(all, listView, viewConfig);
   const filtered = status !== 'all' || kind !== 'all' || policy !== 'all';
   const result = useMemo(
     () => ({ ...listed, narrowed: listed.narrowed || filtered }),
@@ -163,17 +169,62 @@ export function PrincipalsPage() {
   );
 
   const selected = all.find((p) => p.id === selectedId) ?? null;
+  useShellTitle(null, selected?.name);
+  // Back and Forward swap the detail, and with it whatever held focus.
+  const openId = selected?.id;
+  const lastOpenId = useRef(openId);
+  useEffect(() => {
+    const before = lastOpenId.current;
+    lastOpenId.current = openId;
+    if (
+      before !== undefined &&
+      openId !== undefined &&
+      before !== openId &&
+      (document.activeElement ?? document.body) === document.body
+    ) {
+      focusDetailTitle(openId);
+    }
+  }, [openId]);
   // `resetScroll`: scroll restoration would return the list to its top.
-  const select = (id: string | undefined, nextView: PrincipalView = view) =>
+  const select = (id: string | undefined) =>
     void navigate({
       search: (previous) => ({
         ...previous,
         selectedId: id,
-        view: id === undefined || nextView === 'cost' ? undefined : nextView,
+        view: id === undefined || view === 'cost' ? undefined : view,
       }),
       hash: '',
       resetScroll: false,
     });
+  /** After a delete: the next row opens beside the list, on phones the list. */
+  const openNextTo = (id: string) => {
+    const rows = result.visible;
+    const index = rows.findIndex((p) => p.id === id);
+    const next = layout.sideBySide
+      ? (rows[index + 1] ?? rows[index - 1])?.id
+      : undefined;
+    if (next) focusDetailTitle(next);
+    void navigate({
+      search: (previous) => ({ ...previous, selectedId: next }),
+      hash: '',
+      replace: true,
+      resetScroll: false,
+    });
+  };
+  const openCreated = (created: Principal) => {
+    const listsIt =
+      applyEntityListView([created], listView, viewConfig).visible.length > 0;
+    void navigate({
+      search: (previous) => ({
+        ...previous,
+        ...(listsIt ? {} : { ...NO_FILTERS, filter: 'all' as const }),
+        selectedId: created.id,
+        view: 'keys' as const,
+      }),
+      hash: '',
+      resetScroll: false,
+    });
+  };
   const changeView = (next: PrincipalView) =>
     void navigate({
       search: (previous) => ({
@@ -181,7 +232,6 @@ export function PrincipalsPage() {
         view: next === 'cost' ? undefined : next,
       }),
       hash: '',
-      replace: true,
       resetScroll: false,
     });
   const changeFilters = (patch: Partial<PrincipalListFilters>) =>
@@ -261,12 +311,12 @@ export function PrincipalsPage() {
         totalCount={all.length}
         result={result}
         toolbar={{
-          view: { q: search.q, filter: 'all', sort: search.sort },
+          view: listView,
           filterOptions: [],
           sortOptions: [],
           onViewChange: () => {},
-          onClear: () =>
-            changeFilters({ q: '', status: 'all', kind: 'all', policy: 'all' }),
+          onClear: () => changeFilters(NO_FILTERS),
+          filtered,
         }}
         toolbarSlot={
           <PrincipalToolbar
@@ -306,7 +356,12 @@ export function PrincipalsPage() {
                 {used?.requests ? (
                   <span
                     className="shrink-0 tabular-nums"
-                    title={numbers.exact(used.requests)}
+                    title={
+                      numbers.exact(used.requests) ===
+                      numbers.compact(used.requests)
+                        ? undefined
+                        : numbers.exact(used.requests)
+                    }
                   >
                     {numbers.compact(used.requests)}
                     <span className="sr-only">
@@ -320,17 +375,17 @@ export function PrincipalsPage() {
         }}
         selectedId={selectedId}
         onSelect={select}
+        rowLink={(p) => ({
+          to: '/principals',
+          search: { ...search, selectedId: p.id },
+        })}
         empty={
           failed ? (
-            <Notice
-              tone="danger"
-              title="Could not load principals"
-              action={
-                <Button onClick={() => void principals.refetch()}>Retry</Button>
-              }
-            >
-              {serverSentence(principals.error)}
-            </Notice>
+            <LoadFailure
+              what="principals"
+              error={principals.error}
+              onRetry={principals.refetch}
+            />
           ) : (
             <PrincipalsListEmpty
               onCreate={mayCreate ? () => setCreateOpen(true) : undefined}
@@ -360,6 +415,7 @@ export function PrincipalsPage() {
               requestsRange={shownRange}
               range={range}
               onBack={() => select(undefined)}
+              onDeleted={() => openNextTo(selected.id)}
             />
           ) : gone ? (
             <div className="px-4 pt-4 md:px-6 md:pt-6 lg:px-7">
@@ -386,7 +442,7 @@ export function PrincipalsPage() {
       <CreatePrincipalDialog
         open={createOpen && mayCreate && !denied}
         onClose={() => setCreateOpen(false)}
-        onCreated={(id) => select(id, 'keys')}
+        onCreated={openCreated}
       />
     </SplitFrame>
   );

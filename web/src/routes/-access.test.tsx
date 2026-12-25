@@ -591,6 +591,30 @@ describe('people list', () => {
     await waitFor(() => expect(rows()).toHaveLength(3));
   });
 
+  test('Back never reopens people who were closed', async () => {
+    const { user, router, openPerson } = await openAccess();
+    const steps = () => router.history.location.state.__TSR_index;
+    const before = steps();
+    await openPerson('Ben');
+    await openPerson('Grace');
+    expect(steps()).toBe(before + 1);
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ person: 'grace' }),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Close person details' }),
+    );
+    await waitFor(() => expect(steps()).toBe(before));
+    expect(router.state.location.search).not.toHaveProperty('person', 'grace');
+  });
+
+  test('each person has an address of their own', async () => {
+    await openAccess();
+    expect(
+      (await screen.findByRole('link', { name: 'Grace' })).getAttribute('href'),
+    ).toBe('/access?person=grace');
+  });
+
   test('opens nobody for a link to someone who is gone', async () => {
     await openAccess({ url: '/access?person=nobody' });
     await screen.findByText('This person no longer exists');
@@ -684,16 +708,18 @@ describe('access policy', () => {
     );
     await user.click(await screen.findByRole('option', { name: 'Admin' }));
     await user.click(press(dialog, 'Review and save'));
-    const review = await screen.findByRole('alertdialog', {
+    // One dialog: the question takes the place of the form.
+    const review = await screen.findByRole('dialog', {
       name: 'Give new people Admin?',
     });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(within(review).getByText('Change who has which role')).toBeDefined();
-    await user.click(press(review, 'Cancel'));
+    expect(document.activeElement).toBe(press(review, 'Back'));
+    await user.click(press(review, 'Back'));
     expect(server.writes).toEqual([]);
+    expect(document.activeElement).toBe(press(dialog, 'Review and save'));
     await user.click(press(dialog, 'Review and save'));
-    await user.click(
-      press(await screen.findByRole('alertdialog'), 'Give new people Admin'),
-    );
+    await user.click(press(review, 'Give new people Admin'));
     await screen.findByText('It lets every new person manage console access.');
     expect(server.settings.default_role_id).toBe(ADMIN);
   });
@@ -715,9 +741,8 @@ describe('access policy', () => {
     expect(modes(dialog)).toEqual({ Enforce: false, Shadow: true, Off: true });
     await user.click(within(dialog).getByRole('radio', { name: /^Shadow/ }));
     await user.click(press(dialog, 'Review and save'));
-    const review = await screen.findByRole('alertdialog');
     expect(server.writes).toEqual([]);
-    await user.click(press(review, 'Switch to Shadow'));
+    await user.click(press(dialog, 'Switch to Shadow'));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(
       (await policy()).getByText('Permissions are checked but not enforced.'),
@@ -745,7 +770,7 @@ describe('access policy', () => {
     const dialog = await openPolicy();
     await user.click(within(dialog).getByRole('radio', { name: /^Off/ }));
     await user.click(press(dialog, 'Review and save'));
-    const review = await screen.findByRole('alertdialog', {
+    const review = await screen.findByRole('dialog', {
       name: 'Turn off permission checks?',
     });
     expect(
@@ -763,9 +788,8 @@ describe('access policy', () => {
     const dialog = await openPolicy();
     await user.click(within(dialog).getByRole('radio', { name: /^Shadow/ }));
     await user.click(press(dialog, 'Review and save'));
-    const review = await screen.findByRole('alertdialog');
     server.settings = { ...server.settings, mode: 'shadow', etag: 9 };
-    await user.click(press(review, 'Switch to Shadow'));
+    await user.click(press(dialog, 'Switch to Shadow'));
 
     await within(dialog).findByText(/^Access changed before this update\./);
     await user.click(within(dialog).getByRole('radio', { name: /^Off/ }));

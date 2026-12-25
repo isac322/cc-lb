@@ -13,6 +13,7 @@ import {
   checkConfigScalar,
   classifyConfigLeaf,
   configKeyLabel,
+  configMinimum,
   configSettingName,
   configSettingText,
   getConfigSchemaVariants,
@@ -189,6 +190,18 @@ const GROUPS: Record<ConfigPlaceId, readonly GroupMetadata[]> = {
       label: 'Cap reservations',
       sections: ['limit-reservations'],
     },
+    {
+      id: 'readings',
+      label: 'Limit readings',
+      sections: ['subscription-quota-freshness', 'writer-pipeline'],
+    },
+    {
+      id: 'openai-compat',
+      label: 'OpenAI options on ChatGPT subscriptions',
+      description: 'Principals can override each one.',
+      sections: ['openai-oauth-compat'],
+      quiet: true,
+    },
   ],
   identity: [
     {
@@ -206,22 +219,8 @@ const GROUPS: Record<ConfigPlaceId, readonly GroupMetadata[]> = {
       label: 'Provider sign-in',
       sections: ['upstream-wif', 'anthropic-oauth'],
     },
-    {
-      id: 'openai-compat',
-      label: 'OpenAI options on ChatGPT subscriptions',
-      description: 'Principals can override each one.',
-      sections: ['openai-oauth-compat'],
-      quiet: true,
-    },
   ],
-  quota: [
-    { id: 'prices', label: 'Model prices', sections: ['price-catalog'] },
-    {
-      id: 'readings',
-      label: 'Limit readings',
-      sections: ['subscription-quota-freshness', 'writer-pipeline'],
-    },
-  ],
+  quota: [{ id: 'prices', label: 'Model prices', sections: ['price-catalog'] }],
   runtime: [
     {
       id: 'logs',
@@ -372,14 +371,13 @@ function ancestorPaths(path: string): string[] {
   return parts.slice(1).map((_, index) => parts.slice(0, index + 1).join('.'));
 }
 
-/** Drops keys that belong to an alternative the draft does not use. */
+/** False for keys of an alternative that `source` does not use. */
 function belongsToChosenVariant(
-  leaf: ConfigEditorLeaf,
+  path: string,
   rootSchema: ConfigSchema,
   source: unknown,
 ): boolean {
-  if (leaf.unknown) return true;
-  for (const ancestor of ancestorPaths(leaf.pathString)) {
+  for (const ancestor of ancestorPaths(path)) {
     const node = schemaAtPath(rootSchema, ancestor);
     if (!node) return true;
     const variants = taggedVariants(
@@ -393,12 +391,11 @@ function belongsToChosenVariant(
     );
     const variant = variants.find((candidate) => candidate.kind === chosen);
     if (!variant) continue;
-    const key = leaf.pathString.slice(ancestor.length + 1).split(/[.[]/)[0];
-    if (
-      key !== undefined &&
-      !(key in objectProperties(rootSchema, variant.schema))
-    )
-      return false;
+    const key = path.slice(ancestor.length + 1).split(/[.[]/)[0];
+    const has = ({ schema }: Variant) =>
+      key !== undefined && key in objectProperties(rootSchema, schema);
+    // A key no alternative knows belongs to none of the others.
+    if (!has(variant) && variants.some(has)) return false;
   }
   return true;
 }
@@ -436,7 +433,7 @@ function rowsForLeaves(
     if (
       !leaf.active ||
       isRetiredSetting(leaf) ||
-      !belongsToChosenVariant(leaf, rootSchema, source)
+      !belongsToChosenVariant(path, rootSchema, source)
     )
       continue;
     const listEnd = path.search(/\.\*|\[\d/);
@@ -638,6 +635,20 @@ export function secretError(
     : 'Enter a full URL, starting with postgres://.';
 }
 
+/** The range cc-lb works with; the schema alone allows more. */
+export function boundsOf(
+  path: string,
+  { type, minimum, maximum }: ScalarInfo,
+): { minimum?: number; maximum?: number } {
+  if (type !== 'number') return {};
+  const working = configMinimum(path);
+  return {
+    minimum:
+      working === undefined ? minimum : Math.max(working, minimum ?? working),
+    maximum,
+  };
+}
+
 /** The checks that need no server. Null when the value can be sent. */
 export function localError(
   path: string,
@@ -647,7 +658,7 @@ export function localError(
 ): string | null {
   if (isSecretPath(path)) return null;
   if (info.type === 'number') {
-    const { minimum, maximum } = info;
+    const { minimum, maximum } = boundsOf(path, info);
     // Bounds are named in the units the value is typed in.
     if (typeof value === 'number') {
       if (minimum !== undefined && value < minimum)
@@ -660,6 +671,11 @@ export function localError(
     });
   }
   if (info.type !== 'text') return null;
+  const options = configSettingText(path).text?.options;
+  if (options)
+    return typeof value !== 'string' || Object.hasOwn(options, value)
+      ? null
+      : 'Choose one of the listed values.';
   const { presentation } = classifyConfigLeaf(path, 'string');
   if (presentation === 'url' && typeof value === 'string')
     return webUrlError(path, info, value);
@@ -667,15 +683,40 @@ export function localError(
     value,
     presentation === 'address'
       ? { kind: 'address' }
-      : { kind: 'string', required: info.required },
+      : {
+          kind: 'string',
+          // The server opens or reads these at startup.
+          required:
+            info.required || presentation === 'path' || presentation === 'env',
+        },
   );
 }
 
-/** Fields a sign-in provider needs but the draft leaves empty. */
-export function missingProviderFields(
+const blank = (value: unknown) =>
+  value === undefined ||
+  value === null ||
+  (typeof value === 'string' && value.trim() === '') ||
+  (Array.isArray(value) && value.every(blank));
+
+/** The server's rule for a Cloudflare Access team domain. */
+function isHttpsOrigin(text: string): boolean {
+  if (/[?#@\s]/.test(text) || !URL.canParse(text)) return false;
+  const { protocol, pathname } = new URL(text);
+  return protocol === 'https:' && pathname === '/';
+}
+
+export interface ProviderError {
+  /** The field it belongs to. */
+  path: string;
+  message: string;
+  missing: boolean;
+}
+
+/** What the server would refuse in the list of sign-in providers. */
+export function providerErrors(
   rootSchema: ConfigSchema,
   value: unknown,
-): string[] {
+): ProviderError[] {
   const providers = getConfigValue(value, ADMIN_PROVIDERS_PATH);
   const list = schemaAtPath(rootSchema, ADMIN_PROVIDERS_PATH);
   if (!Array.isArray(providers) || !isJsonObject(list?.items)) return [];
@@ -683,20 +724,54 @@ export function missingProviderFields(
     rootSchema,
     resolveConfigSchema(rootSchema, list.items),
   );
+  const names = providers.map((provider) =>
+    isJsonObject(provider) && typeof provider.id === 'string'
+      ? provider.id.trim()
+      : '',
+  );
   return providers.flatMap((provider, index) => {
     if (!isJsonObject(provider)) return [];
+    const own = `${ADMIN_PROVIDERS_PATH}[${index}]`;
+    const errors: ProviderError[] = [];
     const required = variants.find(
       (variant) => variant.kind === provider[variant.property],
     )?.schema.required;
-    return (Array.isArray(required) ? required : []).flatMap((key) => {
-      const field = provider[key];
-      const empty =
-        field === undefined ||
-        field === null ||
-        field === '' ||
-        (Array.isArray(field) && field.length === 0);
-      return empty ? [`${ADMIN_PROVIDERS_PATH}[${index}].${key}`] : [];
-    });
+    for (const key of Array.isArray(required) ? required : [])
+      if (blank(provider[key]))
+        errors.push({
+          path: `${own}.${key}`,
+          message: 'Enter a value.',
+          missing: true,
+        });
+    if (names[index] && names.indexOf(names[index]) < index)
+      errors.push({
+        path: `${own}.id`,
+        message: 'Another provider has this name.',
+        missing: false,
+      });
+    const { team_domain: domain, header, token_env: variable } = provider;
+    if (typeof variable === 'string' && blank(variable))
+      errors.push({
+        path: `${own}.token_env`,
+        message: 'Enter a value.',
+        missing: true,
+      });
+    if (typeof domain === 'string' && !blank(domain) && !isHttpsOrigin(domain))
+      errors.push({
+        path: `${own}.team_domain`,
+        message: 'Enter https:// and the domain, without a path.',
+        missing: false,
+      });
+    if (
+      typeof header === 'string' &&
+      !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(header)
+    )
+      errors.push({
+        path: `${own}.header`,
+        message: 'Enter the name of an HTTP header.',
+        missing: false,
+      });
+    return errors;
   });
 }
 
@@ -766,6 +841,16 @@ function formatDuration(seconds: number, locale: string): string {
     );
   }
   return parts.join(' ');
+}
+
+/** How often a job runs: "Every 5 minutes", "Every minute". */
+export function formatInterval(
+  path: string,
+  seconds: unknown,
+  locale: string,
+): string {
+  const unit = SECOND_UNITS.find(({ factor }) => factor === seconds);
+  return `Every ${unit ? unit.label.slice(0, -1) : formatSetting(path, seconds, locale)}`;
 }
 
 /** A number of this setting with its unit, without the words zero may have. */
@@ -904,6 +989,7 @@ export function readSetting(
 /** Why changing this setting needs a second look; null for most. */
 export function settingRisk(path: string, value?: unknown): string | null {
   const { text } = configSettingText(path);
+  const { dangerImpact, safeValue } = classifyConfigLeaf(path);
   return (
     (value === 0 ? text?.zero?.risk : undefined) ??
     (text?.choices &&
@@ -911,7 +997,7 @@ export function settingRisk(path: string, value?: unknown): string | null {
     !Object.hasOwn(text.choices.options, value)
       ? text.choices.risk
       : undefined) ??
-    classifyConfigLeaf(path).dangerImpact
+    (safeValue !== undefined && value === safeValue ? null : dangerImpact)
   );
 }
 
@@ -928,6 +1014,8 @@ export interface SettingChange {
   secret: boolean;
   /** Why this change needs a second look; null for an ordinary one. */
   risk: string | null;
+  /** Set outside the file, so the file's value has no effect. */
+  override?: ConfigOverrideInfo;
 }
 
 /** Paths whose values differ, one per thing a person would call a change. */
@@ -974,13 +1062,19 @@ export function listChanges(
   value: JsonObject,
   replacements: Readonly<Record<SecretPath, string | null>>,
 ): SettingChange[] {
-  const paths = new Set(changedPaths(data.schema, data.file_config, value));
+  // Another database takes the settings of the old one with it.
+  const paths = new Set(
+    changedPaths(data.schema, data.file_config, value).filter((path) =>
+      belongsToChosenVariant(path, data.schema, value),
+    ),
+  );
   for (const path of SECRET_PATHS)
     if (replacements[path] !== null) paths.add(path);
   const placeOrder = CONFIG_PLACES.map((place) => place.id as string);
   return [...paths]
     .map((path): SettingChange => {
       const classification = classifyConfigLeaf(path);
+      const { draft, fallback, override } = readSetting(data, value, path);
       return {
         path,
         name: configSettingName(path),
@@ -989,11 +1083,10 @@ export function listChanges(
           : 'runtime',
         before: getConfigValue(data.file_config, path),
         after: getConfigValue(value, path),
-        fallback: readSetting(data, value, path).fallback,
-        secret:
-          isSecretPath(path) ||
-          Boolean(overrideForPath(data.overrides, path)?.sensitive),
-        risk: settingRisk(path, getConfigValue(value, path)),
+        fallback,
+        secret: isSecretPath(path) || Boolean(override?.sensitive),
+        risk: settingRisk(path, draft ?? fallback),
+        override,
       };
     })
     .sort(
@@ -1057,6 +1150,9 @@ export function reportIssues(
     ...report.filesystem,
     ...report.overrides,
   ]) {
+    // The setting and its change say in plain words what sets it instead.
+    if (issue.code === 'active_override' && issue.severity === 'warning')
+      continue;
     const key = [issue.severity, issue.path, issue.code, issue.message].join(
       '\u0000',
     );
@@ -1097,10 +1193,10 @@ interface OtherSetting extends SettingSearchResult {
 export const OTHER_SETTINGS: readonly OtherSetting[] = [
   {
     key: 'display.locale',
-    label: 'Language and region',
+    label: 'Date and number format',
     breadcrumb: 'Display',
     place: 'display',
-    words: 'locale dates numbers format localization',
+    words: 'locale language region dates numbers localization',
   },
   {
     key: 'display.timezone',

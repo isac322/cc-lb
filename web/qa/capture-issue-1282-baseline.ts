@@ -102,7 +102,7 @@ try {
           await expect.poll(() => sdk.read({ component: 'dialog', label: 'Cache keepalive settings', state: { open: true } }), {
             message: 'The SDK should report the keepalive settings drawer as open',
           }).toHaveLength(1);
-          await expect.poll(() => sdk.read({ component: 'switch', label: 'Cache keepalive enabled', state: { checked: true } }), {
+          await expect.poll(() => sdk.read({ component: 'switch', label: 'Keep idle caches alive', state: { checked: true } }), {
             message: 'The SDK should report keepalive as enabled for this principal',
           }).toHaveLength(1);
         }

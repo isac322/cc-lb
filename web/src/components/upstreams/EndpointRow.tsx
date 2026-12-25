@@ -3,7 +3,6 @@
 // provider's official base URL is the default and is never stored as custom.
 import { Input } from '@ui-sdk/react/input';
 import { useEffect, useRef, useState } from 'react';
-import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   isStaleRevision,
@@ -18,6 +17,7 @@ import { ValueRow } from '../kit/ValueRow';
 import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
 import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
 import { STALE_EDITOR_MESSAGE } from './staleRevision';
+import { useUndoRevision } from './undoRevision';
 
 const DEFAULT_LABELS = {
   anthropic_api_key: 'Anthropic',
@@ -133,16 +133,33 @@ export function EndpointRow({
     searchKeys: ['selectedId', 'view'],
   });
 
-  const restore = (previous: string, specRevision: number) =>
-    update
-      .mutateAsync({
-        id: upstream.id,
-        body: { base_url: previous },
-        spec_revision: specRevision,
-      })
-      .catch((e: unknown) => {
-        reportFailure('The endpoint was not changed back', e);
+  const undoRevision = useUndoRevision();
+  const offerUndo = (message: string, previous: string | null) => {
+    return (updated: Upstream) => {
+      setEditing(false);
+      undoToast({
+        key: `upstream:${upstream.id}:endpoint`,
+        message,
+        onUndo: () => {
+          update
+            .mutateAsync({
+              id: upstream.id,
+              body:
+                previous === null
+                  ? { clear_base_url: true }
+                  : { base_url: previous },
+              spec_revision: undoRevision(
+                updated,
+                (now) => now.base_url === updated.base_url,
+              ),
+            })
+            .catch((e: unknown) => {
+              reportFailure('The endpoint was not changed back', e);
+            });
+        },
       });
+    };
+  };
 
   /** Switch back to the provider default; undo restores the custom URL. */
   const switchToDefault = () => {
@@ -154,14 +171,9 @@ export function EndpointRow({
         spec_revision: revisionBaseline.current,
       },
       {
-        onSuccess: (updated) => {
-          setEditing(false);
-          if (!previous) return;
-          undoToast({
-            message: 'Using the default endpoint',
-            onUndo: () => void restore(previous, updated.spec_revision),
-          });
-        },
+        onSuccess: previous
+          ? offerUndo(`${upstream.name} uses the default endpoint`, previous)
+          : () => setEditing(false),
       },
     );
   };
@@ -180,10 +192,10 @@ export function EndpointRow({
         spec_revision: revisionBaseline.current,
       },
       {
-        onSuccess: () => {
-          toast.success('Custom endpoint saved');
-          setEditing(false);
-        },
+        onSuccess: offerUndo(
+          `${upstream.name} uses a custom endpoint`,
+          custom ? (upstream.base_url ?? null) : null,
+        ),
       },
     );
   };
@@ -222,13 +234,14 @@ export function EndpointRow({
                 autoFocus
                 spellCheck={false}
                 placeholder="https://proxy.example.com"
-                disabled={update.isPending}
+                // Not disabled while the save runs: focus stays for a correction.
+                readOnly={update.isPending}
                 onChange={(event) => setBaseUrl(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') save();
                   if (event.key === 'Escape') {
                     event.stopPropagation();
-                    guard.guardClose(cancel);
+                    if (!update.isPending) guard.guardClose(cancel);
                   }
                 }}
               />
@@ -244,7 +257,7 @@ export function EndpointRow({
                 <Button
                   variant="primary"
                   loading={update.isPending}
-                  disabled={update.isPending || trimmed === '' || unchanged}
+                  disabled={!update.isPending && (trimmed === '' || unchanged)}
                   onClick={save}
                 >
                   Save endpoint

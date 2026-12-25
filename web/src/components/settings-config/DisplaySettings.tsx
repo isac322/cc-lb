@@ -1,8 +1,8 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
 import { ValueRow } from '../kit/ValueRow';
-import { Select } from '../ui/Select';
 import { PlaceHeading } from './PlaceHeading';
+import { SearchableSelect } from './SearchableSelect';
 
 const ALL_BCP47_LOCALES = [
   'af-ZA',
@@ -235,10 +235,15 @@ export function DisplaySettings() {
   const timezones = useMemo(
     () => [
       { value: 'auto', label: 'Same as the browser' },
-      ...(Intl.supportedValuesOf
-        ? Intl.supportedValuesOf('timeZone')
-        : FALLBACK_TIMEZONES
-      ).map((zone) => ({ value: zone, label: zone })),
+      // The runtime's list has places only.
+      ...[
+        ...new Set([
+          'UTC',
+          ...(Intl.supportedValuesOf
+            ? Intl.supportedValuesOf('timeZone')
+            : FALLBACK_TIMEZONES),
+        ]),
+      ].map((zone) => ({ value: zone, label: zone.replaceAll('_', ' ') })),
     ],
     [],
   );
@@ -247,13 +252,12 @@ export function DisplaySettings() {
       <PlaceHeading title="Display" />
       <div className="border-t border-subtle">
         <ValueRow
-          label={<EditedLabel>Language and region</EditedLabel>}
+          label={<EditedLabel>Date and number format</EditedLabel>}
           value={effective}
-          editLabel="Edit language and region"
+          editLabel="Edit date and number format"
           editor={
-            <Select
-              className="w-full max-w-form"
-              aria-label="Language and region"
+            <SearchableSelect
+              aria-label="Date and number format"
               value={locale}
               onChange={setLocale}
               options={locales}
@@ -265,8 +269,7 @@ export function DisplaySettings() {
           value={effectiveTz}
           editLabel="Edit time zone"
           editor={
-            <Select
-              className="w-full max-w-form"
+            <SearchableSelect
               aria-label="Time zone"
               value={timezone}
               onChange={setTimezone}

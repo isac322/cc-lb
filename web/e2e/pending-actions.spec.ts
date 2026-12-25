@@ -78,6 +78,23 @@ async function tryModalDismissals(
   await expect(dialog).toBeVisible();
 }
 
+/** A shown key is asked about on every way out but Done; Stay keeps it. */
+async function tryLeavingShownKey(page: Page, dialog: Locator) {
+  const question = page.getByRole('alertdialog', { name: 'Leave without the key?' });
+  const viewport = page.locator('[data-slot="dialog-viewport"]:visible').last();
+  for (const leave of [
+    () => dialog.getByRole('button', { name: 'Close dialog' }).click(),
+    () => page.keyboard.press('Escape'),
+    () => viewport.click({ position: { x: 4, y: 4 } }),
+  ]) {
+    await leave();
+    await expect(question).toBeVisible();
+    await question.getByRole('button', { name: 'Stay' }).click();
+    await expect(question).toBeHidden();
+    await expect(dialog).toBeVisible();
+  }
+}
+
 async function installPrincipalFixtures(page: Page) {
   await storeAdminToken(page);
 
@@ -407,7 +424,7 @@ test.describe('pending admin actions', () => {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeVisible();
     await expect(dialog).toContainText('It is not shown again.');
-    await tryModalDismissals(page, dialog);
+    await tryLeavingShownKey(page, dialog);
     await expect(dialog.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeVisible();
     const readRevealDialog = () =>
       uiSdkFor(page).read({

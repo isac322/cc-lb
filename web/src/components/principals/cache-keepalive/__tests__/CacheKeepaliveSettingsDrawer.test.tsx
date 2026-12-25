@@ -127,9 +127,9 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     expect(field(RENEWALS).value).toBe('10');
     expect(screen.getByText('custom_tool')).toBeDefined();
     for (const name of [
-      'Cache keepalive enabled',
-      'OpenAI Responses GPT-5.6+ keepalive',
-      'Treat end of turn as ambiguous',
+      'Keep idle caches alive',
+      'Renew OpenAI Responses caches',
+      'Treat a finished turn as unclear',
     ]) {
       expect(screen.getByRole('switch', { name, checked: true })).toBeDefined();
     }
@@ -145,7 +145,7 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     ).toEqual(['10', '5', '4', '4', '8']);
     expect(
       screen.getByRole('switch', {
-        name: 'OpenAI Responses GPT-5.6+ keepalive',
+        name: 'Renew OpenAI Responses caches',
         checked: false,
       }),
     ).toBeDefined();
@@ -174,12 +174,14 @@ describe('CacheKeepaliveSettingsDrawer', () => {
   it('keeps the number and changes its meaning when the unit changes', async () => {
     const user = userEvent.setup();
     renderRouted(drawer());
-    await user.click(screen.getByRole('combobox', { name: `${LONG}, unit` }));
+    await user.click(
+      screen.getByRole('combobox', { name: `${DURATION}, unit` }),
+    );
     await user.click(await screen.findByRole('option', { name: 'minutes' }));
-    expect(field(LONG).value).toBe('400');
+    expect(field(DURATION).value).toBe('2');
     save();
     expect(mutate.mock.lastCall?.[0].cache_keepalive).toMatchObject({
-      refresh_lead_time_1h_secs: 24_000,
+      max_total_duration_secs: 120,
     });
   });
 
@@ -188,7 +190,7 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     renderRouted(drawer());
     const [openai] = await sdk.query({
       kind: 'switch',
-      text: 'OpenAI Responses GPT-5.6+ keepalive',
+      text: 'Renew OpenAI Responses caches',
     });
     expect(openai).toMatchObject({ checked: true });
     await sdk.act([{ ref: openai!.ref, action: 'setChecked', args: [false] }]);
@@ -403,10 +405,15 @@ describe('CacheKeepaliveSettingsDrawer', () => {
       ...within(form).getAllByRole('spinbutton'),
       ...within(form).getAllByRole('switch'),
       screen.getByRole('button', { name: 'Remove custom_tool' }),
-      screen.getByRole('button', { name: 'Saving…' }),
     ]) {
       expect(control.matches(':disabled')).toBe(true);
     }
+    // Busy, but it keeps focus.
+    expect(
+      screen
+        .getByRole('button', { name: 'Saving…' })
+        .getAttribute('aria-disabled'),
+    ).toBe('true');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
     fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
     expect(onOpenChange).not.toHaveBeenCalled();
@@ -430,18 +437,64 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     const onOpenChange = vi.fn();
     renderRouted(drawer(principalOf(), { onOpenChange }));
     type(SHORT, '77');
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onOpenChange).not.toHaveBeenCalled();
     fireEvent.click(
       await screen.findByRole('button', { name: 'Keep editing' }),
     );
     expect(field(SHORT).value).toBe('77');
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     fireEvent.click(
       await screen.findByRole('button', { name: 'Discard changes' }),
     );
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it('drops the edits on Cancel without asking', () => {
+    const onOpenChange = vi.fn();
+    renderRouted(drawer(principalOf(), { onOpenChange }));
+    type(SHORT, '77');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it.each([
+    [SHORT, '300', 'Less than 5 minutes.'],
+    [LONG, '3600', 'Less than 1 hour.'],
+  ])('refuses to renew later than the cache lives: %s', (label, text, why) => {
+    renderRouted(drawer());
+    type(label, text);
+    expect(screen.getByText(why)).toBeDefined();
+    save();
+    expect(mutate).not.toHaveBeenCalled();
+    type(label, String(Number(text) - 1));
+    expect(screen.queryByText(why)).toBeNull();
+    save();
+    expect(mutate).toHaveBeenCalledOnce();
+  });
+
+  it('saves on Enter in a field', () => {
+    renderRouted(drawer());
+    type(SHORT, '50');
+    // Enter presses the submit button of the field's form.
+    const { form } = field(SHORT);
+    expect((saveButton() as HTMLButtonElement).form).toBe(form);
+    fireEvent.submit(form as HTMLFormElement);
+    expect(mutate).toHaveBeenCalledOnce();
+  });
+
+  it('splits a pasted list of tools', async () => {
+    const user = userEvent.setup();
+    renderRouted(drawer());
+    openAdvanced();
+    await user.click(field('More tools that wait for a person'));
+    await user.paste('WebAsk, Confirm\nThird');
+    save();
+    expect(
+      mutate.mock.lastCall?.[0].cache_keepalive.classifier
+        .extra_wait_for_user_tools,
+    ).toEqual(['custom_tool', 'WebAsk', 'Confirm', 'Third']);
   });
 
   it('closes after a save and gives focus back to its opener', async () => {

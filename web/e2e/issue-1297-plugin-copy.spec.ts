@@ -19,7 +19,7 @@ for (const width of [390, 768, 1440]) {
     await page.screenshot({ path: testInfo.outputPath(`library-${width}.png`) });
 
     await row.getByText(subscriptionPreference.name, { exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Back to plugins' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'All plugins' })).toBeVisible();
     const { metadata } = subscriptionPreference;
     for (const sentence of [metadata.purpose, metadata.keeps, metadata.drops, metadata.empty_behavior, ...metadata.examples]) {
       await expect(page.getByText(sentence, { exact: true })).toBeVisible();

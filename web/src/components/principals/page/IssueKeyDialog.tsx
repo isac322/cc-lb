@@ -14,7 +14,8 @@ import {
   type ConnectGeneratorInput,
 } from '../../connect/connectGenerators';
 import { CodeBlock, CopyField } from '../../kit/CopyField';
-import { useDirtyGuard } from '../../kit/DirtyGuard';
+import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import {
   Button,
   ConfirmDialog,
@@ -167,8 +168,8 @@ function KeyHandoff({ plaintext, name }: { plaintext: string; name: string }) {
 }
 
 /**
- * Issues one proxy key and shows it once. After that it refuses every way out
- * except Done, because the key cannot be read again.
+ * Issues one proxy key and shows it once. After that every way out except Done
+ * asks first, because the key cannot be read again.
  */
 export function IssueKeyDialog({
   open,
@@ -193,10 +194,15 @@ export function IssueKeyDialog({
     issue.reset();
     onClose();
   };
+  // A key exists, or is about to: leaving would lose it.
+  const minted = plaintext !== null || issue.isPending;
   const guard = useDirtyGuard({
-    dirty: plaintext !== null || issue.isPending,
+    dirty: minted || (open && label.trim() !== ''),
     onDiscard: close,
     searchKeys: ['selectedId', 'view'],
+  });
+  useOverlayHistory(open || plaintext !== null, () => {
+    if (!issue.isPending) guard.guardClose(close);
   });
   const submit = () => {
     if (inFlight.current) return;
@@ -220,9 +226,9 @@ export function IssueKeyDialog({
       <Modal
         open={open || plaintext !== null}
         onOpenChange={(next) => {
-          if (!next) close();
+          if (!next) guard.guardClose(close);
         }}
-        preventDismiss={issue.isPending || plaintext !== null}
+        preventDismiss={issue.isPending}
         size={plaintext === null ? 'md' : 'lg'}
         title={
           plaintext === null
@@ -284,19 +290,23 @@ export function IssueKeyDialog({
           <KeyHandoff plaintext={plaintext} name={principal.name} />
         )}
       </Modal>
-      <ConfirmDialog
-        open={guard.asking}
-        onOpenChange={(next) => {
-          if (!next) guard.keepEditing();
-        }}
-        title="Leave without the key?"
-        description="It is not shown again. If you did not save it, revoke it."
-        cancelLabel="Stay"
-        confirmLabel="Leave"
-        destructive
-        closeOnConfirm={false}
-        onConfirm={guard.discard}
-      />
+      {minted ? (
+        <ConfirmDialog
+          open={guard.asking}
+          onOpenChange={(next) => {
+            if (!next) guard.keepEditing();
+          }}
+          title="Leave without the key?"
+          description="It is not shown again. If you did not save it, revoke it."
+          cancelLabel="Stay"
+          confirmLabel="Leave"
+          destructive
+          closeOnConfirm={false}
+          onConfirm={guard.discard}
+        />
+      ) : (
+        <DirtyGuardDialog guard={guard} />
+      )}
     </>
   );
 }

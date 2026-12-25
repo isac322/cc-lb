@@ -441,7 +441,7 @@ async function installRouterPipelineFixtures(
 
 async function openRouting(page: Page, principalId: string) {
   await page.goto(`/principals?selectedId=${principalId}&view=routing`);
-  await page.getByRole('button', { name: 'Edit how it picks an upstream' }).click();
+  await page.getByRole('button', { name: 'Open how it picks an upstream' }).click();
   const drawer = page.getByRole('dialog', { name: 'Routing', exact: true });
   await expect(drawer.getByRole('button', { name: /^Remove / }).first()).toBeVisible();
   return drawer;

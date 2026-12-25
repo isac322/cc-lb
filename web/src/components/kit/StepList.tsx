@@ -7,6 +7,8 @@ export interface StepListItem {
   /** Short result of a finished step, e.g. the chosen provider. */
   summary?: string;
   disabled?: boolean;
+  /** Passed with values missing: it keeps its number instead of a check. */
+  incomplete?: boolean;
 }
 
 /**
@@ -41,9 +43,10 @@ export function StepList({
       </p>
       <ol className="flex flex-wrap items-center gap-1 @xs:gap-2 @lg:gap-3">
         {steps.map((step, index) => {
-          const done = index < currentIndex;
+          const passed = index < currentIndex;
+          const done = passed && !step.incomplete;
           const active = index === currentIndex;
-          const canSelect = done && onSelect != null && !step.disabled;
+          const canSelect = passed && onSelect != null && !step.disabled;
           const content = (
             <>
               <span

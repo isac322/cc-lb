@@ -616,11 +616,14 @@ describe('config editor information architecture', () => {
       presentation: 'env',
     });
   });
-  it('classifies OpenAI OAuth compatibility fields in the identity category', () => {
+  it('keeps OpenAI OAuth compatibility and limit readings with routing', () => {
+    expect(
+      classifyConfigLeaf('subscription_quota.writer_flush_ms', 'integer'),
+    ).toMatchObject({ categoryId: 'routing', sectionId: 'writer-pipeline' });
     expect(
       classifyConfigLeaf('openai_oauth_compat.transcription', 'enum'),
     ).toMatchObject({
-      categoryId: 'identity',
+      categoryId: 'routing',
       sectionId: 'openai-oauth-compat',
       presentation: 'enum',
     });
@@ -895,8 +898,6 @@ describe('checkConfigScalar', () => {
     '[::1]:9090',
     '[2001:db8::1]:443',
     '[::ffff:192.0.2.1]:80',
-    'localhost:8080',
-    'admin.internal-host.example:9090',
   ])('accepts %s', (value) => {
     expect(checkConfigScalar(value, address)).toBeNull();
   });
@@ -918,21 +919,23 @@ describe('checkConfigScalar', () => {
     'bad_host:80',
     '-leading.example:80',
     ' 127.0.0.1:80',
+    '010.0.0.1:80',
+    // The server takes addresses only and looks up no names.
+    'localhost:8080',
   ])('rejects %j as malformed', (value) => {
-    expect(checkConfigScalar(value, address)).toMatch(/^Enter host:port/);
-  });
-
-  it.each([
-    '127.0.0.1:0',
-    '127.0.0.1:65536',
-    '[::1]:0',
-    '[::1]:65536',
-    'localhost:99999',
-  ])('rejects the out-of-range port in %s', (value) => {
-    expect(checkConfigScalar(value, address)).toBe(
-      'Port must be between 1 and 65535.',
+    expect(checkConfigScalar(value, address)).toMatch(
+      /^Enter an IP address and port/,
     );
   });
+
+  it.each(['127.0.0.1:0', '127.0.0.1:65536', '[::1]:0', '[::1]:65536'])(
+    'rejects the out-of-range port in %s',
+    (value) => {
+      expect(checkConfigScalar(value, address)).toBe(
+        'Port must be between 1 and 65535.',
+      );
+    },
+  );
 
   it('never flags an unset value, which inherits', () => {
     expect(checkConfigScalar(undefined, address)).toBeNull();

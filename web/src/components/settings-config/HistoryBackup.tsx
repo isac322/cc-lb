@@ -10,6 +10,7 @@ import {
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { useConfigHistory } from '../../lib/queries';
 import { ValueRow } from '../kit/ValueRow';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
 import { Button, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
@@ -21,6 +22,7 @@ import {
   TableRow,
 } from '../ui/Table';
 import type { SettingsDraft } from './draftState';
+import { isLocallyEdited } from './draftStore';
 import { PlaceGroup, PlaceHeading } from './PlaceHeading';
 import { ConfigKey } from './SettingRowView';
 import { reportIssues, reportIsValid } from './settingRows';
@@ -46,6 +48,8 @@ function ConfigFile({
   const { file } = data;
   const readOnly = file.mode === 'read_only';
   const busy = save.stage !== null;
+  // The pressed button shows the work, which has several steps.
+  const [pressed, setPressed] = useState<'validate' | 'download' | null>(null);
   const reasonId = useId();
   // The server hands out only a draft it has stored and checked.
   const blocked =
@@ -67,20 +71,29 @@ function ConfigFile({
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {canEdit ? (
               <Button
-                disabled={busy}
-                loading={save.stage === 'check'}
-                onClick={save.checkOnly}
+                disabled={busy && pressed !== 'validate'}
+                loading={busy && pressed === 'validate'}
+                onClick={() => {
+                  setPressed('validate');
+                  save.checkOnly();
+                }}
               >
-                Validate
+                {isLocallyEdited(draft)
+                  ? 'Save draft and validate'
+                  : 'Validate'}
               </Button>
             ) : null}
             {canExport ? (
               <Button
-                disabled={busy || blocked !== null}
-                loading={save.stage === 'download'}
+                disabled={(busy && pressed !== 'download') || blocked !== null}
+                loading={busy && pressed === 'download'}
                 aria-describedby={blocked ? reasonId : undefined}
                 iconLeft={<Download aria-hidden="true" strokeWidth={1.75} />}
-                onClick={canEdit ? save.download : save.downloadStored}
+                onClick={() => {
+                  setPressed('download');
+                  if (canEdit) save.download();
+                  else save.downloadStored();
+                }}
               >
                 Download TOML
               </Button>
@@ -168,18 +181,13 @@ function SavedVersions() {
   return (
     <PlaceGroup title="Saved versions">
       {history.isError ? (
-        <Notice
-          tone="danger"
+        <LoadFailure
           className="mb-3"
-          title="Could not load the saved versions"
-          action={
-            <Button
-              loading={history.isFetching}
-              onClick={() => void history.refetch()}
-            >
-              Retry
-            </Button>
-          }
+          what="the saved versions"
+          stale={history.data !== undefined}
+          error={history.error}
+          retrying={history.isFetching}
+          onRetry={() => void history.refetch()}
         />
       ) : null}
       {history.isPending ? (
@@ -268,6 +276,8 @@ export function HistoryBackup({
   validation,
   save,
   configError,
+  retrying,
+  onRetry,
 }: {
   data: ConfigEditorResponse | undefined;
   draft: SettingsDraft | null;
@@ -276,6 +286,8 @@ export function HistoryBackup({
   validation: ConfigValidationReport | null;
   save: SettingsSave;
   configError: unknown;
+  retrying: boolean;
+  onRetry: () => void;
 }) {
   const canExportResources = useOrdinaryPermission()('resources:export');
   return (
@@ -293,6 +305,15 @@ export function HistoryBackup({
         canExportResources ? null : (
           <PermissionState headingLevel={3} />
         )
+      ) : configError ? (
+        <PlaceGroup title="Config file">
+          <LoadFailure
+            what="the settings"
+            error={configError}
+            retrying={retrying}
+            onRetry={onRetry}
+          />
+        </PlaceGroup>
       ) : null}
       <SavedVersions />
       {canExportResources ? <ExportConfiguration /> : null}

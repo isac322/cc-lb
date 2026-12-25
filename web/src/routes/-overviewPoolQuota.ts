@@ -127,6 +127,10 @@ export function buildPoolQuotaChartData(
   return rows;
 }
 
+/**
+ * The last recorded value still holds while collection is healthy. The current
+ * reading may already differ: its own point comes with the next snapshot.
+ */
 function canCarryToNow(
   entry: PoolHistoryWindowResponse,
   unix: number,
@@ -136,7 +140,6 @@ function canCarryToNow(
   const live = entry.current;
   const observed = live?.oldest_observed_at_unix_millis;
   const maxAge = live?.max_staleness_secs;
-  const used = live?.utilization_percent;
   return (
     now - unix <= POOL_QUOTA_HEARTBEAT_CARRY_SECS &&
     observed != null &&
@@ -147,9 +150,8 @@ function canCarryToNow(
     maxAge >= 0 &&
     now - observed / 1000 <= maxAge &&
     live?.stale_upstreams === 0 &&
-    used != null &&
-    utilization != null &&
-    Math.abs(used / 100 - utilization / 100) < 0.001
+    Number.isFinite(live.utilization_percent) &&
+    utilization != null
   );
 }
 

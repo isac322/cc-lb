@@ -1,8 +1,8 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { type FederationIssuer, isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
-import { serverSentence } from '../../../lib/errors';
 import { shortIssuerHost } from '../../../lib/federationRuleSummary';
+import { type Numbers, useNumbers } from '../../../lib/numbers';
 import { PAGE_TITLE_ID } from '../../layout/pageTitle';
 import { useShellTitle } from '../../layout/shellTitle';
 import {
@@ -11,21 +11,30 @@ import {
   focusDetailTitle,
 } from '../../ui/DetailPane';
 import { EntityList, type EntityListRowContent } from '../../ui/EntityList';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { NoMatches } from '../../ui/NoMatches';
 import { DocumentFrame, SplitFrame, useSplitLayout } from '../../ui/PageFrame';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, Notice } from '../../ui/primitives';
+import { Button } from '../../ui/primitives';
 import { SearchInput } from '../../ui/SearchInput';
-import { ADD_PROVIDER_TITLE_ID, AddProvider } from './AddProvider';
+import {
+  ADD_PROVIDER_TITLE_ID,
+  AddProvider,
+  type WizardPlace,
+  type WizardStep,
+} from './AddProvider';
 import { IssuerDrawer, RuleDrawer } from './EditorDrawers';
 import { IssuerDetail, SectionSkeleton } from './IssuerDetail';
 import { PlainPane, SigningKeysDetail, UnmatchedDetail } from './OtherDetails';
 import { RiskDialogs, type RiskyAction } from './RiskDialogs';
 import { countOf } from './ruleWords';
 import { type FederationData, useFederationData } from './useFederationData';
+import { useSwitches } from './useSwitches';
 
 const SIGNING_KEYS = 'signing-keys';
 const UNMATCHED = 'unmatched';
+const KEYS_NAME = 'Signing keys';
+const UNMATCHED_NAME = 'Unmatched identities';
 /** The row that stands in for the list while there is no provider. */
 const NO_PROVIDER = 'none';
 
@@ -36,6 +45,10 @@ export interface FederationSearch {
   selectedId?: string;
   /** Opens the rule form of the selected provider once. */
   dialog?: 'add-rule';
+  /** Where adding by hand is; nothing while it starts. */
+  step?: Exclude<WizardStep, 'provider'>;
+  /** Filters the list. */
+  q?: string;
 }
 
 export type EditorRequest =
@@ -49,17 +62,25 @@ type Entry =
 const NO_FILTERS = [{ value: 'all', label: 'All' }] as const;
 const NO_VIEW = { q: '', filter: 'all', sort: 'all' } as const;
 
-function issuerCaption(issuer: FederationIssuer, data: FederationData) {
+function issuerCaption(
+  issuer: FederationIssuer,
+  data: FederationData,
+  { exact, context }: Numbers,
+) {
   const rules = data.rulesByIssuer
-    ? countOf(data.rulesByIssuer.get(issuer.id)?.length ?? 0, 'rule')
+    ? countOf(data.rulesByIssuer.get(issuer.id)?.length ?? 0, 'rule', context)
     : null;
   const identities = data.identitiesByIssuer
-    ? `${(data.identitiesByIssuer.get(issuer.id)?.length ?? 0).toLocaleString()}${data.identitiesCapped ? '+' : ''} signed in`
+    ? `${exact(data.identitiesByIssuer.get(issuer.id)?.length ?? 0)}${data.identitiesCapped ? '+' : ''} signed in`
     : null;
   return [rules, identities].filter(Boolean).join(', ');
 }
 
-function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
+function rowOf(
+  entry: Entry,
+  data: FederationData,
+  numbers: Numbers,
+): EntityListRowContent {
   switch (entry.kind) {
     case 'issuer': {
       const { issuer } = entry;
@@ -71,7 +92,9 @@ function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
         ),
         caption: (
           <>
-            <span className="block">{issuerCaption(issuer, data)}</span>
+            <span className="block">
+              {issuerCaption(issuer, data, numbers)}
+            </span>
             <span className="block">
               {shortIssuerHost(issuer.issuer_url)}
               {issuer.proxy_header ? ', by proxy header' : ''}
@@ -86,13 +109,13 @@ function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
       const keys = keysQuery.data?.signing_keys;
       const active = keys?.filter(({ status }) => status === 'active').length;
       return {
-        name: 'Signing keys',
+        name: KEYS_NAME,
         caption: keysQuery.isError ? (
           <span className="text-danger-text">Could not load</span>
         ) : !keys ? (
           'Loading…'
         ) : active ? (
-          `${active.toLocaleString()} signing, ${countOf(keys.length, 'key')} in all`
+          `${numbers.exact(active)} signing, ${countOf(keys.length, 'key', numbers.context)} in all`
         ) : (
           'None yet'
         ),
@@ -100,8 +123,8 @@ function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
     }
     case 'unmatched':
       return {
-        name: 'Unmatched identities',
-        trailing: data.unmatched.length.toLocaleString(),
+        name: UNMATCHED_NAME,
+        trailing: numbers.exact(data.unmatched.length),
         caption: null,
       };
     case 'none':
@@ -115,9 +138,15 @@ function rowOf(entry: Entry, data: FederationData): EntityListRowContent {
 export function FederationPage({
   search,
   onSearch,
+  onWizard,
+  onLeaveWizard,
 }: {
   search: FederationSearch;
+  /** Goes to a view; the search text stays unless `q` is given. */
   onSearch: (next: FederationSearch, options?: { replace?: boolean }) => void;
+  onWizard: (place: WizardPlace, options?: { replace: boolean }) => void;
+  /** Leaves none of the wizard in the history. */
+  onLeaveWizard: (issuerId?: string) => void;
 }) {
   const can = useOrdinaryPermission();
   const canEditIssuers = can('federation_issuers:write');
@@ -125,7 +154,15 @@ export function FederationPage({
   const canUnlink = can('federation_identities:delete');
   const data = useFederationData();
   const layout = useSplitLayout();
-  const [query, setQuery] = useState('');
+  const numbers = useNumbers();
+  const { turnOnIssuer, turnOnRule } = useSwitches(data);
+  const query = search.q ?? '';
+  const { tab, selectedId: requested } = search;
+  const setQuery = (q: string) =>
+    onSearch(
+      { tab, selectedId: requested, q: q || undefined },
+      { replace: true },
+    );
   const [editor, setEditor] = useState<{
     request: EditorRequest;
     open: boolean;
@@ -140,15 +177,14 @@ export function FederationPage({
   const issuers = issuersQuery.data?.issuers;
   const loading = issuers === undefined && !issuersQuery.isError;
   const needle = query.trim().toLowerCase();
-  const providers = (issuers ?? [])
-    .filter(
-      ({ name, issuer_url, id }) =>
-        !needle ||
-        [name, issuer_url, id].some((text) =>
-          text.toLowerCase().includes(needle),
-        ),
-    )
-    .sort((a, b) => Number(b.enabled) - Number(a.enabled));
+  const matches = (...texts: string[]) =>
+    !needle || texts.some((text) => text.toLowerCase().includes(needle));
+  const allProviders = [...(issuers ?? [])].sort(
+    (a, b) => Number(b.enabled) - Number(a.enabled),
+  );
+  const providers = allProviders.filter(({ name, issuer_url, id }) =>
+    matches(name, issuer_url, id),
+  );
   const entries: Entry[] = [
     ...(issuers?.length === 0
       ? [{ id: NO_PROVIDER, kind: 'none' as const }]
@@ -157,14 +193,16 @@ export function FederationPage({
           kind: 'issuer' as const,
           issuer,
         }))),
-    { id: SIGNING_KEYS, kind: 'keys' },
-    ...(data.unmatched.length > 0
+    ...(matches(KEYS_NAME)
+      ? [{ id: SIGNING_KEYS, kind: 'keys' as const }]
+      : []),
+    ...(data.unmatched.length > 0 && matches(UNMATCHED_NAME)
       ? [{ id: UNMATCHED, kind: 'unmatched' as const }]
       : []),
   ];
 
   const fallbackId = layout.sideBySide
-    ? (providers[0]?.id ?? (issuers ? NO_PROVIDER : undefined))
+    ? (allProviders[0]?.id ?? (issuers ? NO_PROVIDER : undefined))
     : undefined;
   // The "none" row disappears with the first provider; its address then means
   // the plain page.
@@ -192,14 +230,23 @@ export function FederationPage({
       ?.focus({ preventScroll: true });
   }, [adding, search.selectedId]);
 
+  // A copied address names the provider on screen.
+  const unnamed =
+    !adding && !search.selectedId && !search.dialog && layout.sideBySide
+      ? allProviders[0]?.id
+      : undefined;
+  useEffect(() => {
+    if (unnamed) onSearch({ selectedId: unnamed }, { replace: true });
+  }, [unnamed, onSearch]);
+
   useShellTitle(
     null,
     adding
       ? 'Add identity provider'
       : search.selectedId === SIGNING_KEYS
-        ? 'Signing keys'
+        ? KEYS_NAME
         : search.selectedId === UNMATCHED
-          ? 'Unmatched identities'
+          ? UNMATCHED_NAME
           : search.selectedId
             ? selected?.name
             : undefined,
@@ -228,6 +275,26 @@ export function FederationPage({
     onSearch({ selectedId: wantsRule }, { replace: true });
   }, [wantsRule, canEditRules, onSearch]);
 
+  const onRisk = (action: RiskyAction) => {
+    if (action.kind === 'switch-issuer') {
+      const issuer = issuers?.find(({ id }) => id === action.id);
+      if (issuer && !issuer.enabled) {
+        void turnOnIssuer(issuer);
+        return;
+      }
+    }
+    if (action.kind === 'switch-rule') {
+      const rule = data.rulesQuery.data?.rules.find(
+        ({ id }) => id === action.id,
+      );
+      if (rule && !rule.enabled) {
+        void turnOnRule(rule);
+        return;
+      }
+    }
+    setRisk({ action, open: true });
+  };
+
   const everythingDenied = [
     issuersQuery,
     data.rulesQuery,
@@ -245,12 +312,14 @@ export function FederationPage({
   if (adding) {
     return (
       <AddProvider
-        initialPath={search.tab === 'manual' ? 'manual' : 'agent'}
+        path={search.tab === 'manual' ? 'manual' : 'agent'}
+        place={search.step ?? 'provider'}
+        onGo={onWizard}
         data={data}
         canCreate={canEditIssuers && canEditRules}
         onLeave={(issuerId) => {
           void data.refetch();
-          onSearch({ selectedId: issuerId });
+          onLeaveWizard(issuerId);
         }}
       />
     );
@@ -270,15 +339,12 @@ export function FederationPage({
       isPermissionDenied(issuersQuery.error) ? (
         <PermissionState />
       ) : (
-        <Notice
-          tone="danger"
-          title="Could not load identity providers"
-          action={
-            <Button onClick={() => void issuersQuery.refetch()}>Retry</Button>
-          }
-        >
-          {serverSentence(issuersQuery.error)}
-        </Notice>
+        <LoadFailure
+          what="identity providers"
+          error={issuersQuery.error}
+          onRetry={issuersQuery.refetch}
+          retrying={issuersQuery.isFetching}
+        />
       )
     ) : null;
 
@@ -291,7 +357,7 @@ export function FederationPage({
           canRotate={can('federation_signing_keys:rotate')}
           canRetire={can('federation_signing_keys:retire')}
           onBack={back}
-          onRisk={(action) => setRisk({ action, open: true })}
+          onRisk={onRisk}
         />
       );
     }
@@ -302,7 +368,7 @@ export function FederationPage({
           data={data}
           canUnlink={canUnlink}
           onBack={back}
-          onRisk={(action) => setRisk({ action, open: true })}
+          onRisk={onRisk}
         />
       );
     }
@@ -331,7 +397,7 @@ export function FederationPage({
           canUnlink={canUnlink}
           onBack={back}
           onEdit={openEditor}
-          onRisk={(action) => setRisk({ action, open: true })}
+          onRisk={onRisk}
         />
       );
     }
@@ -407,11 +473,10 @@ export function FederationPage({
               />
               {/* Stacked panes show no detail, which says it otherwise. */}
               {layout.sideBySide || requestedId ? null : listProblem}
-              {needle && providers.length === 0 && issuers?.length ? (
+              {needle && entries.length === 0 ? (
                 <NoMatches
                   noun="identity providers"
                   query={query}
-                  clearLabel="Clear search"
                   onClear={() => setQuery('')}
                 />
               ) : null}
@@ -423,7 +488,11 @@ export function FederationPage({
               : 'Tokens and links'
           }
           getId={(entry) => entry.id}
-          renderRow={(entry) => rowOf(entry, data)}
+          renderRow={(entry) => rowOf(entry, data, numbers)}
+          rowLink={(entry) => ({
+            to: '/federation',
+            search: { selectedId: entry.id, q: search.q },
+          })}
           selectedId={selectedId}
           onSelect={select}
           empty={null}

@@ -37,6 +37,25 @@ export const NUMBER_KEYS = [
   'snapshotBytes',
 ] as const satisfies readonly (keyof KeepaliveDraft)[];
 
+/** A cache cannot be renewed before it exists: the lead stays under its life. */
+const CACHE_LIFE: Partial<
+  Record<(typeof NUMBER_KEYS)[number], { secs: number; words: string }>
+> = {
+  lead5m: { secs: 300, words: '5 minutes' },
+  lead1h: { secs: 3_600, words: '1 hour' },
+};
+
+/** Why a number cannot be saved, or null. */
+export function numberProblem(
+  draft: KeepaliveDraft,
+  key: (typeof NUMBER_KEYS)[number],
+): string | null {
+  const value = draft[key];
+  if (value === null || !(value >= 0)) return 'Enter a number, 0 or more.';
+  const life = CACHE_LIFE[key];
+  return life && value >= life.secs ? `Less than ${life.words}.` : null;
+}
+
 export function draftOf(principal: Principal): KeepaliveDraft {
   const config = principal.cache_keepalive ?? DEFAULT_KEEPALIVE_CONFIG;
   return {
@@ -52,7 +71,7 @@ export function draftOf(principal: Principal): KeepaliveDraft {
   };
 }
 
-/** The config to send, or `null` while a number is missing or negative. */
+/** The config to send, or `null` while a number cannot be saved. */
 export function configOf(
   draft: KeepaliveDraft,
   base: Principal['cache_keepalive'],
@@ -64,7 +83,7 @@ export function configOf(
     maxRenewals === null ||
     maxDuration === null ||
     snapshotBytes === null ||
-    NUMBER_KEYS.some((key) => !((draft[key] ?? -1) >= 0))
+    NUMBER_KEYS.some((key) => numberProblem(draft, key) !== null)
   ) {
     return null;
   }

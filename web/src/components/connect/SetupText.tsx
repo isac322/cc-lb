@@ -1,6 +1,7 @@
 import { Check, Copy } from 'lucide-react';
 import { useId, useMemo, useRef } from 'react';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { CopyLabel } from '../ui/CopyLabel';
 import { Button } from '../ui/primitives';
 import { connectClient } from './clients';
 import {
@@ -80,7 +81,7 @@ function TextPanel({
           }
           onClick={() => void copyText()}
         >
-          {copied ? 'Copied' : primary ? 'Copy prompt' : 'Copy'}
+          <CopyLabel copied={copied} label={primary ? 'Copy prompt' : 'Copy'} />
         </Button>
       </div>
       <section

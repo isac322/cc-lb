@@ -385,7 +385,7 @@ describe('RequestEventsTable', () => {
     });
   });
 
-  it('leaves a click and Enter on a breakdown to the breakdown', async () => {
+  it('opens a request by a click on a figure and leaves Enter to its breakdown', async () => {
     const user = userEvent.setup();
     render(
       <RequestEventsTable
@@ -394,10 +394,11 @@ describe('RequestEventsTable', () => {
       />,
     );
     const tokens = screen.getByRole('button', { name: /^Tokens 900 in/ });
-    await user.click(tokens);
     tokens.focus();
     await user.keyboard('{Enter}');
     expect(rowOf('a').getAttribute('aria-current')).toBeNull();
+    await user.click(tokens);
+    expect(rowOf('a').getAttribute('aria-current')).toBe('true');
   });
 
   it('names missing values, and never a cache hit without a prompt', () => {

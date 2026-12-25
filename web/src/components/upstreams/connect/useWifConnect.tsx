@@ -25,13 +25,13 @@ import {
   type WifStage1InspectResponse,
 } from '../../../lib/api';
 import { isStaleRevision } from '../../../lib/errors';
+import { useNumbers } from '../../../lib/numbers';
 import {
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
 } from '../../../lib/providers';
 import {
-  qk,
   useCreateUpstream,
   useInstallUpstreamWifCredential,
   useUpsertUpstreamCreditGrant,
@@ -62,7 +62,6 @@ import {
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
 import { FallbackLocationsField } from '../FallbackLocations';
-import { STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   buildWifConfig,
   compatibleIdentitiesFor,
@@ -77,11 +76,18 @@ import { WifPreflightStages, WifSetupGuide } from '../WifSetupGuide';
 import {
   AddedNote,
   ANCHOR_CLASS,
+  endpointProblem,
   SavingNote,
   StepHeading,
   WizardFacts,
   type WizardStep,
 } from './parts';
+import {
+  freeName,
+  nameConflict,
+  saveErrorMessage,
+  takenUpstreamNames,
+} from './saving';
 
 const EMPTY_IDENTITIES: WifDeploymentIdentity[] = [];
 
@@ -102,6 +108,9 @@ export interface WifConnectFlow {
   busy: boolean;
   /** Something was entered that closing would lose. */
   dirty: boolean;
+  attempt: number;
+  /** The primary button's action, while it can be pressed. */
+  submit: (() => void) | undefined;
 }
 
 export function wifUpstreamKindForProvider(
@@ -134,16 +143,13 @@ export function targetDisplayLabel(
 
 function defaultWifName(
   provider: ProviderFamily,
-  geminiTargetKind?: 'vertex_credential' | 'gemini_api_key',
-  existingNames?: ReadonlySet<string>,
+  geminiTargetKind: 'vertex_credential' | 'gemini_api_key',
+  existingNames: ReadonlySet<string>,
 ): string {
-  const base = `${targetDisplayLabel(provider, geminiTargetKind)} WIF`;
-  if (!existingNames?.has(base)) return base;
-  let suffix = 2;
-  while (existingNames.has(`${base} ${suffix}`)) {
-    suffix += 1;
-  }
-  return `${base} ${suffix}`;
+  return freeName(
+    `${targetDisplayLabel(provider, geminiTargetKind)} WIF`,
+    existingNames,
+  );
 }
 
 function CodeText({ children }: { children: ReactNode }) {
@@ -420,12 +426,11 @@ export function useWifConnect({
 }): WifConnectFlow {
   const queryClient = useQueryClient();
   const catalogQ = useUpstreamCatalog(enabled);
-  const existingNames = useMemo(() => {
-    const cached = queryClient.getQueryData<{
-      upstreams?: readonly Upstream[];
-    }>(qk.upstreams);
-    return new Set((cached?.upstreams ?? []).map((item) => item.name));
-  }, [queryClient]);
+  const { cost } = useNumbers();
+  const existingNames = useMemo(
+    () => takenUpstreamNames(queryClient),
+    [queryClient],
+  );
   const createUpstream = useCreateUpstream();
   const installWif = useInstallUpstreamWifCredential();
   const upsertCreditGrant = useUpsertUpstreamCreditGrant();
@@ -538,23 +543,24 @@ export function useWifConnect({
         base.exchangeKind,
       );
       if (
-        identities.length === 0 ||
-        compatible.some((item) => item.id === initialIdentityId)
+        identities.length > 0 &&
+        !compatible.some((item) => item.id === initialIdentityId)
       ) {
-        const picked = compatible.find((item) => item.id === initialIdentityId);
-        const defaultAud = DEFAULT_PROVIDER_AUDIENCE[base.exchangeKind];
-        const seedAud =
-          !base.audienceOverride &&
-          picked?.fixed_audience &&
-          picked.fixed_audience !== defaultAud
-            ? picked.fixed_audience
-            : base.audienceOverride;
-        return {
-          ...base,
-          identityId: initialIdentityId,
-          audienceOverride: seedAud,
-        };
+        return { ...base, identityId: '' };
       }
+      const picked = compatible.find((item) => item.id === initialIdentityId);
+      const defaultAud = DEFAULT_PROVIDER_AUDIENCE[base.exchangeKind];
+      const seedAud =
+        !base.audienceOverride &&
+        picked?.fixed_audience &&
+        picked.fixed_audience !== defaultAud
+          ? picked.fixed_audience
+          : base.audienceOverride;
+      return {
+        ...base,
+        identityId: initialIdentityId,
+        audienceOverride: seedAud,
+      };
     }
     const defaultAud = DEFAULT_PROVIDER_AUDIENCE[base.exchangeKind];
     const initialPicked = identities.find((i) => i.id === base.identityId);
@@ -577,7 +583,12 @@ export function useWifConnect({
   const dirty =
     touched || handoffRaw.trim() !== '' || creditGrantDraft !== null;
   const [error, setError] = useState<string | null>(null);
-  const [nameConflict, setNameConflict] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    project?: string;
+    location?: string;
+  }>({});
+  const [attempt, setAttempt] = useState(0);
   const [submitStages, setSubmitStages] =
     useState<WifPreflightStagesData | null>(null);
   const [submitVerdict, setSubmitVerdict] = useState<
@@ -587,6 +598,22 @@ export function useWifConnect({
   const [inspectResponse, setInspectResponse] =
     useState<WifStage1InspectResponse | null>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const pasteRef = useRef<HTMLTextAreaElement>(null);
+  /** The field to go to once it is on screen. */
+  const focusNext = useRef<'name' | 'paste' | null>(null);
+  useEffect(() => {
+    const field =
+      focusNext.current === 'name'
+        ? nameInputRef.current
+        : focusNext.current === 'paste'
+          ? pasteRef.current
+          : null;
+    if (!field) return;
+    focusNext.current = null;
+    field.focus();
+  });
+  /** An answer belongs to the choice it was given for, so it returns with it. */
+  const answers = useRef(new Map<string, string>());
 
   const prevProviderRef = useRef(provider);
   useEffect(() => {
@@ -602,12 +629,13 @@ export function useWifConnect({
       nextKind,
       base.exchangeKind,
     );
-    const matchedInitial =
-      initialIdentityId &&
-      compatible.some((item) => item.id === initialIdentityId)
-        ? initialIdentityId
-        : null;
-    setDraft(matchedInitial ? { ...base, identityId: matchedInitial } : base);
+    const asked = compatible.some((item) => item.id === initialIdentityId);
+    setDraft(
+      initialIdentityId
+        ? { ...base, identityId: asked ? initialIdentityId : '' }
+        : base,
+    );
+    answers.current.clear();
     nameDirtyRef.current = false;
     setName(defaultWifName(provider, geminiTargetKind, existingNames));
     setManualGuideOpen(true);
@@ -621,7 +649,7 @@ export function useWifConnect({
     setReviewFieldsOpen(false);
     setWantOrgAdmin(true);
     setError(null);
-    setNameConflict(false);
+    setFieldErrors({});
     setSubmitStages(null);
     setSubmitVerdict(null);
     setAllowUnverifiedArmed(false);
@@ -669,13 +697,14 @@ export function useWifConnect({
         Boolean(prev.identityId.trim()) &&
         (isReplace ||
           exchangeCompatible.some((item) => item.id === prev.identityId));
-      const matchedInitial =
-        !isReplace && initialIdentityId
-          ? exchangeCompatible.find((item) => item.id === initialIdentityId)?.id
-          : undefined;
+      const asked = !isReplace && initialIdentityId;
       const nextIdentityId = keepExistingId
         ? prev.identityId
-        : (matchedInitial ?? exchangeCompatible[0]?.id ?? base.identityId);
+        : asked
+          ? exchangeCompatible.some((item) => item.id === asked)
+            ? asked
+            : ''
+          : (exchangeCompatible[0]?.id ?? base.identityId);
       const nextPicked = exchangeCompatible.find(
         (item) => item.id === nextIdentityId,
       );
@@ -726,7 +755,7 @@ export function useWifConnect({
     setSubmitStages(null);
     setSubmitVerdict(null);
     setError(null);
-    setNameConflict(false);
+    setFieldErrors({});
   }, [inputFingerprint]);
 
   const compatibleIdentities = useMemo(
@@ -846,26 +875,68 @@ export function useWifConnect({
     inspectRetryTick,
   ]);
 
-  const handleGeminiTargetKindChange = (
-    nextTarget: 'vertex_credential' | 'gemini_api_key',
-  ) => {
-    setGeminiTargetKind(nextTarget);
-    if (!isReplace && !nameDirtyRef.current) {
-      setName(defaultWifName('gemini', nextTarget, existingNames));
+  /** Changes what the answer is about: the Google API, exchange or identity. */
+  const moveTo = (next: {
+    target?: 'vertex_credential' | 'gemini_api_key';
+    exchangeKind?: WifExchangeKind;
+    identityId?: string;
+  }) => {
+    const target = next.target ?? geminiTargetKind;
+    const exchangeKind = next.exchangeKind ?? draft.exchangeKind;
+    const compatible = compatibleIdentitiesFor(
+      identities,
+      next.target ?? effectiveKind,
+      exchangeKind,
+    );
+    const identityId =
+      next.identityId ??
+      (compatible.some((item) => item.id === draft.identityId)
+        ? draft.identityId
+        : // Still to be chosen: the link asked for one that is not here.
+          initialIdentityId && !draft.identityId
+          ? ''
+          : (compatible[0]?.id ?? draft.identityId));
+    if (handoffRaw.trim()) {
+      answers.current.set(
+        `${geminiTargetKind}|${draft.exchangeKind}|${draft.identityId}`,
+        handoffRaw,
+      );
     }
     clearHandoffState();
-    const nextCompatible = compatibleIdentitiesFor(
-      identities,
-      nextTarget,
-      draft.exchangeKind,
+    if (next.target) {
+      setGeminiTargetKind(target);
+      if (!isReplace && !nameDirtyRef.current) {
+        setName(defaultWifName('gemini', target, existingNames));
+      }
+    }
+    const audience = compatible.find(
+      (item) => item.id === identityId,
+    )?.fixed_audience;
+    setDraft((prev) => ({
+      ...prev,
+      exchangeKind,
+      identityId,
+      ...(next.identityId === undefined
+        ? {}
+        : {
+            audienceOverride:
+              !isReplace &&
+              audience &&
+              audience !== DEFAULT_PROVIDER_AUDIENCE[exchangeKind]
+                ? audience
+                : '',
+          }),
+    }));
+    const answer = answers.current.get(
+      `${target}|${exchangeKind}|${identityId}`,
     );
-    setDraft((prev) => {
-      const keepIdentity = nextCompatible.some(
-        (item) => item.id === prev.identityId,
-      );
-      return keepIdentity
-        ? prev
-        : { ...prev, identityId: nextCompatible[0]?.id ?? prev.identityId };
+    if (answer === undefined) return;
+    setHandoffRaw(answer);
+    applyValidatedHandoff(answer, {
+      collapse: true,
+      overrideTarget: target,
+      overrideExchange: exchangeKind,
+      identityId,
     });
   };
 
@@ -875,6 +946,7 @@ export function useWifConnect({
       collapse?: boolean;
       overrideTarget?: 'vertex_credential' | 'gemini_api_key';
       overrideExchange?: WifExchangeKind;
+      identityId?: string;
     },
   ): boolean => {
     const targetExchange = options?.overrideExchange ?? draft.exchangeKind;
@@ -882,7 +954,7 @@ export function useWifConnect({
     const res = validateWifHandoffPaste(
       raw,
       targetExchange,
-      selectedIdentity?.id ?? '',
+      options?.identityId ?? selectedIdentity?.id ?? '',
       effectiveProvider === 'gemini' ? targetGemini : undefined,
     );
     if (!res.ok) {
@@ -952,7 +1024,16 @@ export function useWifConnect({
   const handleHandoffPaste = (pasted: string) => {
     setHandoffRaw(pasted);
     if (!pasted.trim()) return;
-    applyValidatedHandoff(pasted, { collapse: true });
+    applyPastedHandoff(pasted);
+  };
+  /** A good answer leads on to the name, which would be below the fold. */
+  const applyPastedHandoff = (
+    raw: string,
+    options?: Parameters<typeof applyValidatedHandoff>[1],
+  ) => {
+    if (applyValidatedHandoff(raw, { ...options, collapse: true })) {
+      focusNext.current = isReplace ? null : 'name';
+    }
   };
 
   const busy =
@@ -1077,29 +1158,42 @@ export function useWifConnect({
 
   const submit = async (forceAllowUnverified?: boolean) => {
     if (busy) return;
+    const refuse = (errors: typeof fieldErrors) => {
+      setFieldErrors(errors);
+      setAttempt((count) => count + 1);
+    };
     setError(null);
-    setNameConflict(false);
+    setFieldErrors({});
     setSubmitStages(null);
     setSubmitVerdict(null);
     const useAllowUnverified = forceAllowUnverified ?? allowUnverifiedArmed;
 
     if (!isReplace && !name.trim()) {
-      setError('Enter an upstream name.');
-      nameInputRef.current?.focus();
+      refuse({ name: 'Enter an upstream name.' });
       return;
     }
     if (
       effectiveKind === 'vertex_credential' &&
       (!isEditWif || projectId.trim() || location.trim())
     ) {
-      if (!projectId.trim()) {
-        setError('Enter a Google Cloud project ID.');
+      const project = projectId.trim() ? undefined : 'Enter a project ID.';
+      const place = location.trim() ? undefined : 'Enter a location.';
+      if (project || place) {
+        // The fields are folded away behind a pasted answer.
+        if (needsOnboarding && setupMode === 'ai') setReviewFieldsOpen(true);
+        refuse({ project, location: place });
         return;
       }
-      if (!location.trim()) {
-        setError('Enter a Vertex AI location.');
-        return;
-      }
+    }
+    const endpointError =
+      draft.baseUrlOpen && draft.baseUrl.trim()
+        ? endpointProblem(draft.baseUrl)
+        : null;
+    if (endpointError) {
+      setError(`Base URL: ${endpointError}`);
+      if (needsOnboarding && setupMode === 'ai') setReviewFieldsOpen(true);
+      setAttempt((count) => count + 1);
+      return;
     }
 
     const built = buildWifConfig(draft, catalogQ?.data ?? null);
@@ -1202,21 +1296,12 @@ export function useWifConnect({
       toast.success(`${created.name} added`);
       onDone(created);
     } catch (err) {
-      if (isStaleRevision(err)) {
-        setError(STALE_EDITOR_MESSAGE);
-        return;
-      }
-      if (err instanceof ApiError) {
+      if (err instanceof ApiError && !isStaleRevision(err)) {
         const detail = apiErrorDetail(err) ?? err.message;
         const stages = apiErrorWifStages(err);
-        if (
-          err.code === 'upstream_name_conflict' ||
-          err.code === 'name_conflict' ||
-          err.status === 409
-        ) {
-          setNameConflict(true);
-          setError(detail);
-          nameInputRef.current?.focus();
+        const conflict = isReplace ? null : nameConflict(err);
+        if (conflict !== null) {
+          setFieldErrors({ name: conflict });
           return;
         }
         if (err.status === 422 && err.code === 'wif_stage3_unverified') {
@@ -1238,11 +1323,7 @@ export function useWifConnect({
         setError(detail);
         return;
       }
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Could not save the workload identity settings.',
-      );
+      setError(saveErrorMessage(err));
     }
   };
 
@@ -1322,7 +1403,7 @@ export function useWifConnect({
         {error ||
           'The test request could not be verified. Try again, or save it unverified.'}
       </Notice>
-    ) : error && !nameConflict ? (
+    ) : error ? (
       <Notice tone="danger" role="alert">
         {error}
       </Notice>
@@ -1336,28 +1417,28 @@ export function useWifConnect({
     effectiveKind === 'vertex_credential' ? (
       <div className="flex flex-col gap-3">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Project ID">
+          <Field label="Project ID" error={fieldErrors.project}>
             <Input
               aria-label="Project ID"
               className={INPUT_CLASS}
               value={projectId}
               placeholder="my-gcp-project"
               spellCheck={false}
-              disabled={busy}
+              readOnly={busy}
               onChange={(e) => {
                 setTouched(true);
                 setProjectId(e.target.value);
               }}
             />
           </Field>
-          <Field label="Location">
+          <Field label="Location" error={fieldErrors.location}>
             <Input
               aria-label="Location"
               className={INPUT_CLASS}
               value={location}
               placeholder="global"
               spellCheck={false}
-              disabled={busy}
+              readOnly={busy}
               onChange={(e) => {
                 setTouched(true);
                 setLocation(e.target.value);
@@ -1377,6 +1458,32 @@ export function useWifConnect({
       </div>
     ) : null;
 
+  const googleExchangeField = (
+    <Field label="Google exchange">
+      <Select
+        aria-label="Google exchange"
+        value={draft.exchangeKind}
+        options={[
+          {
+            value: 'google_sts',
+            label: 'Google Cloud STS (federated)',
+          },
+          ...(identities.some((i) => i.supports_google_direct)
+            ? [
+                {
+                  value: 'google_direct_metadata',
+                  label: 'GCP Metadata direct access token',
+                },
+              ]
+            : []),
+        ]}
+        disabled={busy}
+        className="w-full"
+        onChange={(next) => moveTo({ exchangeKind: next as WifExchangeKind })}
+      />
+    </Field>
+  );
+
   const googleTargetAndLocationFields = (
     <>
       {!isReplace && provider === 'gemini' ? (
@@ -1395,52 +1502,13 @@ export function useWifConnect({
               disabled={busy}
               className="w-full"
               onChange={(next) =>
-                handleGeminiTargetKindChange(
-                  next as 'vertex_credential' | 'gemini_api_key',
-                )
+                moveTo({
+                  target: next as 'vertex_credential' | 'gemini_api_key',
+                })
               }
             />
           </Field>
-          <Field label="Google exchange">
-            <Select
-              aria-label="Google exchange"
-              value={draft.exchangeKind}
-              options={[
-                {
-                  value: 'google_sts',
-                  label: 'Google Cloud STS (federated)',
-                },
-                ...(identities.some((i) => i.supports_google_direct)
-                  ? [
-                      {
-                        value: 'google_direct_metadata',
-                        label: 'GCP Metadata direct access token',
-                      },
-                    ]
-                  : []),
-              ]}
-              disabled={busy}
-              className="w-full"
-              onChange={(next) => {
-                const exchangeKind = next as WifExchangeKind;
-                clearHandoffState();
-                const nextCompatible = compatibleIdentitiesFor(
-                  identities,
-                  effectiveKind,
-                  exchangeKind,
-                );
-                setDraft((prev) => ({
-                  ...prev,
-                  exchangeKind,
-                  identityId:
-                    nextCompatible.find((item) => item.id === prev.identityId)
-                      ?.id ??
-                    nextCompatible[0]?.id ??
-                    prev.identityId,
-                }));
-              }}
-            />
-          </Field>
+          {googleExchangeField}
         </div>
       ) : null}
 
@@ -1453,12 +1521,22 @@ export function useWifConnect({
     label: `${item.id} · ${item.label}`,
   }));
 
+  const identityProblem =
+    !isReplace &&
+    initialIdentityId &&
+    identities.length > 0 &&
+    !selectedIdentity
+      ? identities.some((item) => item.id === initialIdentityId)
+        ? `${initialIdentityId} does not fit this provider. Choose another.`
+        : `${initialIdentityId} is not on this server. Choose another.`
+      : undefined;
   const identitySelector =
     !catalogQ?.data && catalogQ?.isPending ? (
       <Skeleton className="h-9 w-full" />
-    ) : compatibleIdentities.length > 1 ? (
+    ) : compatibleIdentities.length > (identityProblem ? 0 : 1) ? (
       <Field
         label="Workload identity"
+        error={identityProblem}
         hint={
           selectedIdentity
             ? `${selectedIdentity.label} · ${selectedIdentity.target_summary}${
@@ -1479,21 +1557,7 @@ export function useWifConnect({
           options={identityOptions}
           disabled={busy}
           className="w-full"
-          onChange={(next) => {
-            clearHandoffState();
-            const picked = compatibleIdentities.find((i) => i.id === next);
-            const defaultAud = DEFAULT_PROVIDER_AUDIENCE[draft.exchangeKind];
-            setDraft((prev) => ({
-              ...prev,
-              identityId: next,
-              audienceOverride:
-                !isReplace &&
-                picked?.fixed_audience &&
-                picked.fixed_audience !== defaultAud
-                  ? picked.fixed_audience
-                  : '',
-            }));
-          }}
+          onChange={(next) => moveTo({ identityId: next })}
         />
       </Field>
     ) : compatibleIdentities.length === 0 ? (
@@ -1521,48 +1585,6 @@ export function useWifConnect({
         Settings shows an example to copy.
       </Notice>
     ) : null;
-
-  const googleExchangeField = (
-    <Field label="Google exchange">
-      <Select
-        aria-label="Google exchange"
-        value={draft.exchangeKind}
-        options={[
-          {
-            value: 'google_sts',
-            label: 'Google Cloud STS (federated)',
-          },
-          ...(identities.some((i) => i.supports_google_direct)
-            ? [
-                {
-                  value: 'google_direct_metadata',
-                  label: 'GCP Metadata direct access token',
-                },
-              ]
-            : []),
-        ]}
-        disabled={busy}
-        className="w-full"
-        onChange={(next) => {
-          const exchangeKind = next as WifExchangeKind;
-          clearHandoffState();
-          const nextCompatible = compatibleIdentitiesFor(
-            identities,
-            effectiveKind,
-            exchangeKind,
-          );
-          setDraft((prev) => ({
-            ...prev,
-            exchangeKind,
-            identityId:
-              nextCompatible.find((item) => item.id === prev.identityId)?.id ??
-              nextCompatible[0]?.id ??
-              prev.identityId,
-          }));
-        }}
-      />
-    </Field>
-  );
 
   const displayTarget = targetDisplayLabel(effectiveProvider, geminiTargetKind);
   const creditGrantEditor = creditGrantDraft ? (
@@ -1754,6 +1776,8 @@ export function useWifConnect({
       footer,
       busy,
       dirty,
+      attempt,
+      submit: noCompatibleIdentity ? undefined : () => void submit(false),
     };
   }
 
@@ -1763,32 +1787,19 @@ export function useWifConnect({
   const activeIndex = 0;
 
   const nameField = isSwitchToWif ? null : (
-    <Field
-      label="Upstream name"
-      error={nameConflict ? (error ?? 'Name already exists.') : undefined}
-    >
+    <Field label="Upstream name" error={fieldErrors.name}>
       <Input
         ref={nameInputRef}
         aria-label="Upstream name"
-        aria-invalid={nameConflict ? true : undefined}
         data-testid="wif-name-input"
-        className={cx(
-          INPUT_CLASS,
-          nameConflict && 'border-danger focus-visible:outline-danger',
-        )}
+        // Taking focus brings the note under it into view as well.
+        className={cx(INPUT_CLASS, 'scroll-mb-16')}
         value={name}
-        disabled={busy}
+        readOnly={busy}
         onChange={(e) => {
           nameDirtyRef.current = true;
           setTouched(true);
-
           setName(e.target.value);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && !busy && name.trim()) {
-            e.preventDefault();
-            void submit(false);
-          }
         }}
       />
     </Field>
@@ -1891,9 +1902,11 @@ export function useWifConnect({
                       disabled={busy}
                       className="w-full"
                       onChange={(next) =>
-                        handleGeminiTargetKindChange(
-                          next as 'vertex_credential' | 'gemini_api_key',
-                        )
+                        moveTo({
+                          target: next as
+                            | 'vertex_credential'
+                            | 'gemini_api_key',
+                        })
                       }
                     />
                   </Field>
@@ -2043,7 +2056,10 @@ export function useWifConnect({
                       <Button
                         iconLeft={<Pencil />}
                         disabled={busy}
-                        onClick={() => setEditingPaste(true)}
+                        onClick={() => {
+                          focusNext.current = 'paste';
+                          setEditingPaste(true);
+                        }}
                       >
                         Paste again
                       </Button>
@@ -2067,7 +2083,9 @@ export function useWifConnect({
                           ? [
                               {
                                 label: 'Credit grant',
-                                value: `$${creditGrantDraft.total_amount_usd.toFixed(0)}`,
+                                value: cost(
+                                  creditGrantDraft.total_amount_usd * 1e6,
+                                ),
                               },
                             ]
                           : []),
@@ -2077,6 +2095,7 @@ export function useWifConnect({
                 ) : (
                   <div className="flex flex-col gap-2">
                     <Textarea
+                      ref={pasteRef}
                       aria-label="Agent handoff JSON"
                       data-agent-secret
                       data-testid="wif-handoff-input"
@@ -2089,11 +2108,11 @@ export function useWifConnect({
                       )}
                       placeholder='{"schema":"cc-lb.wif.handoff.v1", ...}'
                       spellCheck={false}
-                      disabled={busy}
+                      readOnly={busy}
                       value={handoffRaw}
                       onPaste={(e) => {
                         const text = e.clipboardData.getData('text');
-                        if (!text) return;
+                        if (!text || busy) return;
                         e.preventDefault();
                         handleHandoffPaste(text);
                       }}
@@ -2110,16 +2129,12 @@ export function useWifConnect({
                             setEditingPaste(false);
                           }}
                         >
-                          Cancel
+                          Keep current
                         </Button>
                         <Button
                           variant="secondary"
                           disabled={busy || !handoffRaw.trim()}
-                          onClick={() => {
-                            applyValidatedHandoff(handoffRaw, {
-                              collapse: true,
-                            });
-                          }}
+                          onClick={() => applyPastedHandoff(handoffRaw)}
                         >
                           Apply JSON
                         </Button>
@@ -2138,8 +2153,7 @@ export function useWifConnect({
                       <Button
                         disabled={busy}
                         onClick={() => {
-                          applyValidatedHandoff(handoffRaw, {
-                            collapse: true,
+                          applyPastedHandoff(handoffRaw, {
                             overrideTarget: mismatchSwitch.nextGeminiTarget,
                             overrideExchange: mismatchSwitch.nextExchangeKind,
                           });
@@ -2291,5 +2305,10 @@ export function useWifConnect({
     footer,
     busy,
     dirty,
+    attempt,
+    submit:
+      submitBlocked || noIdentitiesConfigured
+        ? undefined
+        : () => void submit(false),
   };
 }

@@ -1,7 +1,6 @@
 import { Input } from '@ui-sdk/react/input';
 import type { Upstream } from '../../lib/api';
 import { formatLocationList } from '../../lib/vertexLocations';
-import { ValueRow } from '../kit/ValueRow';
 import { Field, INPUT_CLASS } from '../ui/primitives';
 
 export function FallbackLocationsField({
@@ -58,24 +57,4 @@ export function fallbackLocationsWords({
   return (vertex.location ?? 'global') === 'global'
     ? { value: 'us, eu', note: 'automatic' }
     : { value: 'None' };
-}
-
-export function FallbackLocationsRow({
-  upstream,
-  onEdit,
-}: {
-  upstream: Upstream;
-  /** Opens the dialog that holds project and locations. */
-  onEdit?: () => void;
-}) {
-  const words = fallbackLocationsWords(upstream);
-  return words ? (
-    <ValueRow
-      label="Fallback locations"
-      editLabel="Edit fallback locations"
-      value={words.value}
-      note={words.note}
-      onEdit={onEdit}
-    />
-  ) : null;
 }

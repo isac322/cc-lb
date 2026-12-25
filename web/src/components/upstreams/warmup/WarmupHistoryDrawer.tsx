@@ -10,13 +10,14 @@ import {
   type WarmupAttemptStatus,
   type WarmupLane,
 } from '../../../lib/queries';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
+import { LoadFailure } from '../../ui/LoadFailure';
 import {
   Button,
   cx,
   Drawer,
   EmptyState,
   IconButton,
-  Notice,
   SegmentedControl,
   Skeleton,
 } from '../../ui/primitives';
@@ -74,35 +75,54 @@ const HORIZON_WORDS: Record<Horizon, string> = {
 const ATTEMPT_SKELETON_ROWS = [0, 1, 2, 3, 4] as const;
 const NO_LANES: readonly WarmupLane[] = [];
 
-/** "12 runs in the last 24 hours: 8 worked, 3 failed, 1 skipped." */
+/** The runs a result filter leaves, for one and for any other number. */
+const RESULT_RUNS: Record<
+  WarmupAttemptStatus | 'all',
+  readonly [one: string, many: string]
+> = {
+  all: ['run', 'runs'],
+  success: ['successful run', 'successful runs'],
+  transient_failure: ['run to retry', 'runs to retry'],
+  permanent_failure: ['failed run', 'failed runs'],
+  skipped: ['skipped run', 'skipped runs'],
+};
+
+/**
+ * "12 runs in the last 24 hours: 8 worked, 3 failed, 1 skipped.", or
+ * "No failed runs in the last 24 hours." under a filter.
+ */
 function HistorySummary({
   attempts,
+  result,
   horizon,
   hasMore,
   isPending,
 }: {
   attempts: readonly WarmupAttempt[];
+  /** The filter these runs passed. */
+  result: WarmupAttemptStatus | 'all';
   horizon: Horizon;
   hasMore: boolean;
   isPending: boolean;
 }) {
   if (isPending) return <Skeleton className="h-5 w-72 max-w-full" />;
-  let worked = 0;
-  let failed = 0;
-  let skipped = 0;
-  for (const attempt of attempts) {
-    if (attempt.status === 'success') worked++;
-    else if (attempt.status === 'skipped') skipped++;
-    else failed++;
-  }
+  const count = attempts.length;
+  const counted: Record<WarmupAttemptStatus, number> = {
+    success: 0,
+    transient_failure: 0,
+    permanent_failure: 0,
+    skipped: 0,
+  };
+  for (const { status } of attempts) counted[status]++;
+  const { success, transient_failure, permanent_failure, skipped } = counted;
   return (
     <p className="text-body text-text-muted">
       <span className="font-medium text-text">
-        {attempts.length} {attempts.length === 1 ? 'run' : 'runs'}
+        {count === 0 ? 'No' : count} {RESULT_RUNS[result][count === 1 ? 0 : 1]}
       </span>{' '}
       {hasMore ? 'loaded' : HORIZON_WORDS[horizon]}
-      {attempts.length > 0
-        ? `: ${worked} worked, ${failed} failed, ${skipped} skipped.`
+      {result === 'all' && count > 0
+        ? `: ${success} worked, ${transient_failure > 0 ? `${transient_failure} will retry, ` : ''}${permanent_failure} failed, ${skipped} skipped.`
         : '.'}
     </p>
   );
@@ -170,6 +190,7 @@ export function WarmupHistoryDrawer({
     if (!next) setSelected(null);
     onOpenChange(next);
   };
+  useOverlayHistory(open, () => handleOpenChange(false));
 
   return (
     <Drawer
@@ -242,6 +263,7 @@ export function WarmupHistoryDrawer({
           {query.isError && allAttempts.length === 0 ? null : (
             <HistorySummary
               attempts={allAttempts}
+              result={filter}
               horizon={horizon}
               hasMore={query.hasNextPage}
               isPending={query.isPending}
@@ -259,21 +281,14 @@ export function WarmupHistoryDrawer({
             )}
           >
             {query.isError ? (
-              <Notice
-                tone="danger"
+              <LoadFailure
+                what="the warm-up history"
+                error={query.error}
+                stale={allAttempts.length > 0}
+                retrying={query.isFetching}
+                onRetry={() => void query.refetch()}
                 className="my-2"
-                title="Could not load the warm-up history"
-                action={
-                  <Button
-                    loading={query.isFetching}
-                    onClick={() => void query.refetch()}
-                  >
-                    Retry
-                  </Button>
-                }
-              >
-                {query.error instanceof Error ? query.error.message : null}
-              </Notice>
+              />
             ) : null}
             {query.isPending ? (
               <ul

@@ -14,7 +14,7 @@ export function ToolPicker({
   return (
     <div className="@container">
       <RadioGroup
-        aria-label="Client / tool"
+        aria-label="Tool"
         value={value}
         onValueChange={(next) => {
           if (isConnectClientId(next) && next !== value) onChange(next);

@@ -1,6 +1,7 @@
 import { NumberInput, NumberInputControl } from '@ui-sdk/react/number-input';
 import { Plus, Trash2 } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { useLocale } from '../../lib/locale';
 import type { LimitKind, PrincipalDefaultLimit } from '../../lib/queries';
 import { Button, cx, Field, IconButton, INPUT_CLASS } from '../ui/primitives';
 import { Select } from '../ui/Select';
@@ -18,14 +19,13 @@ export const LIMIT_KIND_OPTIONS: { value: LimitKind; label: string }[] = [
   { value: 'concurrent', label: 'Requests at once' },
 ];
 
-export const LIMIT_KIND_LABEL: Record<LimitKind, string> =
-  LIMIT_KIND_OPTIONS.reduce(
-    (acc, opt) => {
-      acc[opt.value] = opt.label;
-      return acc;
-    },
-    {} as Record<LimitKind, string>,
-  );
+const LIMIT_KIND_LABEL: Record<LimitKind, string> = LIMIT_KIND_OPTIONS.reduce(
+  (acc, opt) => {
+    acc[opt.value] = opt.label;
+    return acc;
+  },
+  {} as Record<LimitKind, string>,
+);
 
 export function formatWindowSecs(secs: number): string {
   if (!Number.isFinite(secs) || secs <= 0) return `${secs}s`;
@@ -35,20 +35,13 @@ export function formatWindowSecs(secs: number): string {
   return `${secs}s`;
 }
 
-export function formatLimitCap(limit: PrincipalDefaultLimit): string {
-  if (limit.kind === 'cost_usd') {
-    const usd = limit.cap_micros / 1_000_000;
-    return `$${usd.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 6,
-    })}`;
-  }
-  return limit.cap_micros.toLocaleString();
-}
-
-/** A cap being edited. A null amount is not typed yet and cannot be saved. */
-export type CapDraft = Omit<PrincipalDefaultLimit, 'cap_micros'> & {
+/** A cap being edited. What is not typed yet is null and cannot be saved. */
+export type CapDraft = Omit<
+  PrincipalDefaultLimit,
+  'cap_micros' | 'window_secs'
+> & {
   cap_micros: number | null;
+  window_secs: number | null;
 };
 
 export const BLANK_CAP: CapDraft = {
@@ -59,30 +52,68 @@ export const BLANK_CAP: CapDraft = {
 
 export function filledCaps(caps: readonly CapDraft[]): PrincipalDefaultLimit[] {
   return caps.filter(
-    (cap): cap is PrincipalDefaultLimit => cap.cap_micros !== null,
+    (cap): cap is PrincipalDefaultLimit =>
+      cap.cap_micros !== null && cap.window_secs !== null,
+  );
+}
+
+const MAX_LIMIT_WINDOW_SECS = 604_800;
+
+interface CapProblem {
+  amount?: string;
+  period?: string;
+  /** Something is not typed yet: said only after a refused save. */
+  blank?: boolean;
+}
+
+/** Why the cap at `index` cannot be saved, or null. */
+function capProblem(
+  caps: readonly CapDraft[],
+  index: number,
+): CapProblem | null {
+  const { kind, cap_micros, window_secs } = caps[index];
+  const concurrent = kind === 'concurrent';
+  const noPeriod = !concurrent && window_secs === null;
+  if (!concurrent && window_secs !== null) {
+    if (window_secs < 1) return { period: '1 second or more' };
+    if (window_secs > MAX_LIMIT_WINDOW_SECS)
+      return { period: '7 days at most' };
+  }
+  if (cap_micros === null || noPeriod) {
+    return {
+      blank: true,
+      amount: cap_micros === null ? 'Enter a number' : undefined,
+      period: noPeriod ? 'Enter a number' : undefined,
+    };
+  }
+  // Only the smaller of two such caps would ever apply.
+  const twin = caps.findIndex(
+    (cap) =>
+      cap.kind === kind && (concurrent || cap.window_secs === window_secs),
+  );
+  if (twin === index) return null;
+  return concurrent
+    ? { amount: `Same as cap ${twin + 1}` }
+    : { period: `Same as cap ${twin + 1}` };
+}
+
+/** Whether every cap can be saved as it stands. */
+export function capsReady(caps: readonly CapDraft[]): boolean {
+  return caps.every((_, index) => capProblem(caps, index) === null);
+}
+
+/** After a refused save: goes to the first field that needs a change. */
+export function focusCapProblem(root: HTMLElement | null) {
+  requestAnimationFrame(() =>
+    root?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(),
   );
 }
 
 const AMOUNT_SELECTOR = 'input[data-cap-amount]';
-
-/** After a refused save: goes to the first cap without an amount. */
-export function focusBlankCap(root: HTMLElement | null) {
-  for (const input of root?.querySelectorAll<HTMLInputElement>(
-    AMOUNT_SELECTOR,
-  ) ?? []) {
-    if (input.value === '') {
-      input.focus();
-      return;
-    }
-  }
-}
-
-const MAX_LIMIT_WINDOW_SECS = 604_800;
 const WINDOW_UNITS = [...DURATION_UNITS, { label: 'days', size: 86_400 }];
 /** The largest number of requests at once the server accepts. */
 const MAX_CONCURRENT = 4_294_967_295;
 const CAP_MICROS_PER_DOLLAR = 1_000_000;
-const NUMBER_LOCALE = new Intl.NumberFormat().resolvedOptions().locale;
 
 function LimitNumberInput({
   value,
@@ -103,6 +134,7 @@ function LimitNumberInput({
   max?: number;
   isCost?: boolean;
 }) {
+  const { effective: locale } = useLocale();
   const [draft, setDraft] = useState<number | null>();
   const scale = isCost ? CAP_MICROS_PER_DOLLAR : 1;
   const step = isCost ? 0.01 : 1;
@@ -128,7 +160,7 @@ function LimitNumberInput({
   return (
     <NumberInput
       disabled={disabled}
-      locale={NUMBER_LOCALE}
+      locale={locale}
       min={0}
       step={step}
       largeStep={10}
@@ -221,7 +253,7 @@ export function LimitsEditor({
   value: readonly CapDraft[];
   onChange: (next: CapDraft[]) => void;
   disabled?: boolean;
-  /** Marks caps without an amount, after a refused save. */
+  /** Marks what is not typed yet, after a refused save. */
   showBlank?: boolean;
   /** Puts focus in the first cap when the editor opens. */
   autoFocus?: boolean;
@@ -229,15 +261,18 @@ export function LimitsEditor({
   renderUse?: (cap: CapDraft) => ReactNode;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
-  const focusNext = useRef<'first' | 'last' | null>(autoFocus ? 'first' : null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new row takes focus once it is on screen.
+  const addRef = useRef<HTMLButtonElement>(null);
+  const focusNext = useRef<number | null>(autoFocus ? 0 : null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: focus moves once the added or removed row is on screen.
   useEffect(() => {
     const at = focusNext.current;
     focusNext.current = null;
-    if (!at) return;
-    const amounts =
-      rootRef.current?.querySelectorAll<HTMLInputElement>(AMOUNT_SELECTOR);
-    amounts?.[at === 'first' ? 0 : amounts.length - 1]?.focus();
+    if (at === null) return;
+    const amounts = [
+      ...(rootRef.current?.querySelectorAll<HTMLElement>(AMOUNT_SELECTOR) ??
+        []),
+    ];
+    (amounts[at] ?? amounts.at(-1) ?? addRef.current)?.focus();
   }, [value.length]);
   const updateRow = (idx: number, patch: Partial<CapDraft>) => {
     const next = value.map((row, i) =>
@@ -264,10 +299,11 @@ export function LimitsEditor({
     });
   };
   const removeRow = (idx: number) => {
+    focusNext.current = idx;
     onChange(value.filter((_, i) => i !== idx));
   };
   const addRow = () => {
-    focusNext.current = 'last';
+    focusNext.current = value.length;
     onChange([...value, BLANK_CAP]);
   };
 
@@ -276,7 +312,8 @@ export function LimitsEditor({
       {value.map((row, idx) => {
         const isCost = row.kind === 'cost_usd';
         const isConcurrent = row.kind === 'concurrent';
-        const blank = showBlank && row.cap_micros === null;
+        const found = capProblem(value, idx);
+        const problem = found?.blank && !showBlank ? null : found;
         return (
           <fieldset
             key={idx}
@@ -297,13 +334,13 @@ export function LimitsEditor({
             <div className="min-w-0">
               <Field
                 label={isCost ? 'At most (USD)' : 'At most'}
-                error={blank ? 'Enter a number' : undefined}
+                error={problem?.amount}
               >
                 <LimitNumberInput
                   key={row.kind}
                   disabled={disabled}
                   isCost={isCost}
-                  invalid={blank}
+                  invalid={problem?.amount !== undefined}
                   max={isConcurrent ? MAX_CONCURRENT : undefined}
                   value={row.cap_micros}
                   onChange={(cap_micros) => updateRow(idx, { cap_micros })}
@@ -326,12 +363,9 @@ export function LimitsEditor({
                   units={WINDOW_UNITS}
                   disabled={disabled}
                   min={1}
-                  max={MAX_LIMIT_WINDOW_SECS}
-                  emptyValue={1}
+                  error={problem?.period}
                   value={row.window_secs}
-                  onChange={(window_secs) =>
-                    updateRow(idx, { window_secs: window_secs ?? 1 })
-                  }
+                  onChange={(window_secs) => updateRow(idx, { window_secs })}
                 />
               </div>
             )}
@@ -344,6 +378,7 @@ export function LimitsEditor({
         );
       })}
       <Button
+        ref={addRef}
         iconLeft={<Plus aria-hidden="true" strokeWidth={1.75} />}
         disabled={disabled}
         onClick={addRow}

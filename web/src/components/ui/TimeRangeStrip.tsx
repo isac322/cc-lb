@@ -45,6 +45,8 @@ export interface TimeRangeStripProps {
   readonly coverageNote?: string | null;
   readonly onViewChange: (view: TimeSpan) => void;
   readonly onSelectionCommit: (selection: TimeSpan | null) => void;
+  /** The widest view the counts can be asked for. */
+  readonly maxSpanMs?: number;
   /** Frames the chosen range again; absent while it is framed. */
   readonly onFit?: () => void;
   readonly onRetry?: () => void;
@@ -206,6 +208,7 @@ export function TimeRangeStrip({
   coverageNote,
   onViewChange,
   onSelectionCommit,
+  maxSpanMs = Number.POSITIVE_INFINITY,
   onFit,
   onRetry,
 }: TimeRangeStripProps) {
@@ -223,6 +226,8 @@ export function TimeRangeStrip({
   const toX = (ms: number) => ((ms - view.a) / span) * width;
   const toMs = (x: number) => view.a + (x / Math.max(1, width)) * span;
   const nowSecs = Date.now() / 1000;
+  // The bars up to now are the last there are.
+  const endsNow = view.b >= nowSecs * 1000 - bucketMs / 2;
   const moment = (ms: number) => n.momentLabel(ms / 1000, nowSecs);
 
   const zoom = (factor: number, aroundMs = (view.a + view.b) / 2) => {
@@ -323,8 +328,12 @@ export function TimeRangeStrip({
     const drag = dragRef.current;
     dragRef.current = null;
     setDraft(null);
-    if (event.pointerType !== 'mouse') setCursorMs(null);
     if (!drag || !commit || drag.kind === 'pan') return;
+    // A tap reads its bar, as pointing at it does; the reading stays.
+    if (event.pointerType !== 'mouse') {
+      const { x, y } = pointAt(event);
+      setCursorMs(!draft && y <= PLOT_H ? toMs(x) : null);
+    }
     if (!draft) {
       // A click outside the selection clears it; inside it does nothing.
       if (drag.kind === 'new' && selection) onSelectionCommit(null);
@@ -389,10 +398,12 @@ export function TimeRangeStrip({
   };
 
   const max = buckets.reduce((top, bucket) => Math.max(top, bucket.total), 0);
-  const totals = sumBuckets(buckets, bucketMs, {
-    a: Number.NEGATIVE_INFINITY,
-    b: Number.POSITIVE_INFINITY,
-  });
+  // The figures belong to the chosen span, like the list below.
+  const totals = sumBuckets(
+    buckets,
+    bucketMs,
+    active ?? { a: Number.NEGATIVE_INFINITY, b: Number.POSITIVE_INFINITY },
+  );
   // Names both days unless they are the same, and "now" for a long view that
   // runs up to it.
   const spanLabel = ({ a, b }: TimeSpan): string => {
@@ -492,7 +503,7 @@ export function TimeRangeStrip({
               className="px-2! text-caption!"
               onClick={onFit}
             >
-              Show whole range
+              Reset view
             </Button>
           ) : null}
           {selection ? (
@@ -508,22 +519,23 @@ export function TimeRangeStrip({
           <span className="-mr-2 flex max-sm:-mr-3 max-sm:ml-auto">
             {(
               [
-                ['Earlier', ChevronLeft, () => pan(-0.5)],
-                ['Later', ChevronRight, () => pan(0.5)],
-                ['Zoom out', Minus, () => zoom(2)],
-                ['Zoom in', Plus, () => zoom(0.5)],
+                ['Earlier', ChevronLeft, view.a > 0, () => pan(-0.5)],
+                ['Later', ChevronRight, !endsNow, () => pan(0.5)],
+                ['Zoom out', Minus, span < maxSpanMs, () => zoom(2)],
+                ['Zoom in', Plus, span > MIN_VIEW_MS, () => zoom(0.5)],
               ] as const
-            ).map(([label, Icon, onClick]) => (
+            ).map(([label, Icon, possible, onClick]) => (
               <IconButton
                 key={label}
                 label={label}
-                title={label}
+                aria-disabled={!possible || undefined}
                 // Phones pan by dragging the time axis.
                 className={cx(
                   'lg:size-7!',
                   !label.startsWith('Zoom') && 'max-sm:hidden',
+                  !possible && 'control-disabled',
                 )}
-                onClick={onClick}
+                onClick={possible ? onClick : undefined}
               >
                 <Icon aria-hidden="true" strokeWidth={1.75} />
               </IconButton>
@@ -545,8 +557,10 @@ export function TimeRangeStrip({
           onPointerMove={onPointerMove}
           onPointerUp={(event) => endDrag(event, true)}
           onPointerCancel={(event) => endDrag(event, false)}
-          onPointerLeave={() => {
-            if (!dragRef.current) setCursorMs(null);
+          onPointerLeave={(event) => {
+            if (!dragRef.current && event.pointerType === 'mouse') {
+              setCursorMs(null);
+            }
           }}
           onDoubleClick={() => {
             if (!selection) return;

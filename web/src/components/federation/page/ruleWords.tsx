@@ -3,23 +3,29 @@ import { Link } from '@tanstack/react-router';
 import { ArrowRight } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
 import type {
-  FederationJitLimit,
+  FederationExternalIdentity,
   FederationJitNameSource,
   FederationJitTemplate,
   FederationMappingMode,
   FederationMatchClaims,
 } from '../../../lib/api';
 import { middleTruncate } from '../../../lib/federationRuleSummary';
-import { ago, type LocaleContext } from '../../../lib/numbers';
 import {
-  formatLimitCap,
-  formatWindowSecs,
-  LIMIT_KIND_LABEL,
-} from '../../principals/LimitsEditor';
+  ago,
+  exact,
+  type LocaleContext,
+  type Numbers,
+  useNumbers,
+} from '../../../lib/numbers';
+import { capSentence } from '../../principals/page/model';
 import { cx } from '../../ui/primitives';
 
-export function countOf(count: number, one: string, many = `${one}s`): string {
-  return `${count.toLocaleString()} ${count === 1 ? one : many}`;
+export function countOf(
+  count: number,
+  one: string,
+  context?: LocaleContext,
+): string {
+  return `${exact(count, context)} ${one}${count === 1 ? '' : 's'}`;
 }
 
 /** How long ago a sign-in was. A server clock slightly ahead reads "just now". */
@@ -31,12 +37,31 @@ export function signInAgo(
   return ago(Math.max(0, nowUnixSecs - unixSecs), context);
 }
 
+/** "3 people or workloads signed in this way, the last 8 min ago." */
+export function usageSentence(
+  identities: readonly FederationExternalIdentity[] | null,
+  capped: boolean,
+  nowUnixSecs: number,
+  context?: LocaleContext,
+): string {
+  if (!identities) return 'Who signed in this way could not be loaded.';
+  if (identities.length === 0) {
+    return capped
+      ? 'No sign-in through it is among the 200 latest identities.'
+      : 'Nobody is linked through it yet.';
+  }
+  const last = Math.max(...identities.map((item) => item.last_seen_unix_secs));
+  const count = exact(identities.length, context);
+  const noun = identities.length === 1 && !capped ? 'identity' : 'identities';
+  return `${capped ? 'At least ' : ''}${count} linked ${noun} signed in through it, the last ${signInAgo(last, nowUnixSecs, context)}.`;
+}
+
 /** `1 hour`, `15 minutes`, `90 seconds`. */
-export function durationWords(secs: number): string {
+export function durationWords(secs: number, context?: LocaleContext): string {
   if (!Number.isFinite(secs) || secs <= 0) return '…';
-  if (secs % 3600 === 0) return countOf(secs / 3600, 'hour');
-  if (secs % 60 === 0) return countOf(secs / 60, 'minute');
-  return countOf(secs, 'second');
+  if (secs % 3600 === 0) return countOf(secs / 3600, 'hour', context);
+  if (secs % 60 === 0) return countOf(secs / 60, 'minute', context);
+  return countOf(secs, 'second', context);
 }
 
 export const NAME_SOURCE_WORDS: Record<FederationJitNameSource, string> = {
@@ -44,24 +69,6 @@ export const NAME_SOURCE_WORDS: Record<FederationJitNameSource, string> = {
   email_local: 'email name, before the @',
   sub: 'subject',
 };
-
-const WINDOW_WORDS: Record<number, string> = {
-  60: 'minute',
-  3600: 'hour',
-  86400: 'day',
-  604800: 'week',
-};
-
-export function capWords(limit: FederationJitLimit): string {
-  const cap = formatLimitCap(limit);
-  if (limit.kind === 'concurrent') return `${cap} requests at once`;
-  const amount =
-    limit.kind === 'cost_usd'
-      ? cap
-      : `${cap} ${LIMIT_KIND_LABEL[limit.kind].toLowerCase()}`;
-  const { window_secs } = limit;
-  return `${amount} per ${WINDOW_WORDS[window_secs] ?? formatWindowSecs(window_secs)}`;
-}
 
 /** No condition at all: every token the provider signs is accepted. */
 export function matchesEveryone(claims: FederationMatchClaims): boolean {
@@ -74,6 +81,34 @@ export function matchesEveryone(claims: FederationMatchClaims): boolean {
     claims.audiences_any?.length ||
     Object.keys(claims.exact_claims ?? {}).length > 0
   );
+}
+
+/** What the sentence leaves out: the limits, and what is risky about it. */
+export function ruleNotes(
+  claims: FederationMatchClaims,
+  template: FederationJitTemplate | null | undefined,
+  numbers: Numbers,
+): { limits: string; warnings: string } {
+  const caps = template?.default_limits ?? [];
+  return {
+    limits: [
+      template?.allowed_models.length ? 'limited models' : null,
+      template?.allowed_upstreams.length ? 'limited upstreams' : null,
+      caps.length === 1 && caps[0]
+        ? `capped at ${capSentence(caps[0], numbers)}`
+        : caps.length > 1
+          ? countOf(caps.length, 'cap', numbers.context)
+          : null,
+    ]
+      .filter(Boolean)
+      .join(', '),
+    warnings: [
+      matchesEveryone(claims) ? 'Lets in every valid token' : null,
+      claims.allow_unverified_email ? 'Accepts unverified email' : null,
+    ]
+      .filter(Boolean)
+      .join('. '),
+  };
 }
 
 /** Moves to the next line whole and breaks only when wider than the line. */
@@ -205,6 +240,7 @@ export function RuleSentence({
   ttlSecs,
   className,
 }: RuleSentenceProps) {
+  const { context } = useNumbers();
   const source = template?.name_source;
   return (
     <p className={cx('max-w-[65ch] text-body text-text', className)}>
@@ -265,7 +301,9 @@ export function RuleSentence({
           ) : null}
         </>
       )}{' '}
-      <span className="whitespace-nowrap">{durationWords(ttlSecs)}</span>
+      <span className="whitespace-nowrap">
+        token lasts {durationWords(ttlSecs, context)}
+      </span>
     </p>
   );
 }

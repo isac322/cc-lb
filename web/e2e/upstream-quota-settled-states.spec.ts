@@ -211,6 +211,8 @@ for (const { width, hasUsage } of [
     });
     const submit = dialog.getByRole('button', { name: 'Use 1 limit reset' });
     await expect(dialog).toContainText('This spends 1 limit reset for good.');
+    // What cannot be undone is confirmed in `danger-solid`.
+    await expect(submit).toHaveClass(/(^|\s)bg-danger-solid(\s|$)/);
     await expect(submit).toBeEnabled();
     expect(claims).toHaveLength(0);
 

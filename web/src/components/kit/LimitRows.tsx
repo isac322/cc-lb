@@ -12,7 +12,7 @@ import {
 import type { LimitView } from '../../lib/upstreamState';
 import { HelpIcon } from '../ui/HelpIcon';
 import { Lane } from '../ui/Lane';
-import { cx, Skeleton } from '../ui/primitives';
+import { cx, Hint, Skeleton } from '../ui/primitives';
 import { WindowSwatch } from '../ui/WindowSwatch';
 
 export interface LimitRowData {
@@ -106,9 +106,35 @@ const ROW =
   'flex flex-wrap items-center gap-x-3 @min-[18rem]:col-span-full @min-[18rem]:grid @min-[18rem]:grid-cols-subgrid';
 const COLUMNS_ONLY = 'hidden @min-[18rem]:block';
 
+/** The time left; the exact moment on hover, focus or a tap. */
+function ResetTime({
+  at,
+  children,
+}: {
+  at: string | null;
+  children: ReactNode;
+}) {
+  const className = 'text-right whitespace-nowrap text-text-muted';
+  if (at === null) return <span className={className}>{children}</span>;
+  return (
+    <Hint label={at} openOnActivate>
+      <button
+        type="button"
+        className={cx(
+          className,
+          'relative z-1 cursor-help rounded-xs focus-visible:outline-2 focus-visible:outline-accent max-lg:min-h-11',
+        )}
+      >
+        {children}
+      </button>
+    </Hint>
+  );
+}
+
 /**
  * Where every limit of one pool or upstream stands. The rows are the legend
- * of the chart beside them: pressing a name makes its line stand out.
+ * of the chart beside them: pressing a row makes its line stand out, and
+ * Escape or a second press puts all lines back.
  */
 export function LimitRows({
   limits,
@@ -159,7 +185,16 @@ export function LimitRows({
             {timed ? 'Resets in' : null}
           </span>
         </div>
-        <ul className="contents">
+        <ul
+          className="contents"
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' || !onIsolate || isolated === null) {
+              return;
+            }
+            event.stopPropagation();
+            onIsolate(null);
+          }}
+        >
           {limits.map((limit) => {
             const { window, label, name, usedPct, pacePct, resetsAt } = limit;
             const chosen = isolated === window;
@@ -178,24 +213,43 @@ export function LimitRows({
             return (
               <li
                 key={window}
-                className={cx(ROW, 'min-h-[1.625rem]')}
+                className={cx(
+                  ROW,
+                  'group/limit relative min-h-[1.625rem]',
+                  onIsolate && 'max-lg:min-h-11',
+                )}
                 data-window={window}
               >
                 <span className="mr-auto inline-flex items-center gap-1.5 @min-[18rem]:mr-0">
                   {onIsolate ? (
-                    <button
-                      type="button"
-                      aria-pressed={chosen}
-                      title={chosen ? 'Show all limits alike' : name}
-                      onClick={() => onIsolate(chosen ? null : window)}
-                      className={cx(
-                        'touch-target inline-flex items-center gap-2 rounded-xs text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
-                        chosen &&
-                          'font-medium text-text underline underline-offset-4',
-                      )}
+                    <Hint
+                      label={
+                        <>
+                          {name}
+                          <span className="block text-text-muted">
+                            {chosen
+                              ? 'Show all limits alike'
+                              : 'Highlight in the chart'}
+                          </span>
+                        </>
+                      }
                     >
-                      {title}
-                    </button>
+                      <button
+                        type="button"
+                        aria-pressed={chosen}
+                        onClick={() => onIsolate(chosen ? null : window)}
+                        className={cx(
+                          // The whole row answers.
+                          'inline-flex items-center gap-2 rounded-xs text-text-muted after:absolute after:inset-0 group-hover/limit:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
+                          'underline decoration-text-faint underline-offset-4 group-hover/limit:decoration-solid',
+                          chosen
+                            ? 'font-medium text-text decoration-solid'
+                            : 'decoration-dotted',
+                        )}
+                      >
+                        {title}
+                      </button>
+                    </Hint>
                   ) : (
                     <span
                       title={name}
@@ -205,10 +259,12 @@ export function LimitRows({
                     </span>
                   )}
                   {limit.caveat ? (
-                    <HelpIcon
-                      label={`${name}, about this figure`}
-                      text={limit.caveat}
-                    />
+                    <span className="relative z-1 inline-flex">
+                      <HelpIcon
+                        label={`${name}, about this figure`}
+                        text={limit.caveat}
+                      />
+                    </span>
                   ) : null}
                 </span>
                 {limit.status ? (
@@ -234,11 +290,10 @@ export function LimitRows({
                         .join(', ')}
                     />
                     <UsedPercent usedPct={usedPct} severity={limit.severity} />
-                    <span
-                      className="text-right whitespace-nowrap text-text-muted"
-                      title={
-                        resetsAt === null
-                          ? undefined
+                    <ResetTime
+                      at={
+                        resetsAt === null || (limit.note && resetsAt <= now)
+                          ? null
                           : `Resets ${momentLabel(resetsAt)}`
                       }
                     >
@@ -249,7 +304,7 @@ export function LimitRows({
                       {limit.note && resetsAt !== null && resetsAt <= now
                         ? null
                         : resetText(limit, now)}
-                    </span>
+                    </ResetTime>
                   </>
                 )}
                 {limit.note ? (

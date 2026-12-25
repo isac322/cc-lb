@@ -1,5 +1,5 @@
-import { ChevronDown, ChevronUp, ListFilter } from 'lucide-react';
-import { type ReactNode, useEffect, useRef } from 'react';
+import { ListFilter } from 'lucide-react';
+import { type ReactNode, useRef } from 'react';
 import { eventTime, isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import {
@@ -23,10 +23,13 @@ import {
   Inspector,
   InspectorGroup,
   InspectorLookup,
+  InspectorSteps,
   type LookupState,
 } from '../kit/Inspector';
+import { CopyLabel } from './CopyLabel';
 import { knownCost } from './CostCell';
 import { HelpIcon } from './HelpIcon';
+import { LoadFailure } from './LoadFailure';
 import {
   computeLatencyAttribution,
   RESPONSE_BODY_LABEL,
@@ -88,6 +91,7 @@ export interface RequestEventInspectorProps {
   lookup?: {
     id: string;
     state: LookupState;
+    error?: unknown;
   } | null;
   onRetryLookup?: () => void;
   /** Room in pixels the feed keeps beside a docked inspector. */
@@ -120,21 +124,6 @@ export function RequestEventInspector({
   fill,
   children,
 }: RequestEventInspectorProps) {
-  // Stepping moves the selection from here, so the list follows it.
-  const steppedRef = useRef(false);
-  const shownId = event ? eventIdentity(event) : null;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once the stepped-to request is the shown one.
-  useEffect(() => {
-    if (!steppedRef.current) return;
-    steppedRef.current = false;
-    returnFocus?.()?.scrollIntoView({ block: 'nearest' });
-  }, [shownId]);
-  const step =
-    onStep &&
-    ((direction: 1 | -1) => {
-      steppedRef.current = true;
-      onStep(direction);
-    });
   const provider = event
     ? providerForEvent(event, providerByUpstream, providerScope)
     : null;
@@ -152,7 +141,8 @@ export function RequestEventInspector({
         )
       }
       meta={result?.code}
-      onStep={step}
+      onStep={onStep}
+      itemId={event ? eventIdentity(event) : (lookup?.id ?? null)}
       returnFocus={returnFocus}
       minMain={minMain}
       fill={fill}
@@ -163,7 +153,7 @@ export function RequestEventInspector({
             result={result}
             provider={provider}
             principalName={principalName}
-            onStep={step}
+            onStep={onStep}
             canStep={canStep}
             onFilter={onFilter}
             onAnchorRange={onAnchorRange}
@@ -333,7 +323,6 @@ function FilterAction({
     return (
       <IconButton
         label={name}
-        title={name}
         className="-my-1.5 max-lg:-my-3"
         onClick={() => onFilter(field, value, label)}
       >
@@ -392,7 +381,7 @@ function useFullEvent(event: RequestEventWithPhase) {
     event: full,
     denied,
     pending: Boolean(detailId) && detail.isPending,
-    failed: !denied && detail.isError ? detail.refetch : null,
+    failed: !denied && detail.isError ? detail : null,
   };
 }
 
@@ -455,7 +444,7 @@ function RequestDetail({
   const tools = Object.entries(event.server_side_tool_usage ?? {}).filter(
     ([, count]) => Number.isFinite(count) && count > 0,
   );
-  const mediaUnits = mediaUnitRows(event.media_usage);
+  const mediaUnits = mediaUnitRows(event.media_usage, n);
   const delegated = event.media_usage?.delegated === true;
   const hasMedia = mediaUnits.length > 0 || delegated;
   const cost = knownCost(event);
@@ -516,27 +505,10 @@ function RequestDetail({
             )
           }
         >
-          {copied ? 'Copied' : 'Copy link'}
+          <CopyLabel copied={copied} label="Copy link" />
         </Button>
-        {onStep ? (
-          <span className="ml-auto flex">
-            <IconButton
-              label="Previous request in the list"
-              title="Previous request (Up)"
-              disabled={!canStep?.previous}
-              onClick={() => onStep(-1)}
-            >
-              <ChevronUp aria-hidden="true" strokeWidth={1.75} />
-            </IconButton>
-            <IconButton
-              label="Next request in the list"
-              title="Next request (Down)"
-              disabled={!canStep?.next}
-              onClick={() => onStep(1)}
-            >
-              <ChevronDown aria-hidden="true" strokeWidth={1.75} />
-            </IconButton>
-          </span>
+        {onStep && canStep ? (
+          <InspectorSteps noun="request" onStep={onStep} canStep={canStep} />
         ) : null}
       </div>
 
@@ -878,10 +850,13 @@ function RequestDetail({
           <PermissionState headingLevel={3} />
         </div>
       ) : failed ? (
-        <div className="mt-4 flex flex-wrap items-center gap-2 text-body text-danger-text">
-          Could not load the full request.
-          <Button onClick={() => void failed()}>Retry</Button>
-        </div>
+        <LoadFailure
+          className="mt-4"
+          what="the full request"
+          error={failed.error}
+          onRetry={() => void failed.refetch()}
+          retrying={failed.isFetching}
+        />
       ) : null}
     </>
   );

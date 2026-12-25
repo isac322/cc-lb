@@ -15,7 +15,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useId, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef } from 'react';
 import {
   type AnthropicWorkspace,
   ApiError,
@@ -107,6 +107,7 @@ import {
   getCacheKeepaliveSessionDetail,
   getCacheKeepaliveSessions,
 } from './cacheKeepaliveApi';
+import { useEntryState } from './hooks/useEntryState';
 import {
   usePermittedInfiniteQuery,
   usePermittedPolledData,
@@ -882,6 +883,9 @@ export function useUpstreamNameMap(): Map<string, string> {
     return m;
   }, [upstreams.data]);
 }
+/** Numbers each run through the audit, so that no two share their pages. */
+let auditTrails = 0;
+
 export function useAudit(filters: {
   category?: AuditCategory;
   /** The affected principal. The server rejects it with an actor filter. */
@@ -892,20 +896,22 @@ export function useAudit(filters: {
   since?: string;
   until?: string;
 }) {
-  const scope = useId();
   const key = qk.audit(filters);
   const filterHash = hashKey(key);
-  const [trail, setTrail] = useState({
+  const newTrail = () => ({
     filterHash,
-    revision: 0,
+    revision: ++auditTrails,
     refresh: false,
   });
-  // A return to previously used filters starts at the newest entry too.
+  const [trail, setTrail, recall] = useEntryState('audit-trail', newTrail);
+  // Filters chosen again start at the newest entry; Back returns to the
+  // entries that were read before.
   if (trail.filterHash !== filterHash) {
-    setTrail({ filterHash, revision: trail.revision + 1, refresh: false });
+    const before = recall();
+    setTrail(before?.filterHash === filterHash ? before : newTrail());
   }
   const query = usePermittedInfiniteQuery('audit_logs:read', {
-    queryKey: [...key, scope, trail.revision],
+    queryKey: [...key, trail.revision],
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: '200', admin_only: 'true' });
@@ -921,7 +927,8 @@ export function useAudit(filters: {
     meta: { inlineError: true },
     // Only an explicit Refresh replaces this trail's cursor chain.
     staleTime: Infinity,
-    gcTime: 0,
+    // Long enough for Back to find the entries and the place in them.
+    gcTime: 5 * 60_000,
     // Until there is a first page, keep trying as the request list does.
     refetchInterval: ({ state }) =>
       state.data === undefined &&
@@ -934,7 +941,7 @@ export function useAudit(filters: {
   const restart = () => {
     setTrail((current) =>
       current === trail
-        ? { ...current, revision: current.revision + 1, refresh: true }
+        ? { ...current, revision: ++auditTrails, refresh: true }
         : current,
     );
   };
@@ -2679,7 +2686,7 @@ export function useCompleteOauthDraft() {
 export function useCreateFromOauthDraft() {
   const qc = useQueryClient();
   return useMutation({
-    meta: { failure: 'The upstream was not added' },
+    meta: { inlineError: true },
     mutationFn: (body: {
       state_token: string;
       name: string;

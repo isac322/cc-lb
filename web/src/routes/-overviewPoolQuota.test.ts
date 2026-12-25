@@ -233,11 +233,11 @@ describe('Overview pooled quota history', () => {
     { offset: 300, age: 0, maxAge: 0, live: 40, stale: 0, tail: 40 },
     { offset: 300, age: 30, maxAge: 300, live: 40, stale: 1, tail: null },
     { offset: 300, age: 30, maxAge: 300, live: 40.08, stale: 0, tail: 40 },
-    { offset: 300, age: 30, maxAge: 300, live: 40.11, stale: 0, tail: null },
+    { offset: 300, age: 30, maxAge: 300, live: 77, stale: 0, tail: 40 },
     { offset: 300, age: 30, maxAge: 300, live: null, stale: 0, tail: null },
     { offset: 0, age: 30, maxAge: 300, live: 40, stale: 0, tail: null },
   ])(
-    'bounds a recorded tail by snapshot age, reading age, and match: $offset / $age / $live / $stale',
+    'bounds a recorded tail by snapshot age, and reading age: $offset / $age / $live / $stale',
     ({ offset, age, maxAge, live, stale, tail }) => {
       const end = START + POOL_QUOTA_HEARTBEAT_CARRY_SECS + 1;
       const entry = historyWindow('5h', [[offset, 40]], {
@@ -276,7 +276,6 @@ describe('Overview pooled quota history', () => {
     ['missing utilization', { utilization_percent: null }],
     ['NaN utilization', { utilization_percent: Number.NaN }],
     ['infinite utilization', { utilization_percent: Infinity }],
-    ['strict 0.001 utilization deadband edge', { utilization_percent: 0.1 }],
   ];
   it.each(invalidTailEvidence)(
     'does not carry without valid live evidence: %s',

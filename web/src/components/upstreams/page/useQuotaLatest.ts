@@ -55,5 +55,5 @@ export function useQuotaLatest() {
       clockOffsetMillis: serverClockOffsetMillis(data, dataUpdatedAt),
     };
   }, [data, dataUpdatedAt]);
-  return { ...latest, failed, isFetching, retry: () => void refetch() };
+  return { ...latest, failed, error, isFetching, retry: () => void refetch() };
 }

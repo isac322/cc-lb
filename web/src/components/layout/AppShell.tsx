@@ -27,6 +27,7 @@ import { PhoneBar } from './PhoneBar';
 import { PAGE_TITLE_ID } from './pageTitle';
 import { RolePreviewBar } from './RolePreviewBar';
 import { useRegisteredShellTitle } from './shellTitle';
+import { isModShortcut } from './shortcuts';
 import { TitleBar } from './TopBar';
 import { DESKTOP_QUERY, SHORT_QUERY, useMediaQuery } from './useMediaQuery';
 import { useShellMetrics } from './useShellMetrics';
@@ -47,7 +48,7 @@ function useRailCollapsed() {
   }, [collapsed]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
+      if (isModShortcut(event, 'B')) {
         event.preventDefault();
         toggle();
       }

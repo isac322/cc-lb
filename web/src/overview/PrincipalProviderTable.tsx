@@ -1,7 +1,15 @@
 import { Link } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { Fragment, memo, type ReactNode, useMemo, useState } from 'react';
+import {
+  Fragment,
+  memo,
+  type ReactNode,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { NoMatches } from '../components/ui/NoMatches';
 import { cx, Skeleton } from '../components/ui/primitives';
@@ -12,6 +20,7 @@ import {
   TableHead,
   TableHeadCell,
   TableRow,
+  TableRowLink,
 } from '../components/ui/Table';
 import { share, useNumbers } from '../lib/numbers';
 import {
@@ -25,7 +34,6 @@ import {
   PROVIDER_LABELS,
   type ProviderFamily,
 } from '../lib/providers';
-import { PrincipalUsageRow } from './PrincipalUsageRow';
 import type {
   MergedPrincipalUsage,
   PrincipalProviderMetric,
@@ -158,19 +166,22 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   providers,
   rows,
   loading,
-  error,
+  ascending = false,
+  onSort,
   filter = '',
   onClearFilter = () => {},
 }: {
   providers: readonly ProviderFamily[];
   rows: readonly MergedPrincipalUsage[];
   loading: boolean;
-  error: boolean;
+  /** The cheapest first. */
+  ascending?: boolean;
+  onSort: () => void;
   /** Part of a name; the totals stay those of everyone. */
   filter?: string;
   onClearFilter?: () => void;
 }) {
-  const [descending, setDescending] = useState(true);
+  const descending = !ascending;
   const [frameRef, frameWidth, scale] = useElementWidth<HTMLDivElement>();
   const width = frameWidth / scale;
   const activeProviders = useMemo(
@@ -235,28 +246,31 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
       isIndeterminatePricing(row.pricing_completeness) ||
       row.pricing_completeness === 'partial',
   );
-  const sort = () => setDescending((value) => !value);
   const Arrow = descending ? ArrowDown : ArrowUp;
   const sortButton = (
     <SdkButton
-      className="inline-flex min-h-10 items-center gap-1 whitespace-nowrap hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-      onClick={sort}
+      className="inline-flex min-h-10 max-lg:min-h-11 items-center gap-1 whitespace-nowrap hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+      onClick={onSort}
       type="button"
     >
       <Arrow aria-hidden="true" className="size-3" strokeWidth={1.75} />
       Total cost
     </SdkButton>
   );
+  // A filter leaves rows out, but the sum is still everyone's.
+  const totalLabel = filter.trim() ? 'All principals' : 'Total';
   const shareLabel = hasIncompleteCost
     ? 'Share of known cost'
     : 'Share of cost';
 
-  if (error)
-    return (
-      <p className="p-4 text-body-sm text-danger-text" role="alert">
-        Could not load principal usage.
-      </p>
-    );
+  const scrollRef = useRef<HTMLElement>(null);
+  const [scrolls, setScrolls] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: what is in the table decides its width.
+  useLayoutEffect(() => {
+    const box = scrollRef.current;
+    setScrolls(box !== null && box.scrollWidth > box.clientWidth);
+  }, [width, sortedRows, columnProviders.length]);
+
   if (loading)
     return (
       <div className="space-y-3 p-4" aria-busy="true">
@@ -317,7 +331,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
             </li>
           ))}
           <li className="flex flex-col gap-1 py-3">
-            <span className="text-label text-text">Total</span>
+            <span className="text-label text-text">{totalLabel}</span>
             <StackedCost
               cost={
                 <CostValue micros={totalCostMicros} pricing={totalPricing} />
@@ -335,8 +349,10 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   return (
     <div ref={frameRef} className="min-w-0">
       <section
+        ref={scrollRef}
         aria-label="Principal usage by provider"
-        tabIndex={0}
+        // Only a box that scrolls needs the keyboard.
+        tabIndex={scrolls ? 0 : undefined}
         className="min-w-0 overflow-x-auto overscroll-x-contain rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
       >
         <Table
@@ -375,31 +391,32 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
                 const used = activeProviders.filter(
                   (provider) => row.providers[provider],
                 );
+                const link = {
+                  to: '/principals',
+                  search: { selectedId: row.id },
+                } as const;
                 return (
                   <Fragment key={row.id}>
-                    <PrincipalUsageRow
+                    <TableRow
+                      link={link}
                       // Opaque fill instead of the shared translucent `interactive`
                       // hover: the inheriting cells would stack the translucency
                       // and the sticky cell would show scrolled content through it.
                       className={cx(
-                        'group cursor-pointer bg-bg hover:bg-row-hover-solid',
-                        narrow && 'h-10! border-b-0!',
+                        'group bg-bg hover:bg-row-hover-solid',
+                        // Both lines of a principal light up together.
+                        narrow &&
+                          'h-10! max-lg:h-11! border-b-0! [&:has(+tr:hover)]:bg-row-hover-solid',
                       )}
                       data-testid="multi-provider-principal-row"
-                      principalId={row.id}
                     >
                       <TableCell
+                        title={row.name}
                         className={`sticky left-0 z-10 w-40 min-w-32 max-w-40 max-md:w-32 ${PRINCIPAL_BODY_CELL_CLASS}`}
                       >
-                        <Link
-                          className="block min-w-0 truncate rounded-sm text-text underline decoration-transparent underline-offset-4 hover:decoration-border-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                          data-principal-link
-                          search={{ selectedId: row.id }}
-                          title={row.name}
-                          to="/principals"
-                        >
+                        <TableRowLink className="block min-w-0 truncate hover:underline">
                           {row.name}
-                        </Link>
+                        </TableRowLink>
                       </TableCell>
                       <TableCell className={PRINCIPAL_BODY_CELL_CLASS} numeric>
                         <CostValue micros={row.totalCostMicros} pricing={row} />
@@ -440,12 +457,13 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
                           />
                         </TableCell>
                       ))}
-                    </PrincipalUsageRow>
-
+                    </TableRow>
                     {narrow ? (
-                      <PrincipalUsageRow
-                        className="h-auto! cursor-pointer bg-bg"
-                        principalId={row.id}
+                      <TableRow
+                        link={link}
+                        // The line above is the stop for both.
+                        tabIndex={-1}
+                        className="h-auto! bg-bg hover:bg-row-hover-solid [tr:hover+&]:bg-row-hover-solid"
                       >
                         <TableCell colSpan={3} className="pt-0! pb-3!">
                           <ProviderLine
@@ -453,7 +471,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
                             metrics={row.providers}
                           />
                         </TableCell>
-                      </PrincipalUsageRow>
+                      </TableRow>
                     ) : null}
                   </Fragment>
                 );
@@ -464,13 +482,13 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
             <TableRow
               className={cx(
                 'border-t border-subtle bg-bg',
-                narrow && 'h-10! border-b-0!',
+                narrow && 'h-10! max-lg:h-11! border-b-0!',
               )}
             >
               <TableCell
                 className={`${PRINCIPAL_BODY_CELL_CLASS} sticky left-0 z-10 w-40 min-w-32 text-label text-text max-md:w-32`}
               >
-                Total
+                {totalLabel}
               </TableCell>
               <TableCell className={PRINCIPAL_BODY_CELL_CLASS} numeric>
                 <CostValue micros={totalCostMicros} pricing={totalPricing} />

@@ -1,6 +1,7 @@
 import { Check, Copy } from 'lucide-react';
 import { type ReactNode, useId, useState } from 'react';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { CopyLabel } from '../ui/CopyLabel';
 import { Button, cx, IconButton } from '../ui/primitives';
 
 function CopyIcon({ copied }: { copied: boolean }) {
@@ -102,7 +103,7 @@ export function CodeBlock({
           iconLeft={<CopyIcon copied={copied} />}
           onClick={() => void copy(copyValue ?? code, label)}
         >
-          {copied ? 'Copied' : 'Copy'}
+          <CopyLabel copied={copied} />
         </Button>
       </figcaption>
       <section

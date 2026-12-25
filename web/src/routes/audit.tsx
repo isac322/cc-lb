@@ -14,6 +14,7 @@ import * as z from 'zod';
 import {
   AuditInspectorContent,
   type AuditRow,
+  entrySearch,
   rowSeconds,
 } from '../components/audit/AuditInspector';
 import { AuditSentence } from '../components/audit/AuditSentence';
@@ -28,7 +29,11 @@ import {
   type NameMaps,
   parseAuditAction,
 } from '../components/audit/auditEntry';
-import { auditOutcome, auditSentence } from '../components/audit/auditSentence';
+import {
+  auditOutcome,
+  auditSentence,
+  sentenceText,
+} from '../components/audit/auditSentence';
 import {
   FilterBar,
   type FilterField,
@@ -38,21 +43,28 @@ import {
 import { Inspector, InspectorLookup } from '../components/kit/Inspector';
 import { RangeControl, type RangeValue } from '../components/kit/RangeControl';
 import { useOpenDetail } from '../components/kit/useOpenDetail';
-import { CONSOLE_PANE_CLASS, ConsoleFrame } from '../components/ui/PageFrame';
+import { useShellTitle } from '../components/layout/shellTitle';
+import { LoadFailure } from '../components/ui/LoadFailure';
+import { ConsoleFrame, ConsolePane } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   cx,
   EmptyState,
   IconButton,
-  Notice,
   SegmentedControl,
   Skeleton,
-  Spinner,
 } from '../components/ui/primitives';
-import { Table, TableCell, TableRow } from '../components/ui/Table';
+import {
+  Table,
+  TableCell,
+  TableRow,
+  TableRowLink,
+} from '../components/ui/Table';
+import { scrollToFirstRow } from '../components/ui/useConsolePane';
 import { type AuditEntry, isPermissionDenied } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
+import { useEntryState } from '../lib/hooks/useEntryState';
 import { useNumbers } from '../lib/numbers';
 import {
   useAudit,
@@ -99,7 +111,7 @@ const auditSearchSchema = z
     entry: optionalText,
     // Omit the default Changes view from the URL.
     type: z.enum(AUDIT_TYPE_FILTERS).optional().catch(undefined),
-    // Marks which preset produced `since`; a link may carry it alone.
+    // A preset, counted back from now. Explicit bounds stand in its place.
     range: z.enum(TIME_PRESETS).optional().catch(undefined),
   })
   .transform((filters) => {
@@ -115,7 +127,9 @@ const auditSearchSchema = z
         range: undefined,
       };
     }
-    return filters.until != null ? { ...filters, range: undefined } : filters;
+    if (filters.until != null) return { ...filters, range: undefined };
+    // A preset counts back from now; older links also carry its old start.
+    return filters.range ? { ...filters, since: undefined } : filters;
   });
 
 export const Route = createFileRoute('/audit')({
@@ -360,11 +374,14 @@ function AuditPage() {
   const sentinelRef = useRef<HTMLDivElement>(null);
 
   const type = search.type ?? 'write';
-  // A link may carry the preset alone; it counts back from when it opened.
-  const [openedAt] = useState(() => Math.floor(Date.now() / 1000));
-  const since =
-    search.since ??
-    (search.range ? openedAt - TIME_PRESET_SECONDS[search.range] : undefined);
+  // A preset counts back from the moment it was chosen or refreshed: a moving
+  // bound would make every render a new query. Back finds that moment again.
+  const [openedAt, setOpenedAt] = useEntryState('audit-opened', () =>
+    Math.floor(Date.now() / 1000),
+  );
+  const since = search.range
+    ? openedAt - TIME_PRESET_SECONDS[search.range]
+    : search.since;
 
   const hasActor =
     search.actor_authority != null && search.actor_subject != null;
@@ -494,6 +511,14 @@ function AuditPage() {
     target_kind: kind === 'principal' ? undefined : kind,
     target_id: kind === 'principal' ? undefined : id,
   });
+  /** Filters replace the entry; the detail makes way for the new list. */
+  const filterBy = (change: Partial<typeof search>) => {
+    void navigate({
+      replace: true,
+      resetScroll: false,
+      search: (previous) => ({ ...previous, entry: undefined, ...change }),
+    });
+  };
   const applyFilters = (next: FilterValue[]) => {
     const actor = next.find((item) => item.field === 'actor')?.value;
     const affected = next.find((item) => item.field === 'target')?.value;
@@ -501,42 +526,24 @@ function AuditPage() {
       ? JSON.parse(actor)
       : [];
     const split = affected?.indexOf(':') ?? -1;
-    void navigate({
-      search: (previous) => ({
-        ...previous,
-        entry: undefined,
-        actor_authority: authority,
-        actor_subject: subject,
-        ...setTarget(affected?.slice(0, split), affected?.slice(split + 1)),
-      }),
+    filterBy({
+      actor_authority: authority,
+      actor_subject: subject,
+      ...setTarget(affected?.slice(0, split), affected?.slice(split + 1)),
     });
   };
-  const setType = (value: AuditTypeFilter) => {
-    void navigate({
-      search: (previous) => ({
-        ...previous,
-        entry: undefined,
-        type: value === 'write' ? undefined : value,
-      }),
-    });
-  };
+  const setType = (value: AuditTypeFilter) =>
+    filterBy({ type: value === 'write' ? undefined : value });
   const setRange = (value: RangeValue<Preset>) => {
-    void navigate({
-      search: (previous) => ({
-        ...previous,
-        entry: undefined,
-        ...(typeof value !== 'string'
-          ? { since: value.since, until: value.until, range: undefined }
-          : value === 'all'
-            ? { since: undefined, until: undefined, range: undefined }
-            : {
-                since:
-                  Math.floor(Date.now() / 1000) - TIME_PRESET_SECONDS[value],
-                until: undefined,
-                range: value,
-              }),
-      }),
-      resetScroll: false,
+    if (typeof value !== 'string') {
+      filterBy({ since: value.since, until: value.until, range: undefined });
+      return;
+    }
+    setOpenedAt(Math.floor(Date.now() / 1000));
+    filterBy({
+      since: undefined,
+      until: undefined,
+      range: value === 'all' ? undefined : value,
     });
   };
   const range: RangeValue<Preset> =
@@ -565,17 +572,56 @@ function AuditPage() {
       ? null
       : keySeconds(selectedKey),
   );
+  // Refresh reads the list anew; the open entry stays meanwhile.
+  const lastSelected = useRef<AuditRow | null>(null);
   const selected =
     loadedRow ??
     auditRows(lookup.data?.entries ?? [], maps).find(
       (row) => row.key === selectedKey,
     ) ??
-    null;
+    (lastSelected.current?.key === selectedKey ? lastSelected.current : null);
+  lastSelected.current = selected;
   const lookupKey = selected ? null : selectedKey;
 
+  useShellTitle(
+    null,
+    selected
+      ? sentenceText(auditSentence(selected.entry, selected.parsed, maps))
+      : undefined,
+  );
+
   // The failure stays on screen while the page keeps trying by itself.
-  const lastFailure = useRef<string | null>(null);
-  if (audit.error) lastFailure.current = audit.error.message;
+  const lastFailure = useRef<Error | null>(null);
+  if (audit.error) lastFailure.current = audit.error;
+
+  // Other filters start at their first entry.
+  const filterKey = JSON.stringify(search, [
+    'type',
+    'range',
+    'since',
+    'until',
+    'principal_id',
+    'target_kind',
+    'target_id',
+    'actor_authority',
+    'actor_subject',
+  ]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs for each new set of filters.
+  useLayoutEffect(() => {
+    if (listRef.current) scrollToFirstRow(listRef.current);
+  }, [filterKey]);
+
+  // Past the last loaded entry the steps go on with an older one.
+  const at = rows.findIndex((row) => row.key === selectedKey);
+  const canLoadOn = localTarget === null && hasNextPage;
+  const [stepAfter, setStepAfter] = useState<string | null>(null);
+  const afterLoad =
+    stepAfter !== null && stepAfter === selectedKey ? rows[at + 1] : undefined;
+  useEffect(() => {
+    if (!afterLoad) return;
+    setStepAfter(null);
+    openEntry(afterLoad.key);
+  }, [afterLoad, openEntry]);
 
   if (isPermissionDenied(audit.error)) {
     return (
@@ -594,12 +640,18 @@ function AuditPage() {
         : isPending || lookup.isLoading
           ? 'loading'
           : 'missing';
+  const canStep = {
+    previous: at > 0,
+    next: at >= 0 && (at < rows.length - 1 || canLoadOn),
+  };
   const step = (direction: 1 | -1) => {
-    const at = rows.findIndex((row) => row.key === selectedKey);
+    if (!(direction === 1 ? canStep.next : canStep.previous)) return;
     const next = rows[at + direction];
-    if (at < 0 || !next) return;
-    openEntry(next.key);
-    rowElement(next.key)?.scrollIntoView({ block: 'nearest' });
+    if (next) openEntry(next.key);
+    else {
+      setStepAfter(selectedKey);
+      loadOlder();
+    }
   };
 
   const [singular, plural] = NOUN[type];
@@ -617,11 +669,17 @@ function AuditPage() {
 
   const clearAll = () => {
     // The root keeps `range` across pages unless it is named here.
-    void navigate({ search: { range: undefined } });
-    // The pressed button goes away with the filters.
-    toolbarRef.current
-      ?.querySelector<HTMLElement>('input[role="combobox"], button')
-      ?.focus();
+    void navigate({
+      replace: true,
+      resetScroll: false,
+      search: { range: undefined },
+    });
+    // The pressed button goes away with the filters, as do the chips.
+    const toolbar = toolbarRef.current;
+    const field =
+      toolbar?.querySelector<HTMLElement>('input[role="combobox"]') ??
+      toolbar?.querySelector<HTMLElement>('button');
+    field?.focus();
   };
   const exhausted = audit.data && rows.length === 0 && !hasNextPage;
 
@@ -644,13 +702,11 @@ function AuditPage() {
   let body: ReactNode;
   if (!audit.data && (audit.isError || isRecovering)) {
     body = (
-      <Notice
-        tone="danger"
-        title="Could not load the audit entries"
-        action={<Button onClick={restart}>Retry</Button>}
-      >
-        {lastFailure.current}
-      </Notice>
+      <LoadFailure
+        what="the audit entries"
+        error={lastFailure.current}
+        onRetry={restart}
+      />
     );
   } else if (isPending) {
     body = <ListSkeleton />;
@@ -712,7 +768,7 @@ function AuditPage() {
                 <th
                   scope="rowgroup"
                   colSpan={hasNotes ? 3 : 2}
-                  className="sticky top-[var(--shell-top,0px)] z-10 border-b border-row bg-bg pt-4 pb-2 text-left text-body font-semibold text-text tall:top-0"
+                  className="sticky top-(--shell-top) z-10 bg-bg pt-4 pb-2 text-left text-body font-semibold text-text shadow-[inset_0_-1px_0_var(--color-border-row)]"
                 >
                   {day.label}
                 </th>
@@ -732,12 +788,13 @@ function AuditPage() {
                     key={row.key}
                     data-entry={row.key}
                     // Clear of the sticky day while stepping through rows.
-                    className="scroll-mt-12"
+                    className="scroll-mt-[calc(var(--shell-top)+3rem)]! scroll-mb-[calc(var(--shell-bottom)+0.5rem)]!"
+                    link={{ to: '/audit', search: entrySearch(row) }}
                     selected={row.key === selectedKey}
                     onOpen={() => select(row.key)}
                   >
                     <TableCell className="py-3 align-top tabular-nums text-text-muted">
-                      {clockTime(rowSeconds(row))}
+                      <TableRowLink>{clockTime(rowSeconds(row))}</TableRowLink>
                     </TableCell>
                     <TableCell className="py-3 align-top text-text-muted wrap-anywhere">
                       <AuditSentence
@@ -779,14 +836,12 @@ function AuditPage() {
           className="flex min-h-14 flex-wrap items-center gap-x-4 gap-y-2 py-3 text-body text-text-muted"
         >
           {isFetchNextPageError ? (
-            <>
-              <span role="alert" className="text-danger-text">
-                Could not load older entries.
-              </span>
-              <Button loading={isFetching} onClick={loadOlder}>
-                Retry
-              </Button>
-            </>
+            <LoadFailure
+              what="older entries"
+              error={audit.error}
+              onRetry={loadOlder}
+              retrying={isFetching}
+            />
           ) : hasNextPage ? (
             <Button loading={isFetchingNextPage} onClick={loadOlder}>
               {localTarget ? 'Search older' : 'Load older entries'}
@@ -811,24 +866,20 @@ function AuditPage() {
               <RangeControl<Preset>
                 value={range}
                 presets={TIME_PRESET_OPTIONS_WITH_ALL}
+                bounds={since == null ? undefined : { since }}
                 onChange={setRange}
                 allowCustom
               />
               <IconButton
                 label={isRefreshing ? 'Refreshing audit' : 'Refresh audit'}
                 data-testid="audit-refresh"
-                aria-disabled={isRefreshing || undefined}
+                loading={isRefreshing}
                 onClick={() => {
-                  if (isRefreshing) return;
-                  if (selectedKey !== null) select(null);
+                  setOpenedAt(Math.floor(Date.now() / 1000));
                   restart();
                 }}
               >
-                {isRefreshing ? (
-                  <Spinner className="size-4" />
-                ) : (
-                  <RefreshCw aria-hidden="true" strokeWidth={1.75} />
-                )}
+                <RefreshCw aria-hidden="true" strokeWidth={1.75} />
               </IconButton>
             </div>
           }
@@ -869,6 +920,7 @@ function AuditPage() {
       <Inspector
         fill
         open={selectedKey !== null}
+        itemId={selectedKey}
         onClose={() => select(null)}
         onStep={step}
         ariaLabel="Audit entry"
@@ -890,43 +942,30 @@ function AuditPage() {
         content={
           selected ? (
             <AuditInspectorContent
-              key={selected.key}
               row={selected}
               // Beside the loaded entries an older one has no place yet.
               rows={loadedRow ? loaded : NO_ROWS}
               maps={maps}
               onSelect={openEntry}
+              onStep={step}
+              canStep={canStep}
               onFilterTarget={
                 target
                   ? undefined
-                  : (item) => {
-                      void navigate({
-                        search: (previous) => ({
-                          ...previous,
-                          entry: undefined,
-                          ...setTarget(item.kind, item.id ?? undefined),
-                        }),
-                      });
-                    }
+                  : (item) =>
+                      filterBy(setTarget(item.kind, item.id ?? undefined))
               }
               onFilterActor={
                 !hasActor &&
                 selected.entry.actor_authority &&
                 selected.entry.actor_subject
-                  ? () => {
-                      const {
-                        actor_authority: authority,
-                        actor_subject: subject,
-                      } = selected.entry;
-                      void navigate({
-                        search: (previous) => ({
-                          ...previous,
-                          entry: undefined,
-                          actor_authority: authority ?? undefined,
-                          actor_subject: subject ?? undefined,
-                        }),
-                      });
-                    }
+                  ? () =>
+                      filterBy({
+                        actor_authority:
+                          selected.entry.actor_authority ?? undefined,
+                        actor_subject:
+                          selected.entry.actor_subject ?? undefined,
+                      })
                   : undefined
               }
             />
@@ -935,14 +974,15 @@ function AuditPage() {
               noun="entry"
               id={lookupKey.replace(/~\d+(?:~\d+)?$/, '')}
               state={lookupState}
+              error={lookup.error}
               onRetry={() => void lookup.refetch()}
             />
           ) : null
         }
       >
-        <div ref={listRef} className={CONSOLE_PANE_CLASS}>
+        <ConsolePane ref={listRef} label="Audit entries">
           {body}
-        </div>
+        </ConsolePane>
       </Inspector>
     </ConsoleFrame>
   );

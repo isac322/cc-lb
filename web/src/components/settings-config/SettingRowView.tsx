@@ -1,7 +1,13 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
 import { TriangleAlert } from 'lucide-react';
-import { type ReactNode, useId, useState } from 'react';
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useId,
+  useRef,
+  useState,
+} from 'react';
 import type { ConfigValidationIssue } from '../../lib/api';
 import {
   ANTIGRAVITY_CLIENT_SECRET_PATH,
@@ -18,9 +24,13 @@ import {
 import { useLocale } from '../../lib/locale';
 import { CodeBlock } from '../kit/CopyField';
 import { ValueRow } from '../kit/ValueRow';
-import { Button, cx, INPUT_CLASS } from '../ui/primitives';
+import { Button, ConfirmDialog, cx, INPUT_CLASS } from '../ui/primitives';
 import { Select } from '../ui/Select';
-import { forgetDatabaseUrls, replaceSecret } from './draftStore';
+import {
+  forgetDatabaseUrls,
+  replaceSecret,
+  restoreSecrets,
+} from './draftStore';
 import { ScalarEditor } from './editors';
 import { useSettings } from './SettingsContext';
 import {
@@ -31,7 +41,9 @@ import {
   objectProperties,
 } from './schema';
 import {
+  boundsOf,
   formatBound,
+  formatInterval,
   formatSetting,
   isSecretPath,
   JOB_FIELD_LABELS,
@@ -39,6 +51,7 @@ import {
   overrideSource,
   pathContains,
   readSetting,
+  SECRET_PATHS,
   type SecretPath,
   type SettingReading,
   type SettingRow,
@@ -163,7 +176,7 @@ export function focusField(path: string) {
 function formatHint(path: string, kind: ConfigEditorLeafKind): string | null {
   switch (classifyConfigLeaf(path, kind).presentation) {
     case 'address':
-      return 'host:port, for example 0.0.0.0:8080 or [::]:8080';
+      return 'IP address and port, for example 0.0.0.0:8080 or [::]:8080';
     case 'env':
       return 'Name of an environment variable. Its value is never stored or shown here.';
     case 'path':
@@ -190,6 +203,76 @@ function withValue(
   return (
     leftOut ? unsetConfigValue(draft, path) : setConfigValue(draft, path, next)
   ) as JsonObject;
+}
+
+/**
+ * Escape in an opened row: closes it, and asks first when something was
+ * changed since it opened. A popup of the row handles its own Escape.
+ */
+export function RowEscape({
+  open,
+  subject,
+  changed,
+  onRestore,
+  onClose,
+  children,
+  ...rest
+}: {
+  open: boolean;
+  /** What the question names. */
+  subject: string;
+  changed: () => boolean;
+  /** Puts back what was there when the row opened. */
+  onRestore: () => void;
+  onClose: () => void;
+  children: ReactNode;
+} & Omit<React.ComponentProps<'div'>, 'onKeyDown'>) {
+  const [asking, setAsking] = useState(false);
+  const cameFrom = useRef<HTMLElement | null>(null);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const { target } = event;
+    if (
+      !open ||
+      event.key !== 'Escape' ||
+      event.defaultPrevented ||
+      !(target instanceof HTMLElement) ||
+      // Popups and dialogs are children in React only.
+      !event.currentTarget.contains(target) ||
+      target.getAttribute('aria-expanded') === 'true'
+    )
+      return;
+    event.preventDefault();
+    if (!changed()) {
+      onClose();
+      return;
+    }
+    cameFrom.current = target;
+    setAsking(true);
+  };
+  return (
+    <div {...rest} ref={rowRef} onKeyDown={onKeyDown}>
+      {children}
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={setAsking}
+        title={`Discard changes to ${subject}?`}
+        cancelLabel="Keep editing"
+        confirmLabel="Discard changes"
+        destructive
+        finalFocus={() =>
+          // Discarded, the row is closed and its first button is Edit.
+          cameFrom.current?.isConnected
+            ? cameFrom.current
+            : (rowRef.current?.querySelector('button') ?? false)
+        }
+        onConfirm={() => {
+          onRestore();
+          onClose();
+        }}
+      />
+    </div>
+  );
 }
 
 /** The pressed button disappears with its reason; the keyboard stays here. */
@@ -266,10 +349,7 @@ function RowActions({
   );
 }
 
-/**
- * Keeps typing simple in an opened row: Enter closes it, Escape puts back what
- * was there when it opened.
- */
+/** Keeps typing simple in an opened row: Enter does what Done does. */
 function EditorFrame({
   path,
   onDone,
@@ -279,34 +359,22 @@ function EditorFrame({
   onDone?: () => void;
   children: ReactNode;
 }) {
-  const { value, setOpen, setTyping, leaveField, onChange } = useSettings();
-  const [opened] = useState(() => getConfigValue(value, path));
+  const { setOpen, leaveField } = useSettings();
   return (
     <div
       onBlur={leaveField}
       onKeyDown={(event) => {
         if (
+          event.key !== 'Enter' ||
           event.defaultPrevented ||
           !(event.target instanceof HTMLInputElement) ||
-          !event.currentTarget.contains(event.target)
+          !event.currentTarget.contains(event.target) ||
+          event.target.type === 'checkbox'
         )
           return;
-        if (event.key === 'Enter' && event.target.type !== 'checkbox') {
-          event.preventDefault();
-          if (onDone) onDone();
-          else setOpen(path, false);
-        }
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          onChange(
-            (opened === undefined
-              ? unsetConfigValue(value, path)
-              : setConfigValue(value, path, opened)) as JsonObject,
-          );
-          if (isSecretPath(path)) replaceSecret(path, null);
-          setTyping(null);
-          setOpen(path, false);
-        }
+        event.preventDefault();
+        if (onDone) onDone();
+        else setOpen(path, false);
       }}
     >
       {children}
@@ -409,7 +477,7 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
   const { text } = configSettingText(path);
   const info = scalarInfo(data.schema, leaf.schema);
   const reading = readSetting(data, value, path);
-  const risk = settingRisk(path, reading.draft);
+  const risk = settingRisk(path, reading.shown);
   const problem = reading.changed
     ? localError(path, info, reading.draft, locale)
     : null;
@@ -426,7 +494,7 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
       : 'unknown key'
     : valueNote(path, reading, locale);
   const write = (next: unknown) => {
-    if (typeof next === 'string' || info.type === 'number') setTyping(path);
+    if (info.type === 'text' || info.type === 'number') setTyping(path);
     onChange(withValue(value, path, reading, next));
   };
   const done = () => {
@@ -434,7 +502,7 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
     if (problem) focusField(path);
     else setOpen(path, false);
   };
-  const { minimum, maximum } = info.type === 'number' ? info : {};
+  const { minimum, maximum } = boundsOf(path, info);
   const range =
     minimum === undefined
       ? maximum === undefined
@@ -502,7 +570,10 @@ function ScalarRow({ row }: { row: Extract<SettingRow, { kind: 'value' }> }) {
               name={name}
               path={path}
               changed={reading.changed}
-              isSet={!reading.isDefault}
+              isSet={
+                !reading.isDefault &&
+                !isSameJson(reading.draft, reading.fallback)
+              }
               defaultText={fallbackText(path, reading, locale)}
               onDone={done}
               onReset={() => {
@@ -600,7 +671,8 @@ function SecretRow({ path }: { path: SecretPath }) {
               value={replacement ?? ''}
               onChange={(event) => {
                 setTyping(path);
-                replaceSecret(path, event.currentTarget.value || null);
+                const typed = event.currentTarget.value;
+                replaceSecret(path, typed.trim() ? typed : null);
               }}
             />
             <div role="status" className="pt-1.5 empty:hidden">
@@ -899,10 +971,10 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
     const enabled = by('enabled');
     const interval = by('interval_secs');
     const every = interval
-      ? formatSetting(interval.path, pick(interval.reading), locale)
+      ? formatInterval(interval.path, pick(interval.reading), locale)
       : null;
     if (enabled && pick(enabled.reading) !== true) return 'Off';
-    return every ? `Every ${every}` : 'On';
+    return every ?? 'On';
   };
   const { override } = reading;
   const summary = summarize((entry) =>
@@ -958,10 +1030,17 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
               {fields.map((entry) => {
                 const label =
                   JOB_FIELD_LABELS[entry.field] ?? configKeyLabel(entry.field);
+                const fieldId = `${errorId}-${entry.field}`;
                 return (
                   <div key={entry.field} className="contents">
-                    <span className="text-label text-text-muted">{label}</span>
+                    <label
+                      htmlFor={fieldId}
+                      className="text-label text-text-muted"
+                    >
+                      {label}
+                    </label>
                     <ScalarEditor
+                      id={fieldId}
                       label={`${name}, ${label.toLowerCase()}`}
                       path={entry.path}
                       info={entry.info}
@@ -1016,7 +1095,14 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
               name={name}
               path={path}
               changed={reading.changed}
-              isSet={!reading.isDefault}
+              isSet={
+                !reading.isDefault &&
+                (reading.fallback === undefined ||
+                  fields.some(
+                    (entry) =>
+                      !isSameJson(entry.reading.shown, entry.reading.fallback),
+                  ))
+              }
               defaultText={
                 reading.fallback === undefined
                   ? null
@@ -1046,6 +1132,14 @@ function JobRow({ row }: { row: Extract<SettingRow, { kind: 'job' }> }) {
       }
     />
   );
+}
+
+/** A pressed button left the row with its reason; the row keeps the keyboard. */
+function focusRow(button: HTMLElement) {
+  button
+    .closest('[data-config-path]')
+    ?.querySelector<HTMLElement>('button')
+    ?.focus();
 }
 
 /** Objects that have their own page; the file may still carry some. */
@@ -1104,7 +1198,8 @@ function ListRow({ path }: { path: string }) {
                 <Button
                   variant="ghost"
                   aria-label={`Undo change to ${name}`}
-                  onClick={() =>
+                  onClick={(event) => {
+                    focusRow(event.currentTarget);
                     onChange(
                       (reading.file === undefined
                         ? unsetConfigValue(value, path)
@@ -1113,8 +1208,8 @@ function ListRow({ path }: { path: string }) {
                             path,
                             cloneJson(reading.file),
                           )) as JsonObject,
-                    )
-                  }
+                    );
+                  }}
                 >
                   Undo change
                 </Button>
@@ -1123,9 +1218,10 @@ function ListRow({ path }: { path: string }) {
                 <Button
                   variant="ghost"
                   aria-label={`Remove ${name} from file`}
-                  onClick={() =>
-                    onChange(unsetConfigValue(value, path) as JsonObject)
-                  }
+                  onClick={(event) => {
+                    focusRow(event.currentTarget);
+                    onChange(unsetConfigValue(value, path) as JsonObject);
+                  }}
                 >
                   Remove from file
                 </Button>
@@ -1165,6 +1261,40 @@ export function SettingRowView({
 }: {
   row: Exclude<SettingRow, { kind: 'providers' }>;
 }) {
+  const { value, replacements, canEdit, isOpen, setOpen, setTyping, onChange } =
+    useSettings();
+  const { path } = row;
+  // Another choice replaces its whole block.
+  const block = row.kind === 'choice' ? row.block : path;
+  const open = canEdit && isOpen(path);
+  const [opened, setOpened] = useState<{
+    value: unknown;
+    secrets: Partial<typeof replacements>;
+  } | null>(null);
+  if (open && !opened)
+    setOpened({
+      value: getConfigValue(value, block),
+      secrets: Object.fromEntries(
+        SECRET_PATHS.filter((secret) => pathContains(block, secret)).map(
+          (secret) => [secret, replacements[secret]],
+        ),
+      ),
+    });
+  if (!open && opened) setOpened(null);
+  /** What this row itself edits; other rows edit the rest of the block. */
+  const own = (source: unknown) => {
+    if (row.kind === 'block') return isJsonObject(source);
+    if (row.kind === 'choice' && isJsonObject(source))
+      return source[path.slice(block.length + 1)];
+    return source;
+  };
+  const changed = () =>
+    opened !== null &&
+    (!isSameJson(
+      own(getConfigValue(value, block)) ?? null,
+      own(opened.value) ?? null,
+    ) ||
+      (isSecretPath(path) && replacements[path] !== opened.secrets[path]));
   const content = () => {
     switch (row.kind) {
       case 'value':
@@ -1186,8 +1316,27 @@ export function SettingRowView({
     }
   };
   return (
-    <div data-config-path={row.path} data-testid="config-setting">
+    <RowEscape
+      data-config-path={path}
+      data-testid="config-setting"
+      open={open}
+      subject={configSettingName(path)}
+      changed={changed}
+      onRestore={() => {
+        if (!opened) return;
+        onChange(
+          (opened.value === undefined
+            ? unsetConfigValue(value, block)
+            : setConfigValue(value, block, opened.value)) as JsonObject,
+        );
+        restoreSecrets(opened.secrets);
+      }}
+      onClose={() => {
+        setTyping(null);
+        setOpen(path, false);
+      }}
+    >
       {content()}
-    </div>
+    </RowEscape>
   );
 }

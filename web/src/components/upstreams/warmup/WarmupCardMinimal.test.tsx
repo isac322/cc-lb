@@ -15,7 +15,10 @@ import {
   makeWarmupLane,
   makeWarmupSummary,
 } from '../../../lib/test-utils/warmup-fixtures';
+import { undoToast } from '../../kit/undoToast';
 import { WarmupCardMinimal } from './WarmupCardMinimal';
+
+vi.mock('../../kit/undoToast', () => ({ undoToast: vi.fn() }));
 
 vi.mock('../../../lib/hooks/useUpstreamStates', () => ({
   useUpstreamStates: () => upstreamStatesOf(),
@@ -293,6 +296,84 @@ test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
   },
 );
 
+describe('changing the request plugin', () => {
+  const entry = {
+    id: 'shape-a',
+    name: 'Shape A',
+    supported_slots: ['shape'],
+    hook_metadata: { shape_anthropic: {} },
+  };
+  const using = (config_set: boolean) =>
+    makeOauthUpstream({
+      warmup_dialect_plugin: { wasm_registry_id: 'shape-a', config_set },
+    });
+  let put: ReturnType<typeof vi.fn>;
+  let clear: ReturnType<typeof vi.fn>;
+  const choose = async (name: string) => {
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId('warmup-plugin-select'));
+    await user.click(await screen.findByRole('option', { name }));
+  };
+
+  beforeEach(() => {
+    put = vi.fn(async () => ({ ...upstream, spec_revision: 9 }));
+    clear = vi.fn(async () => ({ ...upstream, spec_revision: 9 }));
+    vi.mocked(queries.usePluginRegistry).mockReturnValue({
+      data: { entries: [entry] },
+      isPending: false,
+    } as never);
+    vi.mocked(queries.useUpdateUpstreamWarmupSettings).mockReturnValue({
+      isPending: false,
+      mutateAsync: put,
+    } as never);
+    vi.mocked(queries.useClearUpstreamWarmupDialectPlugin).mockReturnValue({
+      isPending: false,
+      mutateAsync: clear,
+    } as never);
+  });
+
+  test('adding applies at once, keeps focus and can be undone', async () => {
+    const { rerender } = renderRouted(
+      <WarmupCardMinimal upstream={makeOauthUpstream()} />,
+    );
+    await choose('Shape A');
+    await vi.waitFor(() => expect(undoToast).toHaveBeenCalledTimes(1));
+    rerender(<WarmupCardMinimal upstream={using(false)} />);
+    expect(document.activeElement).toBe(
+      screen.getByRole('combobox', { name: 'Request plugin' }),
+    );
+    vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    expect(clear).toHaveBeenCalledWith({ id: upstream.id, spec_revision: 9 });
+  });
+
+  test('removing applies at once and can be undone', async () => {
+    renderRouted(<WarmupCardMinimal upstream={using(false)} />);
+    await choose('None, default request');
+    await vi.waitFor(() => expect(undoToast).toHaveBeenCalledTimes(1));
+    expect(clear).toHaveBeenCalledTimes(1);
+    vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    expect(put).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: {
+          warmup_dialect_plugin: { wasm_registry_id: 'shape-a', config: {} },
+        },
+      }),
+    );
+  });
+
+  test('asks first when saved plugin settings would be lost', async () => {
+    renderRouted(<WarmupCardMinimal upstream={using(true)} />);
+    await choose('None, default request');
+    const dialog = await screen.findByRole('alertdialog');
+    expect(clear).not.toHaveBeenCalled();
+    await userEvent
+      .setup()
+      .click(within(dialog).getByRole('button', { name: 'Remove plugin' }));
+    await vi.waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+    expect(undoToast).not.toHaveBeenCalled();
+  });
+});
+
 describe('WarmupCardMinimal last run', () => {
   test.each([
     [makeAttempt(), 'Worked', null],
@@ -353,10 +434,12 @@ describe('WarmupCardMinimal last run', () => {
         <WarmupCardMinimal upstream={upstream} />
       </AuthSessionProvider>,
     );
+    // Reachable, so that the reason can be read by keyboard.
     expect(
-      screen.getByRole<HTMLButtonElement>('button', { name: 'Run now' })
-        .disabled,
-    ).toBe(true);
+      screen
+        .getByRole('button', { name: 'Run now' })
+        .getAttribute('aria-disabled'),
+    ).toBe('true');
     expect(screen.getByText('Your role cannot run a warm-up.')).toBeDefined();
     expect(
       screen.getByRole<HTMLButtonElement>('switch', { name: 'Warm-up' })
@@ -659,14 +742,14 @@ describe('WarmupCardMinimal fire now lanes', () => {
 
       expect(mutateAsync).toHaveBeenCalledTimes(2);
       expect(headerButton.hasAttribute('disabled')).toBe(true);
-      expect(confirmButton.hasAttribute('disabled')).toBe(true);
+      expect(confirmButton.getAttribute('aria-disabled')).toBe('true');
 
       await act(async () => {
         resolveThirdParty(makeFireNowLeaseHeld('third-party-replica'));
         await thirdParty;
       });
       expect(headerButton.hasAttribute('disabled')).toBe(true);
-      expect(confirmButton.hasAttribute('disabled')).toBe(true);
+      expect(confirmButton.getAttribute('aria-disabled')).toBe('true');
       await user.click(confirmButton);
       expect(mutateAsync).toHaveBeenCalledTimes(2);
 
@@ -887,7 +970,7 @@ describe('WarmupCardMinimal fire now lanes', () => {
     }
   });
 
-  test('preserves toast feedback identifying upstream if card remounts while firing', async () => {
+  test('preserves toast feedback identifying upstream if another upstream opens while firing', async () => {
     const { toast } = await import('sonner');
     const toastSuccessSpy = vi.spyOn(toast, 'success');
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -906,11 +989,8 @@ describe('WarmupCardMinimal fire now lanes', () => {
         },
       });
       const updatedUpstream = makeOauthUpstream({
-        name: 'Primary Claude Account',
-        warmup_dialect_plugin: {
-          wasm_registry_id: 'shape-b',
-          config_set: false,
-        },
+        id: 'another-upstream',
+        name: 'Another account',
       });
       const user = userEvent.setup();
       const { rerender } = renderRouted(
@@ -925,7 +1005,7 @@ describe('WarmupCardMinimal fire now lanes', () => {
         within(dialog).getByRole('button', { name: /^Run (now|warm-up)$/ }),
       );
 
-      // Simulate poll delivering a plugin update that remounts via stateKey.
+      // Another upstream opens and takes this card away.
       rerender(<WarmupCardMinimal upstream={updatedUpstream} />);
 
       await act(async () => {

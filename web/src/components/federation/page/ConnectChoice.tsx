@@ -12,9 +12,9 @@ import {
 import { undoToast } from '../../kit/undoToast';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
-import { Button, Notice } from '../../ui/primitives';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { Select, type SelectOption } from '../../ui/Select';
-import { classifySaveError, errorText } from './errors';
+import { classifySaveError } from './errors';
 
 type Choice = 'default' | 'offered' | 'hidden';
 
@@ -78,6 +78,8 @@ export function ConnectChoice({
       return;
     }
     undoToast({
+      // One setting for all providers, so only its last change can be undone.
+      key: 'federation:connect',
       message: SAVED[choice](issuer.name),
       onUndo: () => {
         // On the revision this save made: the server refuses it if anybody
@@ -112,7 +114,11 @@ export function ConnectChoice({
         />
       }
       action={
-        query.isError && !current ? undefined : (
+        query.isError && !current ? undefined : !issuer.enabled ? (
+          <span className="text-body text-text-muted">
+            Not offered while off
+          </span>
+        ) : (
           <Select
             aria-label={`${issuer.name} in Connect`}
             disabled={!canEdit || !current || update.isPending}
@@ -130,13 +136,12 @@ export function ConnectChoice({
       }
     >
       {query.isError && !current ? (
-        <Notice
-          tone="danger"
-          title="Could not load what Connect offers"
-          action={<Button onClick={() => void query.refetch()}>Retry</Button>}
-        >
-          {errorText(query.error, 'The server did not answer.')}
-        </Notice>
+        <LoadFailure
+          what="what Connect offers"
+          error={query.error}
+          onRetry={query.refetch}
+          retrying={query.isFetching}
+        />
       ) : null}
     </DetailSection>
   );

@@ -3,7 +3,7 @@ import { ChevronRight } from 'lucide-react';
 import { type ReactNode, useId } from 'react';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { getConfigValue } from '../../lib/configEditorModel';
-import { cx, Notice, Skeleton } from '../ui/primitives';
+import { cx, Skeleton } from '../ui/primitives';
 import { AdminProviders } from './AdminProviders';
 import { PlaceGroup, PlaceHeading } from './PlaceHeading';
 import { SettingRowView } from './SettingRowView';
@@ -185,25 +185,6 @@ export function ConfigPlaceSkeleton({ title }: { title: string }) {
           </div>
         ))}
       </div>
-    </>
-  );
-}
-
-export function ConfigUnavailable({
-  title,
-  action,
-}: {
-  title: string;
-  action: ReactNode;
-}) {
-  return (
-    <>
-      <PlaceHeading title={title} />
-      <Notice
-        tone="danger"
-        title="Could not load the settings"
-        action={action}
-      />
     </>
   );
 }

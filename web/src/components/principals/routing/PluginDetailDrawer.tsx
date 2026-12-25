@@ -1,8 +1,9 @@
+import { ArrowLeft } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { PluginEntry } from '../../../lib/queries';
 import { CopyField } from '../../kit/CopyField';
 import { pluginSummary, slotName } from '../../plugins/slots/model';
-import { Drawer, Section } from '../../ui/primitives';
+import { Button, Drawer, Section } from '../../ui/primitives';
 
 function Part({
   title,
@@ -46,7 +47,15 @@ export function PluginDetailDrawer({
         slots?.length ? slots.map(slotName).join(' and ') : 'unknown kind',
       ].join(' ')}
     >
-      <div className="flex flex-col gap-8 px-4 py-5">
+      <div className="flex flex-col gap-8 px-4 pt-3 pb-5">
+        <Button
+          variant="ghost"
+          className="-mb-5 -ml-3 self-start"
+          iconLeft={<ArrowLeft aria-hidden="true" strokeWidth={1.75} />}
+          onClick={() => onOpenChange(false)}
+        >
+          Back to routing
+        </Button>
         <div className="flex flex-col gap-5">
           <Part title="What it does" testId="plugin-purpose">
             {pluginSummary(plugin)}

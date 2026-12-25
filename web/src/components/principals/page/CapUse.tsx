@@ -46,13 +46,16 @@ function counted(
  * The range that can say what a cap has used. Usage is recorded by the minute,
  * and how many requests ran at once is not recorded at all.
  */
-function recordedRange(cap: CapDraft) {
-  return cap.kind === 'concurrent' || cap.window_secs % 60 !== 0
+function recordedRange({
+  kind,
+  window_secs: secs,
+}: Pick<PrincipalDefaultLimit, 'kind' | 'window_secs'>) {
+  return kind === 'concurrent' || secs <= 0 || secs % 60 !== 0
     ? undefined
-    : TIME_PRESETS.find(
-        (range) => TIME_PRESET_SECONDS[range] >= cap.window_secs,
-      );
+    : TIME_PRESETS.find((range) => TIME_PRESET_SECONDS[range] >= secs);
 }
+
+type TimedCap = CapDraft & { window_secs: number };
 
 /** One cap with what the principal used in the cap's own period. */
 export function CapUse({
@@ -62,6 +65,7 @@ export function CapUse({
   cap: PrincipalDefaultLimit;
   principalId: string;
 }) {
+  const numbers = useNumbers();
   const range = recordedRange(cap);
   return (
     <li className="flex min-w-0 flex-col gap-1">
@@ -69,7 +73,9 @@ export function CapUse({
         <RecordedUse cap={cap} range={range} principalId={principalId} />
       ) : (
         <>
-          <span className="text-body text-text">{capSentence(cap)}</span>
+          <span className="text-body text-text">
+            {capSentence(cap, numbers)}
+          </span>
           <span className="text-body-sm text-text-faint">
             {cap.kind === 'concurrent'
               ? 'How many run at once is not recorded'
@@ -86,7 +92,7 @@ export function CapUse({
  * `null` while it is read, undefined when there is no true figure.
  */
 function useRecordedUse(
-  cap: CapDraft,
+  cap: TimedCap,
   range: (typeof TIME_PRESETS)[number],
   principalId: string,
 ): number | null | undefined {
@@ -135,10 +141,12 @@ export function CurrentUse({
   /** Whose use is summed, when that is more than one key. */
   usedBy: string | undefined;
 }) {
-  const range = recordedRange(cap);
+  if (cap.window_secs === null) return null;
+  const timed = { ...cap, window_secs: cap.window_secs };
+  const range = recordedRange(timed);
   return range ? (
     <CurrentFigure
-      cap={cap}
+      cap={timed}
       range={range}
       principalId={principalId}
       usedBy={usedBy}
@@ -152,7 +160,7 @@ function CurrentFigure({
   principalId,
   usedBy,
 }: {
-  cap: CapDraft;
+  cap: TimedCap;
   range: (typeof TIME_PRESETS)[number];
   principalId: string;
   usedBy: string | undefined;
@@ -202,7 +210,7 @@ function RecordedUse({
   const period = windowWords(cap.window_secs);
   const head = (figure: ReactNode) => (
     <span className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4">
-      <span className="text-body text-text">{capSentence(cap)}</span>
+      <span className="text-body text-text">{capSentence(cap, numbers)}</span>
       <span className="text-body text-text-muted tabular-nums">{figure}</span>
     </span>
   );

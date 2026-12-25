@@ -1,11 +1,13 @@
 import { Input } from '@ui-sdk/react/input';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { toast } from 'sonner';
+import { failureText } from '../../lib/errors';
 import {
   useUpdateUpstream,
   useUpsertOpenAiOrgReportingCredential,
 } from '../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import {
   Button,
   Drawer,
@@ -43,7 +45,9 @@ export function OpenAiReportingDrawer({
   const [orgInput, setOrgInput] = useState(initialOrgId ?? '');
   const [projectInput, setProjectInput] = useState(initialProjectId ?? '');
   const [orgKeyInput, setOrgKeyInput] = useState('');
-  const [orgError, setOrgError] = useState<string | null>(null);
+  const [errors, setErrors] = useState<{ org?: string; key?: string }>({});
+  const [failure, setFailure] = useState<string | null>(null);
+  const formId = useId();
   const guard = useDirtyGuard({
     dirty:
       orgKeyInput !== '' ||
@@ -51,31 +55,35 @@ export function OpenAiReportingDrawer({
       projectInput !== (initialProjectId ?? ''),
     onDiscard: () => onOpenChange(false),
   });
-  const requestOpen = (next: boolean) => {
-    if (next) onOpenChange(true);
-    else guard.guardClose(() => onOpenChange(false));
-  };
   const busy = upsertOpenaiOrgKey.isPending || updateUpstream.isPending;
+  const requestClose = () => {
+    if (!busy) guard.guardClose(() => onOpenChange(false));
+  };
+  useOverlayHistory(open, requestClose);
 
   const saveOpenaiOrgReportingKey = async () => {
+    if (busy) return;
     const trimmedOrg = orgInput.trim();
     const trimmedProject = projectInput.trim();
     const trimmedKey = orgKeyInput.trim();
-    if (!trimmedOrg) {
-      setOrgError('Enter the OpenAI organization ID (org-...).');
+    const scopeChanged =
+      canBindScope &&
+      (trimmedOrg !== (initialOrgId ?? '') ||
+        trimmedProject !== (initialProjectId ?? ''));
+    const next = {
+      ...(trimmedOrg ? {} : { org: 'Enter the organization ID (org-...).' }),
+      ...(trimmedKey || scopeChanged
+        ? {}
+        : { key: 'Enter an organization admin key (sk-admin-...).' }),
+    };
+    setErrors(next);
+    setFailure(null);
+    const invalid =
+      'org' in next && canBindScope ? 'org' : Object.keys(next)[0];
+    if (invalid) {
+      document.getElementById(`${formId}-${invalid}`)?.focus();
       return;
     }
-    if (
-      !trimmedKey &&
-      !(
-        trimmedOrg !== (initialOrgId ?? '') ||
-        trimmedProject !== (initialProjectId ?? '')
-      )
-    ) {
-      setOrgError('Enter an OpenAI organization admin key (sk-admin-...).');
-      return;
-    }
-    setOrgError(null);
     try {
       if (trimmedKey) {
         await upsertOpenaiOrgKey.mutateAsync({
@@ -83,11 +91,7 @@ export function OpenAiReportingDrawer({
           administrator_key: trimmedKey,
         });
       }
-      const needsScopeBind =
-        canBindScope &&
-        (trimmedOrg !== (initialOrgId ?? '') ||
-          trimmedProject !== (initialProjectId ?? ''));
-      if (needsScopeBind) {
+      if (scopeChanged) {
         if (upstreamId && upstreamSpecRevision !== undefined) {
           await updateUpstream.mutateAsync({
             id: upstreamId,
@@ -107,36 +111,35 @@ export function OpenAiReportingDrawer({
             `Saved reporting key for ${trimmedOrg}, but this upstream's reporting scope is not bound yet.`,
           );
         }
-      } else if (trimmedKey) {
-        toast.success(`Saved reporting key for ${trimmedOrg}`);
       } else {
-        setOrgError(
-          'Enter an OpenAI organization admin key (sk-admin-...) to save.',
-        );
-        return;
+        toast.success(`Saved reporting key for ${trimmedOrg}`);
       }
       setOrgKeyInput('');
       guard.release();
       onOpenChange(false);
     } catch (err) {
-      setOrgError(
-        err instanceof Error
-          ? err.message
-          : 'Could not save OpenAI reporting key.',
-      );
+      setFailure(failureText('The reporting key was not saved', err));
     }
   };
 
   return (
     <Drawer
       open={open}
-      onOpenChange={requestOpen}
+      onOpenChange={(next) => {
+        if (next) onOpenChange(true);
+        else requestClose();
+      }}
       title="OpenAI reported usage"
       width="md"
     >
-      <div
+      <form
+        noValidate
         className="flex flex-col gap-4 p-4 sm:p-6"
         data-testid="openai-org-key-drawer"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void saveOpenaiOrgReportingKey();
+        }}
       >
         <Notice tone="info">
           <div className="space-y-1">
@@ -152,14 +155,10 @@ export function OpenAiReportingDrawer({
             </ConsoleLink>
           </div>
         </Notice>
-        {orgError ? (
-          <Notice tone="danger" role="alert">
-            {orgError}
-          </Notice>
-        ) : null}
         <Field
           required
           label="OpenAI organization ID"
+          error={errors.org}
           hint={
             !canBindScope
               ? 'Your role cannot change which organization this upstream reports on.'
@@ -167,13 +166,18 @@ export function OpenAiReportingDrawer({
           }
         >
           <Input
+            id={`${formId}-org`}
             aria-label="OpenAI organization ID"
             className={`${INPUT_SM_CLASS} font-mono`}
             placeholder="org-..."
             spellCheck={false}
             value={orgInput}
-            disabled={busy || !canBindScope}
-            onChange={(e) => setOrgInput(e.target.value)}
+            disabled={!canBindScope}
+            readOnly={busy}
+            onChange={(e) => {
+              setOrgInput(e.target.value);
+              setErrors({});
+            }}
           />
         </Field>
         <Field
@@ -190,12 +194,17 @@ export function OpenAiReportingDrawer({
             placeholder="proj_..."
             spellCheck={false}
             value={projectInput}
-            disabled={busy || !canBindScope}
-            onChange={(e) => setProjectInput(e.target.value)}
+            disabled={!canBindScope}
+            readOnly={busy}
+            onChange={(e) => {
+              setProjectInput(e.target.value);
+              setErrors({});
+            }}
           />
         </Field>
         <Field
           label="Admin API key"
+          error={errors.key}
           hint={
             initialOrgId
               ? 'Leave blank to update only this upstream’s org/project scope.'
@@ -203,30 +212,39 @@ export function OpenAiReportingDrawer({
           }
         >
           <Input
+            id={`${formId}-key`}
             aria-label="OpenAI admin API key"
             type="password"
             className={`${INPUT_SM_CLASS} font-mono`}
             placeholder="sk-admin-..."
             autoComplete="off"
             value={orgKeyInput}
-            disabled={busy}
-            onChange={(e) => setOrgKeyInput(e.target.value)}
+            readOnly={busy}
+            onChange={(e) => {
+              setOrgKeyInput(e.target.value);
+              setErrors({});
+            }}
           />
         </Field>
+        {failure ? (
+          <Notice tone="danger" role="alert">
+            {failure}
+          </Notice>
+        ) : null}
         <div className="flex justify-end gap-2 pt-2">
-          <Button disabled={busy} onClick={() => requestOpen(false)}>
+          <Button disabled={busy} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
           <Button
+            type="submit"
             variant="primary"
             loading={busy}
             data-testid="openai-org-key-drawer-save"
-            onClick={() => void saveOpenaiOrgReportingKey()}
           >
             Save reporting key
           </Button>
         </div>
-      </div>
+      </form>
       <DirtyGuardDialog guard={guard} subject="OpenAI reported usage" />
     </Drawer>
   );

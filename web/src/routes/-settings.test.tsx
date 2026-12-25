@@ -534,7 +534,7 @@ describe('editing', () => {
     expect(JSON.stringify(writes()[0]?.body)).not.toContain('drain_secs');
   });
 
-  it('puts back the old value with Escape and with "Undo change"', async () => {
+  it('puts back the old value with Escape, once asked, and with "Undo change"', async () => {
     const { user } = await openSettings();
     const field = await edit(user, 'Proxy listens on', '0.0.0.0:1');
     await user.click(
@@ -543,17 +543,130 @@ describe('editing', () => {
     expect(field).toHaveProperty('value', '0.0.0.0:8080');
     await user.clear(field);
     await user.type(field, '0.0.0.0:2{Escape}');
+    const keep = await screen.findByRole('button', { name: 'Keep editing' });
+    await user.click(keep);
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect(field).toHaveProperty('value', '0.0.0.0:2');
+    await user.keyboard('{Escape}');
+    await user.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
     expect(
       screen.queryByRole('textbox', { name: 'Proxy listens on' }),
     ).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Edit Proxy listens on' }),
+      ),
+    );
     expect(row('listener.proxy_addr').textContent).toContain('0.0.0.0:8080');
+  });
+
+  it.each([
+    ['data', 'Database', 'combobox', 'Database'],
+    ['routing', 'Requests per upstream at the same time', 'button', /^Done/],
+    ['identity', 'sign-in provider primary', 'combobox', 'primary, type'],
+  ])(
+    'closes an untouched row of %s with Escape from any control',
+    async (place, name, role, control) => {
+      const { user } = await openSettings(`/settings?category=${place}`);
+      await user.click(screen.getByRole('button', { name: `Edit ${name}` }));
+      act(() => screen.getByRole(role, { name: control }).focus());
+      await user.keyboard('{Escape}');
+      const edit = await screen.findByRole('button', { name: `Edit ${name}` });
+      await waitFor(() => expect(document.activeElement).toBe(edit));
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    },
+  );
+
+  it('keeps edits made after a discard when the discard is undone', async () => {
+    const { user } = await openSettings();
+    await edit(user, 'Proxy listens on', '0.0.0.0:8181');
+    await edit(user, 'Upstream total timeout', '20');
+    await user.click(
+      within(saveBar()).getByRole('button', { name: 'Discard' }),
+    );
+    await edit(user, 'Upstream total timeout', '15');
+    await edit(user, 'Wait for requests at shutdown', '44');
+    await user.click(
+      await screen.findByRole('button', { name: /^Undo: 2 changes/ }),
+    );
+    expect(currentDraft()?.value).toMatchObject({
+      listener: { proxy_addr: '0.0.0.0:8181' },
+      timeouts: { upstream_total_secs: 900, drain_secs: 44 },
+    });
+    expect(saveBar().textContent).toContain('3 changes');
+  });
+
+  it('takes pasted spaces and the number format of the page', async () => {
+    const { user } = await openSettings();
+    await edit(user, 'Public proxy URL', ' https://proxy.example.com ');
+    await edit(user, 'Largest message request', '1,000');
+    expect(currentDraft()?.value).toMatchObject({
+      listener: { public_proxy_url: 'https://proxy.example.com' },
+      body: { messages_cap_bytes: 1_000 * 1_024 ** 2 },
+    });
+    expect(
+      within(saveBar()).queryByRole('button', { name: /error/ }),
+    ).toBeNull();
+  });
+
+  it('refuses values cc-lb cannot start or work with', async () => {
+    const { user } = await openSettings('/settings?category=scheduling');
+    await edit(user, 'Maintenance jobs at the same time', '0');
+    expect(await screen.findByText('Enter 1 or more.')).toBeDefined();
+    await user.click(
+      screen.getByRole('button', { name: 'Edit Summarize usage' }),
+    );
+    const every = screen.getByRole('textbox', {
+      name: 'Summarize usage, every',
+    });
+    await user.clear(every);
+    await user.type(every, '0');
+    await user.tab();
+    expect(
+      await screen.findByText(/^Every: Enter 1 second or more/),
+    ).toBeDefined();
+    await openPlace(user, 'Storage');
+    const path = await edit(user, 'Database file', '');
+    expect(path.getAttribute('aria-invalid')).toBe('true');
+    expect(within(saveBar()).getByText(/^3 errors/)).toBeDefined();
+  });
+
+  it('keeps empty list items out of the file and moves focus to a new one', async () => {
+    server.setFile(
+      config({ 'oauth.anthropic': { client_id: 'x', scopes: ['one', 'two'] } }),
+    );
+    restartFrom(server.editor);
+    const { user } = await openSettings(
+      '/settings?field=oauth.anthropic.scopes',
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Add item to Anthropic scopes' }),
+    );
+    const added = screen.getByRole('textbox', {
+      name: 'Anthropic scopes, item 3',
+    });
+    expect(document.activeElement).toBe(added);
+    expect(
+      screen.queryByRole('region', { name: 'Unsaved settings' }),
+    ).toBeNull();
+    await user.click(
+      screen.getByRole('button', { name: 'Move Anthropic scopes, item 2 up' }),
+    );
+    expect(document.activeElement?.getAttribute('aria-label')).toBe(
+      'Move Anthropic scopes, item 1 down',
+    );
+    expect(currentDraft()?.value).toMatchObject({
+      oauth: { anthropic: { scopes: ['two', 'one'] } },
+    });
   });
 
   it('names a bad value under its field and keeps the row open', async () => {
     const { user } = await openSettings();
     const field = await edit(user, 'Admin listens on', 'nowhere');
     const error = await within(row('listener.admin_addr')).findByText(
-      /^Enter host:port/,
+      /^Enter an IP address and port/,
     );
     expect(field.getAttribute('aria-invalid')).toBe('true');
     expect(
@@ -575,7 +688,7 @@ describe('editing', () => {
     );
 
     await edit(user, 'Admin listens on', '127.0.0.1:9191');
-    expect(screen.queryByText(/^Enter host:port/)).toBeNull();
+    expect(screen.queryByText(/^Enter an IP address and port/)).toBeNull();
   });
 
   it('catches a wrong URL on Done, at its field', async () => {
@@ -954,23 +1067,125 @@ describe('saving', () => {
     });
   });
 
-  it('takes the other version when my changes are given up', async () => {
+  it('counts only my changes while someone else saved a newer version', async () => {
     const { user } = await openSettings();
     await edit(user, 'Upstream total timeout', '20');
-    server.setFile(config({ 'timeouts.upstream_total_secs': 900 }));
+    server.setFile(config({ 'timeouts.drain_secs': 45 }));
     server.editor.revision = 12;
+    const start = within(saveBar()).getByRole('button', {
+      name: 'Review and save',
+    });
+    await user.click(start);
+    await within(saveBar()).findByText('someone saved a newer version');
+    expect(saveBar().textContent).toMatch(/^1 change /);
+    expect(row('timeouts.drain_secs').textContent).not.toContain('was');
+    // The way on takes the place of the pressed button and keeps the focus.
+    expect(start.textContent).toBe('Load latest and keep my changes');
+    expect(document.activeElement).toBe(start);
+
     await user.click(
-      within(saveBar()).getByRole('button', { name: 'Review and save' }),
+      within(saveBar()).getByRole('button', { name: 'Discard' }),
     );
-    await user.click(
-      await screen.findByRole('button', { name: 'Discard mine' }),
-    );
-    expect(
-      screen.getByRole('textbox', { name: 'Upstream total timeout' }),
-    ).toHaveProperty('value', '15');
     expect(
       screen.queryByRole('region', { name: 'Unsaved settings' }),
     ).toBeNull();
+    expect(row('timeouts.drain_secs').textContent).toContain('45 seconds');
+
+    await user.click(
+      await screen.findByRole('button', { name: /^Undo: 1 change/ }),
+    );
+    expect(saveBar().textContent).toMatch(/^1 change not saved yet/);
+    expect(currentDraft()?.value).toMatchObject({
+      timeouts: { upstream_total_secs: 1_200, drain_secs: 45 },
+    });
+  });
+
+  it('checks again when a value changed during the check', async () => {
+    const { user } = await openSettings();
+    await edit(user, 'Upstream total timeout', '20');
+    const first = Promise.withResolvers<Response>();
+    server.answers['POST /admin/v1/config/draft/validate'] = () =>
+      first.promise;
+    await user.click(
+      within(saveBar()).getByRole('button', { name: 'Review and save' }),
+    );
+    await screen.findByText('Checking the settings…');
+    await edit(user, 'Upstream total timeout', '25');
+    server.answers = {};
+    first.resolve(Response.json(report(8)));
+    const dialog = await screen.findByRole('dialog', { name: /^Review/ });
+    expect(dialog.textContent).toMatch(/to 25 minutes/);
+    expect(
+      within(dialog).getByRole('button', { name: 'Save 1 change' }),
+    ).toHaveProperty('disabled', false);
+    expect(
+      writes().filter(({ route }) => /validate$/.test(route)),
+    ).toHaveLength(2);
+  });
+
+  it('returns the keyboard to the bar, and to the title after a save', async () => {
+    const { user } = await openSettings();
+    await edit(user, 'Upstream total timeout', '20');
+    let dialog = await review(user);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Keep editing' }),
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        within(saveBar()).getByRole('button', { name: 'Review and save' }),
+      ),
+    );
+    dialog = await review(user);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Save 1 change' }),
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('heading', { level: 2, name: 'Network' }),
+      ),
+    );
+  });
+
+  it('says in the review that an override wins, in plain words', async () => {
+    server.editor.overrides = [
+      {
+        path: 'timeouts.upstream_total_secs',
+        source: 'env',
+        name: 'CC_LB_TOTAL',
+        sensitive: false,
+        effective_value: 5,
+      },
+    ];
+    server.answers['POST /admin/v1/config/draft/validate'] = () =>
+      Response.json({
+        ...report(8),
+        overrides: [
+          {
+            path: 'timeouts.upstream_total_secs',
+            code: 'active_override',
+            message: 'effective value is supplied by env CC_LB_TOTAL',
+            severity: 'warning',
+          },
+        ],
+      });
+    const { user } = await openSettings();
+    await edit(user, 'Upstream total timeout', '20');
+    const dialog = await review(user);
+    expect(dialog.textContent).toContain(
+      'No effect while set by the CC_LB_TOTAL variable',
+    );
+    expect(dialog.textContent).not.toContain('is supplied by');
+  });
+
+  it('does not list the settings of the database that is left', async () => {
+    const { user } = await openSettings('/settings?category=data');
+    await user.click(screen.getByRole('button', { name: 'Edit Database' }));
+    await choose(user, 'Database', 'PostgreSQL');
+    const dialog = await review(user);
+    expect(dialog.textContent).not.toContain('Database file');
+    expect(
+      within(dialog).getByRole('button', { name: 'Save 1 change' }),
+    ).toBeDefined();
   });
 
   it('takes the draft back on the server when it is discarded', async () => {
@@ -1010,6 +1225,128 @@ describe('sign-in changes', () => {
         route: 'POST /admin/v1/config/save',
         body: { confirm_self_lockout: true },
       }),
+    );
+  });
+
+  it('asks for the confirmation again in every review', async () => {
+    const { user } = await openSettings('/settings?category=identity');
+    await user.click(
+      screen.getByRole('button', { name: 'Edit sign-in provider primary' }),
+    );
+    await edit(user, 'primary, token variable', 'OTHER_TOKEN');
+    let dialog = await review(user);
+    await user.click(within(dialog).getByRole('checkbox'));
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Keep editing' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await edit(user, 'primary, token variable', 'WRONG_TOKEN');
+    dialog = await review(user);
+    expect(within(dialog).getByRole('checkbox')).toHaveProperty(
+      'checked',
+      false,
+    );
+    expect(
+      within(dialog).getByRole('button', {
+        name: 'Save and accept lockout risk',
+      }),
+    ).toHaveProperty('disabled', true);
+  });
+
+  it('checks a provider by the rules of the server', async () => {
+    const { user } = await openSettings('/settings?category=identity');
+    await user.click(
+      screen.getByRole('button', { name: 'Add sign-in provider' }),
+    );
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute('aria-label')).toBe(
+        'Provider 2, name',
+      ),
+    );
+    await user.paste('primary');
+    await choose(user, 'primary, type', 'Cloudflare Access');
+    const domain = screen.getByRole('textbox', {
+      name: 'primary, team domain',
+    });
+    await user.click(domain);
+    await user.paste('acme.cloudflareaccess.com');
+    const dialog = await review(user);
+    expect(dialog.textContent).toContain('Another provider has this name.');
+    expect(dialog.textContent).toContain(
+      'Enter https:// and the domain, without a path.',
+    );
+    expect(writes()).toEqual([]);
+  });
+
+  it('keeps the fields of the other type, and the default of an emptied one', async () => {
+    const { user } = await openSettings('/settings?category=identity');
+    await user.click(
+      screen.getByRole('button', { name: 'Edit sign-in provider primary' }),
+    );
+    await choose(user, 'primary, type', 'Cloudflare Access');
+    await choose(user, 'primary, type', 'Shared token');
+    const variable = screen.getByRole('textbox', {
+      name: 'primary, token variable',
+    });
+    expect(variable).toHaveProperty('value', 'CC_LB_ADMIN_TOKEN');
+    await user.clear(variable);
+    expect(variable).toHaveProperty('value', '');
+    expect(currentDraft()?.value).toMatchObject({
+      admin: { auth: { providers: [{ kind: 'static_token', id: 'primary' }] } },
+    });
+    expect(JSON.stringify(currentDraft()?.value)).not.toContain('token_env');
+  });
+
+  it('keeps the keyboard with a moved provider and off the page body', async () => {
+    server.setFile(
+      config({
+        'admin.auth.providers': ['first', 'second', 'third'].map((id) => ({
+          kind: 'static_token',
+          id,
+        })),
+      }),
+    );
+    restartFrom(server.editor);
+    const { user } = await openSettings('/settings?category=identity');
+    await user.click(
+      screen.getByRole('button', { name: 'Edit sign-in provider third' }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Move third up' }));
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute('aria-label')).toBe(
+        'Move third up',
+      ),
+    );
+    await user.click(screen.getByRole('button', { name: 'Remove third' }));
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute('aria-label')).toBe(
+        'Edit sign-in provider second',
+      ),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Undo changes to this list' }),
+    );
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('Add sign-in provider'),
+    );
+  });
+
+  it('takes an added provider away with Escape', async () => {
+    const { user } = await openSettings('/settings?category=identity');
+    await user.click(
+      screen.getByRole('button', { name: 'Add sign-in provider' }),
+    );
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute('aria-label')).toBe(
+        'Provider 2, name',
+      ),
+    );
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('region', { name: 'Unsaved settings' }),
+    ).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement?.textContent).toBe('Add sign-in provider'),
     );
   });
 
@@ -1109,6 +1446,20 @@ describe('secrets', () => {
     expect(
       JSON.stringify(localStorage) + JSON.stringify(sessionStorage),
     ).not.toContain('hunter2');
+  });
+
+  it('keeps a typed URL when its row is opened again and left with Escape', async () => {
+    const { user } = await openSettings('/settings?category=data');
+    await user.click(screen.getByRole('button', { name: 'Edit Database URL' }));
+    await user.click(screen.getByLabelText('New Database URL'));
+    await user.paste(NEW_URL);
+    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('button', { name: 'Edit Database URL' }));
+    await user.keyboard('{Escape}');
+    expect(row('storage.url').textContent).toContain(
+      'New URL typed, not shown',
+    );
+    expect(currentDraft()?.replacements['storage.url']).toBe(NEW_URL);
   });
 
   it('names a wrong database URL at its field without showing it', async () => {
@@ -1530,6 +1881,56 @@ describe('finding a setting', () => {
     );
   });
 
+  it('opens the first result with Enter', async () => {
+    const { user, router } = await openSettings();
+    await user.type(
+      screen.getByRole('combobox', { name: 'Search settings' }),
+      'log level{Enter}',
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        field: 'observability.tracing_level',
+      }),
+    );
+  });
+
+  it('closes the results with Escape, then clears a used query', async () => {
+    const { user, router } = await openSettings('/settings?q=timeout');
+    const search = screen.getByRole('combobox', { name: 'Search settings' });
+    await user.click(search);
+    await user.keyboard('{Escape}');
+    expect(search).toHaveProperty('value', 'timeout');
+    expect(screen.queryByRole('option')).toBeNull();
+    await user.keyboard('{Escape}');
+    expect(search).toHaveProperty('value', '');
+    await waitFor(() =>
+      expect(router.state.location.search).not.toHaveProperty('q', 'timeout'),
+    );
+  });
+
+  it('finds a setting whose place changed by its old link', async () => {
+    await openSettings(
+      '/settings?category=quota&field=subscription_quota.writer_flush_ms',
+    );
+    expect(
+      screen.getByRole('heading', { level: 2, name: 'Routing' }),
+    ).toBeDefined();
+  });
+
+  it('chooses a time zone by its city, and UTC', async () => {
+    const { user } = await openSettings('/settings?category=display');
+    const zone = screen.getByRole('combobox', { name: 'Time zone' });
+    for (const [typed, name, stored] of [
+      ['new york', 'America/New York', 'America/New_York'],
+      ['utc', 'UTC', 'UTC'],
+    ] as const) {
+      await user.clear(zone);
+      await user.type(zone, typed);
+      await user.click(await screen.findByRole('option', { name }));
+      expect(JSON.stringify(localStorage)).toContain(stored);
+    }
+  });
+
   it('says when nothing matches', async () => {
     const { user } = await openSettings();
     await user.type(
@@ -1564,6 +1965,23 @@ describe('failed reads', () => {
     await waitFor(() =>
       expect(row('listener.proxy_addr').textContent).toContain('0.0.0.0:8080'),
     );
+  });
+
+  it('says in search and in History that the settings are missing', async () => {
+    server.answers['GET /admin/v1/config/editor'] = () =>
+      refusal(500, 'internal', 'unreadable');
+    const { user } = await openSettings('/settings?category=history');
+    expect(screen.getByText('Could not load the settings')).toBeDefined();
+    await user.type(
+      screen.getByRole('combobox', { name: 'Search settings' }),
+      'proxy_addr',
+    );
+    expect(screen.queryByText('No settings match this search.')).toBeNull();
+    server.answers = {};
+    await user.click(
+      within(screen.getByRole('alert')).getByRole('button', { name: 'Retry' }),
+    );
+    expect(await screen.findByText('/etc/cc-lb/cc-lb.toml')).toBeDefined();
   });
 
   it('keeps an unreadable history apart from an empty one', async () => {
@@ -1672,6 +2090,77 @@ describe('provider credentials', () => {
     );
     expect(await screen.findByText('No reporting keys yet.')).toBeDefined();
     expect(writes().map(({ route }) => route)).toEqual([path]);
+  });
+
+  it('asks before another key replaces a half-filled form', async () => {
+    server.reportingKeys = [
+      {
+        organization_id: 'org-prod',
+        label: 'Production',
+        redacted_hint: '...4f2a',
+        status: 'configured',
+      },
+    ];
+    const { user } = await openSettings('/settings?category=credentials');
+    await user.click(screen.getByRole('button', { name: 'Add reporting key' }));
+    await user.click(screen.getByLabelText(/^Organization ID/));
+    await user.paste('org-new');
+    const replace = screen.getByRole('button', {
+      name: 'Replace the key of org-prod',
+    });
+    await user.click(replace);
+    await user.click(
+      await screen.findByRole('button', { name: 'Keep editing' }),
+    );
+    expect(screen.getByLabelText(/^Organization ID/)).toHaveProperty(
+      'value',
+      'org-new',
+    );
+    await user.click(replace);
+    await user.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText(/^Organization ID/)).toHaveProperty(
+        'value',
+        'org-prod',
+      ),
+    );
+  });
+
+  it('does not replace the key of a known organization by adding one', async () => {
+    server.reportingKeys = [
+      {
+        organization_id: 'org-prod',
+        label: 'Production',
+        redacted_hint: '...4f2a',
+        status: 'configured',
+      },
+    ];
+    const path = 'PUT /admin/v1/openai/organization-credentials/org-prod';
+    server.answers[path] = () => Response.json({});
+    const { user } = await openSettings('/settings?category=credentials');
+    await user.click(screen.getByRole('button', { name: 'Add reporting key' }));
+    await user.click(screen.getByLabelText(/^Organization ID/));
+    await user.paste('org-prod');
+    await user.click(screen.getByLabelText(/^Admin API key/));
+    await user.paste('sk-admin-1');
+    await user.click(screen.getByRole('button', { name: 'Save key' }));
+    expect(
+      screen.getByText('This organization already has a key'),
+    ).toBeDefined();
+    expect(writes()).toEqual([]);
+
+    await user.click(screen.getByRole('button', { name: 'Replace its key' }));
+    await user.click(screen.getByRole('button', { name: 'Replace key' }));
+    await waitFor(() =>
+      expect(writes()).toEqual([
+        {
+          route: path,
+          body: { administrator_key: 'sk-admin-1', label: 'Production' },
+        },
+      ]),
+    );
   });
 
   it('keeps a typed reporting key when saving it fails', async () => {

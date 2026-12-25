@@ -6,6 +6,7 @@ import { useNumbers } from '../../../lib/numbers';
 import { useUsage } from '../../../lib/queries';
 import { CheckboxInput } from '../../ui/NativeControls';
 import { Button, cx, INPUT_CLASS, Skeleton } from '../../ui/primitives';
+import { useHeldOrder } from '../useHeldOrder';
 import { isModelPattern, modelEntryCovers, plural } from './model';
 
 function countByModel(
@@ -59,18 +60,25 @@ export function ModelPicker({
 }) {
   const numbers = useNumbers();
   const [query, setQuery] = useState('');
-  // Entries keep their place while ticking; the first ones were saved before.
+  // Saved and typed entries lead. Ticking one that was seen moves nothing.
   const [listed, setListed] = useState<readonly string[]>(value);
-  const extra = value.filter((entry) => !listed.includes(entry));
+  const extra = value.filter(
+    (entry) =>
+      !listed.includes(entry) && !seen.own.has(entry) && !seen.pool.has(entry),
+  );
   const saved = extra.length > 0 ? [...listed, ...extra] : listed;
-  const suggestions = [...new Set([...seen.own.keys(), ...seen.pool.keys()])]
-    .filter((model) => !saved.includes(model))
-    .sort(
-      (a, b) =>
-        (seen.own.get(b) ?? 0) - (seen.own.get(a) ?? 0) ||
-        (seen.pool.get(b) ?? 0) - (seen.pool.get(a) ?? 0) ||
-        a.localeCompare(b),
-    );
+  const suggestions = useHeldOrder(
+    [...new Set([...seen.own.keys(), ...seen.pool.keys()])]
+      .filter((model) => !saved.includes(model))
+      .sort(
+        (a, b) =>
+          (seen.own.get(b) ?? 0) - (seen.own.get(a) ?? 0) ||
+          (seen.pool.get(b) ?? 0) - (seen.pool.get(a) ?? 0) ||
+          a.localeCompare(b),
+      ),
+    String,
+    !seen.pending,
+  );
   const known = [...saved, ...suggestions];
   const needle = query.trim().toLowerCase();
   const visible = needle
@@ -86,9 +94,23 @@ export function ModelPicker({
 
   const add = (models: readonly string[]) => {
     if (models.length === 0) return;
-    setListed([...saved, ...models.filter((model) => !saved.includes(model))]);
+    setListed([...saved, ...models.filter((model) => !known.includes(model))]);
     onChange([...value, ...models]);
     setQuery('');
+    inputRef.current?.focus();
+  };
+  // Enter ticks the one match; a word that only narrows the list is no model.
+  const enter = () => {
+    const wanted =
+      single === undefined ||
+      known.includes(single) ||
+      isModelPattern(single) ||
+      visible.length === 0
+        ? typed
+        : visible.length === 1
+          ? visible
+          : [];
+    add(wanted.filter((model) => !value.includes(model)));
   };
   const covered = (entry: string) =>
     [...new Set([...seen.own.keys(), ...seen.pool.keys()])].filter((model) =>
@@ -99,7 +121,7 @@ export function ModelPicker({
     if (isModelPattern(model)) {
       const count = covered(model);
       return count > 0
-        ? `pattern, matches ${plural(count, 'model')} seen`
+        ? `pattern, matches ${plural(numbers, count, 'model')} seen`
         : 'pattern, matches no model seen in 7 days';
     }
     const own = seen.own.get(model);
@@ -133,9 +155,9 @@ export function ModelPicker({
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
             if (event.key === 'Enter') {
-              // Enter adds what was typed; it must not save the form.
+              // It must not save the form.
               event.preventDefault();
-              if (offerAdd || (single && known.includes(single))) add(typed);
+              enter();
             } else if (event.key === 'Escape' && query !== '') {
               event.preventDefault();
               event.stopPropagation();
@@ -170,7 +192,8 @@ export function ModelPicker({
       ) : visible.length > 0 ? (
         <fieldset disabled={disabled} className="min-w-0">
           <legend className="sr-only">Models it may use</legend>
-          <ul className="-mx-1 max-h-72 overflow-y-auto px-1">
+          {/* Cuts a row in half, so that more below is not missed. */}
+          <ul className="-mx-1 max-h-[17.875rem] overflow-y-auto px-1 lg:max-h-76">
             {visible.map((model) => {
               const checked = value.includes(model);
               return (

@@ -548,6 +548,12 @@ for (const { name, url } of ROUTES.filter(({ name }) => name !== 'logs')) {
     const row = table.locator('[data-request-id="evt-review"]');
     await expect(row).toBeVisible();
     const count = await table.locator('[data-request-id]').count();
+    // Until the whole box is on screen the wheel moves the page.
+    await page
+      .locator('section')
+      .filter({ has: table })
+      .last()
+      .evaluate((box) => box.scrollIntoView({ block: 'end' }));
     await row.hover();
     const head = table.locator('thead');
     const before = (await head.boundingBox())!.y;

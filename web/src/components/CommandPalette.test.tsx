@@ -11,10 +11,12 @@ import {
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AUTH_REQUIRED_EVENT, type AuthSession } from '../lib/api';
+import { getAdminToken, setAdminToken } from '../lib/auth';
 import { AuthSessionProvider } from '../lib/authSession';
 import { UpstreamStatesProvider } from '../lib/hooks/useUpstreamStates';
 import { sessionWith } from '../lib/test-utils/sessionPolicy';
-import { fakeServer } from '../lib/test-utils/upstreamsPage';
+import { Answer, fakeServer } from '../lib/test-utils/upstreamsPage';
 import { CommandPalette } from './CommandPalette';
 
 const SCHEMA = JSON.parse(
@@ -62,18 +64,25 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-async function openPalette(initialQuery = '') {
+async function openPalette(
+  initialQuery = '',
+  {
+    session = { ...sessionWith([]), mode: 'off' as const },
+    onOpenChange = () => {},
+  }: { session?: AuthSession; onOpenChange?: (open: boolean) => void } = {},
+) {
   const root = createRootRoute({
     component: () => (
       <UpstreamStatesProvider>
         <CommandPalette
           open
           initialQuery={initialQuery}
-          onOpenChange={() => {}}
+          onOpenChange={onOpenChange}
         />
       </UpstreamStatesProvider>
     ),
@@ -93,10 +102,7 @@ async function openPalette(initialQuery = '') {
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <AuthSessionProvider
-        session={{ ...sessionWith([]), mode: 'off' }}
-        refreshSession={vi.fn()}
-      >
+      <AuthSessionProvider session={session} refreshSession={vi.fn()}>
         <RouterProvider router={router as never} />
       </AuthSessionProvider>
     </QueryClientProvider>,
@@ -113,7 +119,9 @@ describe('choosing a principal for an action', () => {
     async (text, search, hash) => {
       const user = userEvent.setup();
       const router = await openPalette(text);
-      const options = await screen.findAllByRole('option');
+      await screen.findByRole('option', { name: /ada/ });
+      await waitFor(() => expect(screen.queryByText(/^Loading/)).toBeNull());
+      const options = screen.getAllByRole('option');
       expect(options.map((option) => option.textContent)).toEqual([
         `${text}ada`,
         `${text}oldOff`,
@@ -181,4 +189,100 @@ describe('settings in the command palette', () => {
       );
     },
   );
+});
+
+describe('what the search can and cannot find', () => {
+  it('says that a list failed instead of finding nothing', async () => {
+    fakeServer({
+      replies: { principals: new Answer(500, { error: 'internal' }) },
+    });
+    await openPalette('ada.park');
+    expect(await screen.findByText('Could not load principals')).toBeDefined();
+    expect(screen.queryByText('No matches found.')).toBeNull();
+  });
+
+  it('puts the object with the pasted ID before the lookups in Logs', async () => {
+    const id = 'aa028165-d8b4-43e3-9a6b-5682f62d7903';
+    fakeServer({
+      replies: {
+        principals: {
+          principals: [
+            {
+              id,
+              name: 'ada',
+              kind: 'human',
+              enabled: true,
+              revision: 1,
+              allowed_models: [],
+              allowed_upstreams: [],
+              default_limits: [],
+            },
+          ],
+        },
+      },
+    });
+    const router = await openPalette(id);
+    await screen.findByRole('option', { name: /^ada/ });
+    await userEvent.setup().keyboard('{Enter}');
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ selectedId: id }),
+    );
+  });
+
+  it('offers no lookup in Logs to a role that cannot read them', async () => {
+    await openPalette('req_01abcDEF23', {
+      session: sessionWith(['principals:read']),
+    });
+    expect(await screen.findByText('No matches found.')).toBeDefined();
+  });
+
+  it.each([
+    ['view as', /View as a role/],
+    ['help', /Documentation/],
+  ])('finds something for %s', async (query, name) => {
+    await openPalette(query);
+    expect(await screen.findByRole('option', { name })).toBeDefined();
+  });
+
+  it('signs out of the shared token, and offers it to nobody else', async () => {
+    const required = vi.fn();
+    window.addEventListener(AUTH_REQUIRED_EVENT, required, { once: true });
+    setAdminToken('secret');
+    await openPalette('logout', {
+      session: { ...sessionWith([]), mode: 'off', kind: 'break_glass' },
+    });
+    await userEvent
+      .setup()
+      .click(await screen.findByRole('option', { name: 'Sign out' }));
+    expect(getAdminToken()).toBeNull();
+    expect(required).toHaveBeenCalledOnce();
+  });
+
+  it('is closed by Back, on the page it was opened over', async () => {
+    const onOpenChange = vi.fn();
+    const router = await openPalette('', { onOpenChange });
+    await waitFor(() => expect(router.history.length).toBe(2));
+    router.history.back();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(router.state.location.pathname).toBe('/');
+  });
+});
+
+describe('the shortcut', () => {
+  const press = (init: KeyboardEventInit) =>
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { ctrlKey: true, ...init }),
+    );
+
+  it('answers to its own keys only, on any keyboard layout', async () => {
+    const onOpenChange = vi.fn();
+    await openPalette('', { onOpenChange });
+    press({ key: 'K', code: 'KeyK', shiftKey: true });
+    press({ key: 'k', code: 'KeyK', altKey: true });
+    press({ key: 'k', code: 'KeyK', metaKey: true });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    press({ key: 'k', code: 'KeyK' });
+    press({ key: 'ㅏ', code: 'KeyK' });
+    expect(onOpenChange).toHaveBeenCalledTimes(2);
+  });
 });

@@ -1,9 +1,9 @@
 import { Link } from '@tanstack/react-router';
-import { ArrowUpRight } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { type FederationRule, isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { failureText } from '../../../lib/errors';
 import {
   type FederationExternalIdentity,
   type Principal,
@@ -14,6 +14,7 @@ import {
 } from '../../../lib/queries';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { DetailSection } from '../../ui/DetailPane';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { PermissionState } from '../../ui/PermissionState';
 import {
   Button,
@@ -22,7 +23,6 @@ import {
   Skeleton,
 } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
-import { saveErrorText } from './accessMutations';
 import { joinWords, windowWords } from './model';
 
 /** Who a rule lets in, in words: "Anyone at @example.com in design". */
@@ -55,6 +55,8 @@ export function SignInSection({ principal }: { principal: Principal }) {
   const issuers = useFederationIssuers();
   const identities = useFederationIdentities(principal.id);
   const unlink = useUnlinkFederationIdentity();
+  // `isPending` is published a render late; a second click must not send two.
+  const inFlight = useRef(false);
   const [target, setTarget] = useState<FederationExternalIdentity | null>(null);
   const [unlinkOpen, setUnlinkOpen] = useState(false);
 
@@ -86,11 +88,6 @@ export function SignInSection({ principal }: { principal: Principal }) {
       action={
         <Link to="/federation" className={SECTION_LINK_CLASS}>
           Manage in Federation
-          <ArrowUpRight
-            aria-hidden="true"
-            className="size-4"
-            strokeWidth={1.75}
-          />
         </Link>
       }
     >
@@ -99,18 +96,13 @@ export function SignInSection({ principal }: { principal: Principal }) {
       ) : (
         <>
           {failed.length > 0 ? (
-            <Notice
-              tone="danger"
-              title="Could not load sign-in details"
-              action={
-                <Button
-                  onClick={() =>
-                    void Promise.all(failed.map((query) => query.refetch()))
-                  }
-                >
-                  Retry
-                </Button>
+            <LoadFailure
+              what="sign-in details"
+              error={failed[0]?.error}
+              onRetry={() =>
+                Promise.all(failed.map((query) => query.refetch()))
               }
+              stale={!empty}
             />
           ) : null}
           {denied.length > 0 ? (
@@ -156,13 +148,16 @@ export function SignInSection({ principal }: { principal: Principal }) {
                                 identity.authority}
                             </span>
                             <span className="basis-full font-mono text-data wrap-anywhere">
-                              {identity.subject} · {identity.authority}
+                              {identity.email_snapshot
+                                ? `${identity.subject} · `
+                                : null}
+                              {identity.authority}
                             </span>
                           </div>
                         </div>
                         {canUnlink ? (
                           <Button
-                            variant="ghost"
+                            variant="danger"
                             className="lg:-mr-3"
                             aria-label={`Unlink ${nameOf(identity)}`}
                             onClick={() => {
@@ -195,9 +190,13 @@ export function SignInSection({ principal }: { principal: Principal }) {
                           className="border-b border-row py-2.5"
                         >
                           <div className="flex flex-wrap items-baseline gap-x-2 text-body">
-                            <span className="font-medium text-text wrap-anywhere">
+                            <Link
+                              to="/federation"
+                              search={{ selectedId: rule.issuer_id }}
+                              className="rounded-xs font-medium text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            >
                               {rule.name}
-                            </span>
+                            </Link>
                             {rule.enabled ? null : (
                               <span className="text-warn-text">Off</span>
                             )}
@@ -243,17 +242,23 @@ export function SignInSection({ principal }: { principal: Principal }) {
         }
         confirmLabel="Unlink identity"
         pending={unlink.isPending}
-        error={unlink.error ? saveErrorText(unlink.error) : undefined}
+        error={
+          unlink.error ? failureText('Not unlinked', unlink.error) : undefined
+        }
         onCancel={() => {
           unlink.reset();
           setUnlinkOpen(false);
         }}
         onConfirm={() => {
-          if (!target) return;
+          if (!target || inFlight.current) return;
+          inFlight.current = true;
           unlink.mutate(target.id, {
             onSuccess: () => {
               toast.success(`${nameOf(target)} unlinked`);
               setUnlinkOpen(false);
+            },
+            onSettled: () => {
+              inFlight.current = false;
             },
           });
         }}

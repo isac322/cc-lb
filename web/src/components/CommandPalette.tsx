@@ -20,10 +20,14 @@ import {
   DialogTitle,
 } from '@ui-sdk/react/dialog';
 import {
+  ArrowUpRight,
   ChartNoAxesColumn,
   CircleAlert,
+  Eye,
   KeyRound,
+  LoaderCircle,
   Lock,
+  LogOut,
   type LucideIcon,
   Monitor,
   Moon,
@@ -45,7 +49,7 @@ import {
 } from 'react';
 import { useDesignNavigation, usePageAccess } from '../designs/registry';
 import type { NavGroup } from '../designs/types';
-import type { ConfigEditorResponse } from '../lib/api';
+import { type ConfigEditorResponse, isPermissionDenied } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import {
   couponInventoryForUpstream,
@@ -61,13 +65,19 @@ import {
   usePrincipals,
   useUpstreams,
 } from '../lib/queries';
+import { RBAC } from '../lib/rbac';
 import { PRINCIPAL_ROUTER_ANCHOR } from '../lib/requestErrorCodes';
 import { type Theme, useTheme } from '../lib/theme';
+import { useOverlayHistory } from './kit/useOverlayHistory';
+import { DOCS_LINKS } from './layout/glossary';
 import { IDENTITY_PROVIDER_NAMES } from './layout/navItems';
 import { PAGE_TITLE_SELECTOR } from './layout/pageTitle';
+import { isModShortcut } from './layout/shortcuts';
+import { useSignOut } from './layout/signOut';
 import type { SettingIndexEntry } from './settings-config/settingRows';
 import { ProviderLogo } from './ui/ProviderLogo';
 import { cx } from './ui/primitives';
+import { useStrayPress } from './ui/strayPress';
 import { UpstreamPlanCaption } from './upstreams/UpstreamPlanCaption';
 
 interface PaletteTarget {
@@ -91,6 +101,10 @@ type PaletteItem = CommandDataItem & {
   names?: readonly string[];
   /** Made from the query itself, so it always matches. */
   fromQuery?: boolean;
+  /** Its ID, which puts it first when pasted whole. */
+  id?: string;
+  /** Says that a list is incomplete, so no search hides it. */
+  gap?: boolean;
 } & (
     | { target: PaletteTarget }
     | { run: () => void }
@@ -125,6 +139,25 @@ function glyph(Icon: LucideIcon) {
   );
 }
 
+/** The row that stands for a list that has not been read, if it has not. */
+function listGap(
+  what: string,
+  query: { data: unknown; isLoading: boolean; error: unknown },
+): PaletteItem[] | null {
+  if (query.data) return null;
+  const failed = query.error != null && !isPermissionDenied(query.error);
+  if (!query.isLoading && !failed) return null;
+  return [
+    {
+      value: `gap:${what}`,
+      label: failed ? `Could not load ${what}` : `Loading ${what}…`,
+      icon: glyph(failed ? CircleAlert : LoaderCircle),
+      gap: true,
+      disabled: true,
+    },
+  ];
+}
+
 /** Lifts pages, objects and actions above any `minor` entry. */
 const MAJOR = 2;
 
@@ -134,6 +167,9 @@ const MAJOR = 2;
  * the entry.
  */
 function matchScore(item: PaletteItem, query: string): number {
+  if (item.gap) return Number.MIN_VALUE;
+  if (item.id !== undefined && item.id.toLowerCase() === query.toLowerCase())
+    return MAJOR + 4;
   if (item.fromQuery) return MAJOR + 3;
   const label = item.label.toLowerCase();
   const names = (item.names ?? []).join(' ').toLowerCase();
@@ -247,10 +283,12 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   // Leaving for a page puts focus on its title instead of the old trigger.
   const [leaving, setLeaving] = useState(false);
+  const isStray = useStrayPress(open);
+  useOverlayHistory(open, () => onOpenChange(false));
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if (isModShortcut(e, 'K')) {
         e.preventDefault();
         onOpenChange(!open);
       }
@@ -264,7 +302,13 @@ export function CommandPalette({
   }, [open]);
 
   return (
-    <Dialog onOpenChange={onOpenChange} open={open}>
+    <Dialog
+      onOpenChange={(next, details) => {
+        if (!next && isStray(details)) return details.cancel();
+        onOpenChange(next);
+      }}
+      open={open}
+    >
       <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop" />
       {/* Phones: a full-screen sheet (input on top, results to the bottom
           edge) so the keyboard never hides the list under a floating card.
@@ -303,6 +347,7 @@ function PaletteBody({
   const { groups, providers } = useDesignNavigation();
   const accessOf = usePageAccess();
   const { theme, setTheme } = useTheme();
+  const signOut = useSignOut();
   const [command] = useState(createCommandController);
   const [query, setQuery] = useState(initialQuery);
   const text = query.trim();
@@ -338,31 +383,32 @@ function PaletteBody({
       })
     : [];
 
-  const lookups: PaletteItem[] = ID_PATTERN.test(text)
-    ? [
-        {
-          value: `lookup:request:${text}`,
-          label: `Open request ${text}`,
-          icon: glyph(Search),
-          fromQuery: true,
-          target: logsLink({ request: text }),
-        },
-        {
-          value: `lookup:session:${text}`,
-          label: `Show session ${text}`,
-          icon: glyph(Search),
-          fromQuery: true,
-          target: logsLink({ session: text }),
-        },
-        {
-          value: `lookup:thread:${text}`,
-          label: `Show thread ${text}`,
-          icon: glyph(Search),
-          fromQuery: true,
-          target: logsLink({ thread: text }),
-        },
-      ]
-    : [];
+  const lookups: PaletteItem[] =
+    mayReadLogs && ID_PATTERN.test(text)
+      ? [
+          {
+            value: `lookup:request:${text}`,
+            label: `Open request ${text}`,
+            icon: glyph(Search),
+            fromQuery: true,
+            target: logsLink({ request: text }),
+          },
+          {
+            value: `lookup:session:${text}`,
+            label: `Show session ${text}`,
+            icon: glyph(Search),
+            fromQuery: true,
+            target: logsLink({ session: text }),
+          },
+          {
+            value: `lookup:thread:${text}`,
+            label: `Show thread ${text}`,
+            icon: glyph(Search),
+            fromQuery: true,
+            target: logsLink({ thread: text }),
+          },
+        ]
+      : [];
 
   const fixes: PaletteItem[] = needsAction.flatMap(({ upstream, faults }) => {
     const fault = faults.find(({ action }) => action !== null);
@@ -520,6 +566,38 @@ function PaletteBody({
           },
         ]
       : []),
+    ...(can(RBAC.rolesRead)
+      ? [
+          {
+            value: 'action:view-as',
+            label: 'View as a role',
+            synonyms: ['preview test permissions rbac'],
+            icon: glyph(Eye),
+            target: { to: '/access', search: { tab: 'roles' } },
+          },
+        ]
+      : []),
+    ...DOCS_LINKS.map(({ label, href }) => ({
+      value: `docs:${href}`,
+      label,
+      description: 'Opens in a new tab',
+      synonyms: ['help docs documentation guide manual support'],
+      icon: glyph(ArrowUpRight),
+      run: () => {
+        window.open(href, '_blank', 'noopener,noreferrer');
+      },
+    })),
+    ...(signOut
+      ? [
+          {
+            value: 'action:sign-out',
+            label: 'Sign out',
+            synonyms: ['log out logout leave account token'],
+            icon: glyph(LogOut),
+            run: signOut,
+          },
+        ]
+      : []),
     ...THEMES.map(({ theme: id, label, Icon }) => ({
       value: `theme:${id}`,
       label,
@@ -646,78 +724,72 @@ function PaletteBody({
     group('Actions', actions),
     group(
       'Upstreams',
-      upstreams.isLoading
-        ? [
-            {
-              value: 'upstream:loading',
-              label: 'Loading upstreams…',
-              icon: glyph(Server),
-              disabled: true,
-            },
-          ]
-        : upstreamList.map((upstream) => {
-            const provider = providerOf(upstream.kind);
-            const fault = byId.get(upstream.id)?.faults[0];
-            return {
-              value: `upstream:${upstream.id}`,
-              label: upstream.name,
-              description: fault ? (
-                fault.cause
-              ) : (
-                <>
-                  <UpstreamPlanCaption
-                    upstream={upstream}
-                    mayReadAccount={mayReadAccount}
-                    showCredentialIcon={false}
-                  />
-                  {upstream.enabled ? null : ', off'}
-                </>
-              ),
-              synonyms: [
-                'upstream',
-                PROVIDER_LABELS[provider],
-                upstream.credential_mode === 'wif' ? 'wif' : '',
-                upstream.wif_config?.identity_id ?? '',
-                upstream.vertex?.project_id ?? '',
-                upstream.id,
-              ],
-              icon: <ProviderLogo provider={provider} size={16} />,
-              target: {
-                to: '/upstreams',
-                search: {
-                  selectedId: upstream.id,
-                  view: fault?.action?.search.view,
-                },
+      listGap('upstreams', upstreams) ??
+        upstreamList.map((upstream) => {
+          const provider = providerOf(upstream.kind);
+          const fault = byId.get(upstream.id)?.faults[0];
+          return {
+            value: `upstream:${upstream.id}`,
+            id: upstream.id,
+            label: upstream.name,
+            description: fault ? (
+              fault.cause
+            ) : (
+              <>
+                <UpstreamPlanCaption
+                  upstream={upstream}
+                  mayReadAccount={mayReadAccount}
+                  showCredentialIcon={false}
+                />
+                {upstream.enabled ? null : ', off'}
+              </>
+            ),
+            synonyms: [
+              'upstream',
+              PROVIDER_LABELS[provider],
+              upstream.credential_mode === 'wif' ? 'wif' : '',
+              upstream.wif_config?.identity_id ?? '',
+              upstream.vertex?.project_id ?? '',
+              upstream.id,
+            ],
+            icon: <ProviderLogo provider={provider} size={16} />,
+            target: {
+              to: '/upstreams',
+              search: {
+                selectedId: upstream.id,
+                view: fault?.action?.search.view,
               },
-            };
-          }),
+            },
+          };
+        }),
     ),
     group(
       'Principals',
-      principals.isLoading
-        ? [
-            {
-              value: 'principal:loading',
-              label: 'Loading principals…',
-              icon: glyph(Users),
-              disabled: true,
-            },
-          ]
-        : principalList.map((principal) => ({
-            value: `principal:${principal.id}`,
-            label: principal.name,
-            description: `${PRINCIPAL_KIND[principal.kind]}${principal.enabled ? '' : ', off'}`,
-            synonyms: ['principal', principal.id],
-            icon: glyph(Users),
-            target: {
-              to: '/principals',
-              search: { selectedId: principal.id },
-            },
-          })),
+      listGap('principals', principals) ??
+        principalList.map((principal) => ({
+          value: `principal:${principal.id}`,
+          id: principal.id,
+          label: principal.name,
+          description: `${PRINCIPAL_KIND[principal.kind]}${principal.enabled ? '' : ', off'}`,
+          synonyms: ['principal', principal.id],
+          icon: glyph(Users),
+          target: {
+            to: '/principals',
+            search: { selectedId: principal.id },
+          },
+        })),
     ),
     group('For one upstream or principal', objectActions),
     group('Settings', settingsItems),
   ].filter(({ items: entries }) => entries.length > 0);
+
+  // Its list can arrive after a lookup was highlighted already.
+  const exact = [...byValue.values()].find(
+    ({ id }) => id !== undefined && id.toLowerCase() === text.toLowerCase(),
+  )?.value;
+  useEffect(() => {
+    if (exact !== undefined) command.setValue(exact);
+  }, [exact, command]);
 
   const filter: ListFilter = (option, search) => {
     const item = byValue.get(option.value);

@@ -8,6 +8,7 @@ import {
   RouterProvider,
 } from '@tanstack/react-router';
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -375,6 +376,8 @@ async function openPage(
     user: createSdkUser(),
     search: () => router.state.location.search as Record<string, unknown>,
     path: () => router.state.location.pathname,
+    back: () => act(() => router.history.back()),
+    position: () => router.history.location.state.__TSR_index,
   };
 }
 
@@ -385,7 +388,7 @@ const tab = () => screen.getByRole('tab', { selected: true }).textContent;
 const row = (name: string) =>
   within(
     screen.getByRole('complementary', { name: 'Principals list' }),
-  ).getByRole('button', { name: new RegExp(`^${name}`) });
+  ).getByRole('link', { name: new RegExp(`^${name}`) });
 const rowNames = () =>
   [...document.querySelectorAll('[data-entity-id]')].map((item) =>
     item.getAttribute('data-entity-id'),
@@ -460,6 +463,35 @@ describe('list and address', () => {
     await shown('cy');
     expect(tab()).toBe('Policy');
     expect(search()).toMatchObject({ selectedId: 'p-cy', view: 'policy' });
+  });
+
+  test('Back returns to the tab before', async () => {
+    server.state.principals = three();
+    const { user, back } = await openPage('/principals?selectedId=p-ada');
+    await shown('ada');
+    await user.click(screen.getByRole('tab', { name: /^Policy/ }));
+    await waitFor(() => expect(tab()).toBe('Policy'));
+    back();
+    await waitFor(() => expect(tab()).toBe('Cost and keepalive'));
+  });
+
+  test('Back closes an open drawer and stays with the principal', async () => {
+    server.state.principals = three();
+    const { user, back, search, position } = await openPage(
+      '/principals?selectedId=p-ben&view=routing',
+    );
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Open how it picks an upstream',
+      }),
+    );
+    await screen.findByRole('dialog', { name: 'Routing' });
+    await waitFor(() => expect(position()).toBe(1));
+    back();
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Routing' })).toBeNull(),
+    );
+    expect(search()).toMatchObject({ selectedId: 'p-ben', view: 'routing' });
   });
 
   test('a failed read offers a retry that brings the list back', async () => {
@@ -1101,11 +1133,16 @@ describe('policy', () => {
   test('a cap needs an amount, and 0 is asked about', async () => {
     const { user } = await open();
     await user.click(await edit('Edit caps'));
-    await user.click(save());
-    expect(await screen.findByText('Enter a number')).toBeDefined();
     const amount = screen.getByLabelText<HTMLInputElement>('At most');
     expect(document.activeElement).toBe(amount);
+    expect((save() as HTMLButtonElement).disabled).toBe(true);
+    const period = screen.getByRole('spinbutton', { name: /^Every/ });
+    await user.type(period, '0');
+    await user.click(save());
+    expect(await screen.findByText('Enter a number')).toBeDefined();
+    await waitFor(() => expect(document.activeElement).toBe(amount));
     expect(server.writes()).toEqual([]);
+    await user.type(period, '{Backspace}');
 
     await user.type(amount, '0');
     await user.click(save());
@@ -1132,6 +1169,113 @@ describe('policy', () => {
         },
       ]),
     );
+  });
+
+  test('a cap without its period is not saved', async () => {
+    const { user } = await open({
+      default_limits: [
+        { kind: 'cost_usd', window_secs: DAY, cap_micros: 100e6 },
+      ],
+    });
+    await user.click(await edit('Edit caps'));
+    const period = screen.getByRole('spinbutton', { name: /^Every/ });
+    await user.clear(period);
+    await user.keyboard('{Enter}');
+    expect(await screen.findAllByText('Enter a number')).not.toEqual([]);
+    await waitFor(() => expect(document.activeElement).toBe(period));
+    expect(server.writes()).toEqual([]);
+  });
+
+  test('two caps of one kind and period are refused', async () => {
+    const { user } = await open({
+      default_limits: [{ kind: 'requests', window_secs: 60, cap_micros: 10 }],
+    });
+    await user.click(await edit('Edit caps'));
+    await user.click(screen.getByRole('button', { name: 'Add cap' }));
+    await user.keyboard('20');
+    expect(await screen.findByText('Same as cap 1')).toBeDefined();
+    await user.click(save());
+    expect(server.writes()).toEqual([]);
+    const [remove] = screen.getAllByRole('button', {
+      name: 'Remove the requests cap',
+    });
+    await user.click(remove as HTMLElement);
+    expect(document.activeElement).toBe(screen.getByLabelText('At most'));
+    await user.click(save());
+    await waitFor(() =>
+      expect(server.writes()).toMatchObject([
+        { body: { default_limits: [{ cap_micros: 20 }] } },
+      ]),
+    );
+  });
+
+  describe('model list', () => {
+    const openModels = async () => {
+      server.state.usage.model = {
+        'claude-opus-5': [bucketOf({ request_count: 30 })],
+        'claude-haiku-5': [bucketOf({ request_count: 20 })],
+        'gpt-6': [bucketOf({ request_count: 10 })],
+      };
+      const { user } = await open();
+      await user.click(await edit(MODELS));
+      await user.click(screen.getByRole('radio', { name: /^Only selected/ }));
+      await screen.findByRole('checkbox', { name: /^gpt-6/ });
+      return user;
+    };
+    const boxes = () =>
+      screen
+        .getAllByRole<HTMLInputElement>('checkbox')
+        .map((box) => box.closest('label')?.textContent?.split(/\d+ req/)[0]);
+    const ticked = () =>
+      screen
+        .getAllByRole<HTMLInputElement>('checkbox')
+        .filter((box) => box.checked).length;
+
+    test('ticking a model moves no row', async () => {
+      const user = await openModels();
+      const before = boxes();
+      await user.click(screen.getByRole('checkbox', { name: /^gpt-6/ }));
+      expect(boxes()).toEqual(before);
+    });
+
+    test('Enter ticks the one match and never adds a search word', async () => {
+      const user = await openModels();
+      const input = screen.getByRole<HTMLInputElement>('textbox', {
+        name: 'Search or add a model',
+      });
+      await user.type(input, 'claude{Enter}');
+      expect(ticked()).toBe(0);
+      expect(input.value).toBe('claude');
+      await user.clear(input);
+      await user.type(input, 'opus{Enter}');
+      expect(
+        screen.getByRole('checkbox', { name: /^claude-opus-5/, checked: true }),
+      ).toBeDefined();
+      expect(boxes()).toHaveLength(3);
+    });
+  });
+
+  test('Cancel drops the edits without asking', async () => {
+    const { user } = await open();
+    await user.click(await edit('Edit caps'));
+    await user.type(screen.getByLabelText('At most'), '5');
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.queryByLabelText('At most')).toBeNull();
+  });
+
+  test('a long list of upstreams can be searched', async () => {
+    server.state.upstreams = Array.from({ length: 8 }, (_, index) =>
+      upstreamOf({ id: `up-${index}`, name: `pool-${index}` }),
+    );
+    const { user } = await open();
+    await user.click(await edit(UPSTREAMS));
+    await user.click(screen.getByRole('radio', { name: /^Only selected/ }));
+    await user.type(
+      await screen.findByRole('searchbox', { name: 'Search upstreams' }),
+      'pool-7',
+    );
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1);
   });
 
   test('a cap being edited shows what is already used, and when it is used up', async () => {
@@ -1492,9 +1636,11 @@ describe('turn off and delete', () => {
     expect(server.writes()).toEqual([]);
 
     const confirm = within(dialog).getByRole('button', { name: 'Delete ada' });
-    await user.click(confirm);
+    // Two clicks before React has shown the first one.
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
     await waitFor(() =>
-      expect((confirm as HTMLButtonElement).disabled).toBe(true),
+      expect(confirm.getAttribute('aria-disabled')).toBe('true'),
     );
     await user.click(confirm);
     await user.keyboard('{Escape}');
@@ -1504,10 +1650,31 @@ describe('turn off and delete', () => {
 
     server.state.principals = server.state.principals.slice(1);
     answer.release(json({}));
-    await shown('ben');
+    const next = await shown('ben');
     expect(server.writes()).toMatchObject([
       { method: 'DELETE', path: '/admin/v1/principals/p-ada', ifMatch: 7 },
     ]);
+    await waitFor(() => expect(document.activeElement).toBe(next));
+  });
+
+  test('the opposite change replaces the older Undo', async () => {
+    const { user } = await openPage();
+    await shown('ada');
+    await user.click(power());
+    await user.click(
+      await screen.findByRole('button', { name: 'Turn off ada' }),
+    );
+    await screen.findByRole('button', { name: 'Undo: ada is off' });
+    await waitFor(() =>
+      expect((power() as HTMLInputElement).disabled).toBe(false),
+    );
+    await user.click(power());
+    await screen.findByRole('button', { name: 'Undo: ada is on' });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Undo: ada is off' }),
+      ).toBeNull(),
+    );
   });
 
   test('delete says when the federation rules could not be checked', async () => {
@@ -1538,10 +1705,10 @@ describe('turn off and delete', () => {
       within(dialog).getByRole('button', { name: 'Delete ada' }),
     );
     expect(
-      await within(dialog).findByText('Storage is not available'),
+      await within(dialog).findByText('Not deleted. Storage is not available'),
     ).toBeDefined();
     // Said once, where it happened.
-    expect(screen.getAllByText('Storage is not available')).toHaveLength(1);
+    expect(screen.getAllByText(/Storage is not available/)).toHaveLength(1);
   });
 });
 
@@ -1604,6 +1771,10 @@ describe('proxy keys', () => {
     });
     expect(within(dialog).getByText('sk-cclb-shown-once')).toBeDefined();
     await user.keyboard('{Escape}');
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Leave without the key?',
+    });
+    await user.click(within(question).getByRole('button', { name: 'Stay' }));
     expect(screen.getByText('sk-cclb-shown-once')).toBeDefined();
 
     // The text for someone else never carries the key.
@@ -1686,6 +1857,40 @@ describe('proxy keys', () => {
       '/admin/v1/principals/p-ada/keys/key-1/revoke',
       '/admin/v1/principals/p-ada/keys/key-2/revoke',
     ]);
+  });
+
+  test('while selecting, a row ticks and Escape leaves', async () => {
+    server.state.keys = KEY_ROWS();
+    const { user } = await openPage(KEYS);
+    await user.click(await screen.findByRole('button', { name: 'Select' }));
+    expect(document.activeElement).toBe(
+      screen.getByRole('checkbox', { name: 'Select all active keys' }),
+    );
+    const box = screen.getByRole<HTMLInputElement>('checkbox', {
+      name: /^Select CI/,
+    });
+    await user.click(screen.getByText('CI'));
+    expect(box.checked).toBe(true);
+    await user.click(box);
+    expect(box.checked).toBe(false);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Select' }),
+    );
+  });
+
+  test('a typed label is not lost by Escape', async () => {
+    const { user } = await openPage(KEYS);
+    await issue(user);
+    await user.keyboard('{Escape}');
+    const question = await screen.findByRole('alertdialog', {
+      name: 'Discard unsaved changes?',
+    });
+    await user.click(
+      within(question).getByRole('button', { name: 'Keep editing' }),
+    );
+    expect(screen.getByDisplayValue('ci')).toBeDefined();
   });
 
   test('keeps the keys that could not be revoked, for another try', async () => {
@@ -1867,8 +2072,30 @@ describe('add principal', () => {
     await user.click(
       within(dialog).getByRole('button', { name: 'Add principal' }),
     );
-    expect(await within(dialog).findByRole('alert')).toBeDefined();
+    expect(await within(dialog).findByText('This name is taken')).toBeDefined();
     expect((name as HTMLInputElement).value).toBe('ada');
+    expect(name.getAttribute('aria-invalid')).toBe('true');
+    await waitFor(() => expect(document.activeElement).toBe(name));
+    await user.type(name, '2');
+    expect(within(dialog).queryByText('This name is taken')).toBeNull();
+  });
+
+  test('a new principal is listed even when a filter would hide it', async () => {
+    const { user, search } = await openPage(
+      '/principals?kind=human&action=new',
+    );
+    const dialog = await screen.findByRole('dialog', { name: 'Add principal' });
+    await user.type(
+      within(dialog).getByRole('textbox', { name: /^Name/ }),
+      'bot',
+    );
+    await user.click(within(dialog).getByRole('radio', { name: 'Service' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Add principal' }),
+    );
+    await shown('bot');
+    expect(search().kind ?? 'all').toBe('all');
+    expect(row('bot').getAttribute('aria-current')).toBe('true');
   });
 
   test('typed values are not thrown away by Escape', async () => {

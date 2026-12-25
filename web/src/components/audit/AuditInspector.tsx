@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react';
 import { type AuditEntry, eventTime, REMEDIATION_CODES } from '../../lib/api';
 import { useNumbers } from '../../lib/numbers';
+import { useCopyButton } from '../../lib/useCopyButton';
 import { CodeBlock, CopyField } from '../kit/CopyField';
-import { InspectorGroup } from '../kit/Inspector';
+import { InspectorGroup, InspectorSteps } from '../kit/Inspector';
 import { Button, cx } from '../ui/primitives';
 import { apiKeyRemediationMessage } from '../upstreams/connect/apiKeyCopy';
 import { AuditSentence, TargetLink } from './AuditSentence';
@@ -243,6 +244,20 @@ function sameTarget(a: AuditTarget, b: AuditTarget): boolean {
   return a.kind === b.kind && a.id !== null && a.id === b.id;
 }
 
+/** The search that finds an entry again; the list shows changes by default. */
+export function entrySearch(row: AuditRow) {
+  return {
+    entry: row.key,
+    type: row.entry.category === 'write' ? undefined : ('all' as const),
+  };
+}
+
+function entryUrl(row: AuditRow): string {
+  const { entry, type } = entrySearch(row);
+  const query = new URLSearchParams({ entry, ...(type && { type }) });
+  return `${window.location.origin}/audit?${query}`;
+}
+
 /** Everything one entry records, with the raw entry one click away. */
 export function AuditInspectorContent({
   row,
@@ -251,6 +266,8 @@ export function AuditInspectorContent({
   onSelect,
   onFilterTarget,
   onFilterActor,
+  onStep,
+  canStep,
 }: {
   row: AuditRow;
   /** The loaded entries, newest first: the history is taken from these. */
@@ -260,7 +277,10 @@ export function AuditInspectorContent({
   /** Left out for a target that the page already filters by. */
   onFilterTarget?: (target: AuditTarget) => void;
   onFilterActor?: () => void;
+  onStep: (direction: 1 | -1) => void;
+  canStep: { previous: boolean; next: boolean };
 }) {
+  const { copied, copy } = useCopyButton();
   const { clockTime, dayLabel, ago } = useNumbers();
   const { entry, parsed, targets } = row;
   const recorded = useRecordedDetails(row, maps);
@@ -321,6 +341,12 @@ export function AuditInspectorContent({
 
   return (
     <div className="flex flex-col gap-4 text-body">
+      <div className="flex items-center gap-1">
+        <Button onClick={() => void copy(entryUrl(row), 'Link')}>
+          {copied ? 'Copied' : 'Copy link'}
+        </Button>
+        <InspectorSteps noun="entry" onStep={onStep} canStep={canStep} />
+      </div>
       <dl>
         <Row label="When">
           {seconds === null ? (

@@ -1,5 +1,4 @@
 import { Link } from '@tanstack/react-router';
-import { ChevronRight } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { cx } from '../ui/primitives';
 import {
@@ -50,11 +49,6 @@ function PlaceLink({
             <span className="@2xl:sr-only"> unsaved</span>
           </span>
         ) : null}
-        <ChevronRight
-          aria-hidden="true"
-          strokeWidth={1.75}
-          className="size-4 shrink-0 text-text-faint @2xl:hidden"
-        />
       </Link>
     </li>
   );

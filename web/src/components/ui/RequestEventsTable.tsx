@@ -1,6 +1,7 @@
+import type { LinkProps } from '@tanstack/react-router';
 import { ArrowUp, ListFilter } from 'lucide-react';
 import type React from 'react';
-import { Fragment, memo, useCallback, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useMemo, useRef } from 'react';
 import { eventTime } from '../../lib/api';
 import {
   displayedSession,
@@ -11,6 +12,7 @@ import type { ProviderFamily } from '../../lib/providers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { serviceTierBadgeText } from '../../lib/reasoningTier';
 import { useUpstreamType } from '../../lib/upstreamType';
+import { scrollParentOf } from '../kit/scrollParent';
 import { useElementWidth } from '../kit/useElementWidth';
 import { CostCell, costSegments, knownCost } from './CostCell';
 import { HelpIcon } from './HelpIcon';
@@ -47,9 +49,11 @@ import {
   TableHead,
   TableHeadCell,
   TableRow,
+  TableRowLink,
 } from './Table';
 import { TokenCell, tokenSegments } from './TokenCell';
 import { USAGE_CATEGORIES } from './usage/sliceColors';
+import { isRequest, useOpenRequest, useRequestInUrl } from './useOpenRequest';
 
 export { providerForEvent } from './requestResult';
 
@@ -107,7 +111,8 @@ const LINE: Widths = {
   time: [4, 5.25],
   principal: [6.375, 13],
   upstream: [10.3125, 16.5],
-  session: [5.625, 7.5],
+  // The ID, and beside it room for the filter button.
+  session: [7.125, 8],
   model: [10.5625, 15.5],
   // "Sign-in rejected 401", the longest a row says.
   result: [8.25, 10],
@@ -194,7 +199,8 @@ export interface RequestEventsTableProps {
   onFilter?: OnRequestFilter;
   /**
    * The open request when the page places the inspector itself. Without
-   * `onSelect` the table keeps the selection and brings its own inspector.
+   * `onSelect` the table brings its own inspector and keeps the open request
+   * in the URL, so Back closes it.
    */
   selectedId?: string | null;
   onSelect?: (id: string | null) => void;
@@ -291,6 +297,9 @@ function FilterButton({
   );
 }
 
+/** A hovered name is cut shorter instead of running under its filter button. */
+const FILTER_ROOM = '[@media(hover:hover)]:group-hover/cell:pr-6';
+
 interface RequestEventRowProps {
   event: RequestEventWithPhase;
   eventKey: string;
@@ -383,6 +392,7 @@ const RequestEventRow = memo(function RequestEventRow({
             ? 'block truncate leading-10'
             : // Two lines still fit the fixed height of a two-line row.
               'line-clamp-2 leading-4 [overflow-wrap:anywhere]',
+          onFilter && layout !== 'card' && FILTER_ROOM,
         )}
       >
         {upstreamText}
@@ -407,7 +417,7 @@ const RequestEventRow = memo(function RequestEventRow({
     <span
       className={cx(
         'flex min-w-0 items-baseline gap-2',
-        layout === 'card' && 'justify-end',
+        layout === 'card' ? 'justify-end' : onFilter && FILTER_ROOM,
       )}
     >
       {showProviderLogo && provider != null ? (
@@ -439,6 +449,7 @@ const RequestEventRow = memo(function RequestEventRow({
 
   const rowProps = {
     selected,
+    link: { to: '/logs', search: { request: eventKey } } as LinkProps,
     onOpen: () => onOpen(eventKey),
     'data-request-id': eventKey,
   };
@@ -450,7 +461,7 @@ const RequestEventRow = memo(function RequestEventRow({
         {...rowProps}
         className={cx(
           ROW_FOCUS,
-          'gate-card block h-auto! scroll-my-24 py-2.5',
+          'gate-card block h-auto! scroll-my-24! py-2.5',
           flash && 'flash-in',
         )}
       >
@@ -517,7 +528,7 @@ const RequestEventRow = memo(function RequestEventRow({
             </span>
           ) : null}
           <span className="mt-1 flex flex-wrap items-baseline gap-x-3 text-caption text-text-faint">
-            <span className="tabular-nums">{time}</span>
+            <TableRowLink className="tabular-nums">{time}</TableRowLink>
             <span className="flex w-20">{session}</span>
             <span className="ml-auto tabular-nums">
               {n.latency(tookMs(event))}
@@ -537,12 +548,15 @@ const RequestEventRow = memo(function RequestEventRow({
           date ? 'leading-4' : 'whitespace-nowrap',
         )}
       >
-        {time}
+        <TableRowLink>{time}</TableRowLink>
       </TableCell>
     ),
     principal: () => (
       <TableCell key="principal" className="group/cell relative font-medium">
-        <span className="block truncate" title={principalName ?? undefined}>
+        <span
+          className={cx('block truncate', onFilter && FILTER_ROOM)}
+          title={principalName ?? undefined}
+        >
           {principalText}
         </span>
         <FilterButton
@@ -568,7 +582,10 @@ const RequestEventRow = memo(function RequestEventRow({
       <TableCell key="route">
         {showPrincipal ? (
           <span className="group/cell relative block font-medium">
-            <span className="block truncate" title={principalName ?? undefined}>
+            <span
+              className={cx('block truncate', onFilter && FILTER_ROOM)}
+              title={principalName ?? undefined}
+            >
               {principalText}
             </span>
             <FilterButton
@@ -646,7 +663,7 @@ const RequestEventRow = memo(function RequestEventRow({
         ROW_FOCUS,
         ROW_HEIGHT[layout],
         // Clear of the pinned header and day above, the phone bar below.
-        'scroll-mt-[calc(var(--shell-top)+4rem)] scroll-mb-[calc(var(--shell-bottom)+0.5rem)]',
+        'scroll-mt-[calc(var(--shell-top)+4rem)]! scroll-mb-[calc(var(--shell-bottom)+0.5rem)]!',
         flash && 'flash-in',
       )}
     >
@@ -710,7 +727,15 @@ function BarLegend({ withTook }: { withTook: boolean }) {
   );
 }
 
-export const RequestEventsTable = memo(function RequestEventsTable({
+const principalNameOf = (
+  event: RequestEventWithPhase | null,
+  names: ReadonlyMap<string, string>,
+): string | null =>
+  (event?.principal_id && names.get(event.principal_id)) ||
+  event?.principal_id ||
+  null;
+
+const RequestRows = memo(function RequestRows({
   events,
   principalNameMap,
   loading = false,
@@ -735,27 +760,14 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   providerByUpstream,
   providerScope,
   onFilter,
-  selectedId: controlledId,
+  selectedId = null,
   onSelect,
-}: RequestEventsTableProps) {
+}: RequestEventsTableProps & {
+  onSelect: NonNullable<RequestEventsTableProps['onSelect']>;
+}) {
   const numbers = useNumbers();
   const typeOf = useUpstreamType();
   const [frameRef, width] = useElementWidth<HTMLDivElement>();
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const setRoot = useCallback(
-    (node: HTMLDivElement | null) => {
-      rootRef.current = node;
-      return frameRef(node);
-    },
-    [frameRef],
-  );
-  const [ownId, setOwnId] = useState<string | null>(null);
-  // Closing clears the selection first, so focus needs the last open request.
-  const lastOpenRef = useRef(ownId);
-  if (ownId) lastOpenRef.current = ownId;
-  const selectedId = onSelect ? (controlledId ?? null) : ownId;
-  const select = onSelect ?? setOwnId;
-
   const showPrincipal = columns?.principal ?? true;
   const showUpstream = columns?.upstream ?? true;
 
@@ -795,10 +807,6 @@ export const RequestEventsTable = memo(function RequestEventsTable({
     const at = eventTime(event);
     return at == null ? 'Today' : numbers.dayLabel(at.getTime() / 1000);
   };
-  const nameOf = (event: RequestEventWithPhase): string | null =>
-    (event.principal_id && principalNameMap.get(event.principal_id)) ||
-    event.principal_id ||
-    null;
   const colSpan = layout === 'card' ? 1 : visible.length;
   const headLabel = (key: ColumnKey): string =>
     key === 'route' && !showPrincipal
@@ -838,9 +846,10 @@ export const RequestEventsTable = memo(function RequestEventsTable({
       </Button>
     ) : null;
 
-  const table = (
+  return (
     <div
-      ref={setRoot}
+      ref={frameRef}
+      data-rows={layout === 'card' ? 'cards' : 'lines'}
       className="min-w-0"
       style={{ '--row-width': `${width}px` } as React.CSSProperties}
     >
@@ -958,7 +967,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                     eventKey={key}
                     layout={layout}
                     visible={visible}
-                    principalName={nameOf(event)}
+                    principalName={principalNameOf(event, principalNameMap)}
                     provider={providerForEvent(
                       event,
                       providerByUpstream,
@@ -967,10 +976,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                     showProviderLogo={showProviderLogo}
                     showPrincipal={showPrincipal}
                     showUpstream={showUpstream}
-                    selected={
-                      selectedId != null &&
-                      (selectedId === key || selectedId === event.request_id)
-                    }
+                    selected={isRequest(event, selectedId)}
                     flash={liveFlashIds?.has(key) ?? false}
                     numbers={numbers}
                     relative={compact}
@@ -978,7 +984,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                       event.upstream_id ? typeOf(event.upstream_id) : null
                     }
                     date={byDay || day === 'Today' ? null : day}
-                    onOpen={select}
+                    onOpen={onSelect}
                     onFilter={onFilter}
                   />
                 </Fragment>
@@ -1037,21 +1043,43 @@ export const RequestEventsTable = memo(function RequestEventsTable({
       </Table>
     </div>
   );
+});
 
-  if (onSelect) return table;
-
-  const at = events.findIndex((event) => eventIdentity(event) === ownId);
-  const selected = events[at] ?? null;
+/** The rows with an inspector of their own; the open request is in the URL. */
+function InspectedRequestRows(props: RequestEventsTableProps) {
+  const { events, loading = false, compact = false, principalNameMap } = props;
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [openId, open] = useRequestInUrl(() => {
+    const boxes = new Set([
+      scrollParentOf(rootRef.current),
+      scrollParentOf(null),
+    ]);
+    const places = [...boxes].map((box) => [box, box.scrollTop] as const);
+    return () => {
+      for (const [box, top] of places) box.scrollTop = top;
+    };
+  });
+  const { event, lookup, retryLookup } = useOpenRequest(
+    openId,
+    events,
+    loading,
+  );
+  // Closing clears the URL first, so focus needs the last open request.
+  const lastOpenRef = useRef<string | null>(null);
+  if (openId) lastOpenRef.current = event ? eventIdentity(event) : openId;
+  const at = events.findIndex((row) => isRequest(row, openId));
   return (
     <RequestEventInspector
-      event={selected}
-      principalName={selected ? nameOf(selected) : null}
-      providerByUpstream={providerByUpstream}
-      providerScope={providerScope}
-      onClose={() => setOwnId(null)}
+      event={event}
+      lookup={lookup}
+      onRetryLookup={retryLookup}
+      principalName={principalNameOf(event, principalNameMap)}
+      providerByUpstream={props.providerByUpstream}
+      providerScope={props.providerScope}
+      onClose={() => open(null)}
       onStep={(direction) => {
         const next = events[at + direction];
-        if (next) setOwnId(eventIdentity(next));
+        if (at >= 0 && next) open(eventIdentity(next));
       }}
       canStep={{
         previous: at > 0,
@@ -1060,10 +1088,22 @@ export const RequestEventsTable = memo(function RequestEventsTable({
       returnFocus={() => findRequestRow(rootRef.current, lastOpenRef.current)}
       minMain={compact ? Number.POSITIVE_INFINITY : oneLineWidth()}
     >
-      {table}
+      <div ref={rootRef}>
+        <RequestRows {...props} selectedId={openId} onSelect={open} />
+      </div>
     </RequestEventInspector>
   );
-});
+}
+
+/** Requests as rows. See `selectedId` for who shows the open one. */
+export function RequestEventsTable(props: RequestEventsTableProps) {
+  const { onSelect } = props;
+  return onSelect ? (
+    <RequestRows {...props} onSelect={onSelect} />
+  ) : (
+    <InspectedRequestRows {...props} />
+  );
+}
 
 /** The row of a request inside `root`, to hand focus back to it. */
 export function findRequestRow(

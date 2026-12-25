@@ -2,7 +2,11 @@ import { useQueries } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { Check } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { getJson, type KeyListResponse } from '../../lib/api';
+import {
+  getJson,
+  isPermissionDenied,
+  type KeyListResponse,
+} from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   type Principal,
@@ -12,6 +16,7 @@ import {
   useUpstreams,
 } from '../../lib/queries';
 import { PageSection } from '../kit/PageSection';
+import { LoadFailure } from '../ui/LoadFailure';
 import { buttonClassName, cx } from '../ui/primitives';
 
 /** A new installation has a handful; asking for more would not change it. */
@@ -27,8 +32,8 @@ interface Step {
   action: (className: string) => ReactNode;
 }
 
-/** Whether any principal holds a live key; undefined until it is known. */
-function useHasKey(principals: readonly Principal[] | undefined) {
+/** Whether any principal holds a live key. */
+function useLiveKey(principals: readonly Principal[] | undefined) {
   const allowed = useOrdinaryPermission()('principal_keys:list');
   return useQueries({
     queries: (allowed ? (principals ?? []) : [])
@@ -38,10 +43,23 @@ function useHasKey(principals: readonly Principal[] | undefined) {
         queryFn: () =>
           getJson<KeyListResponse>(`/admin/v1/principals/${id}/keys`),
       })),
-    combine: (results) =>
-      results.some(({ data }) =>
+    combine: (results) => {
+      const found = results.some(({ data }) =>
         data?.keys.some((key) => key.revoked_at_unix_secs == null),
-      ),
+      );
+      return {
+        data: found,
+        // One key is enough; only without any does an unread list matter.
+        error: found
+          ? null
+          : (results.find(({ isError, data }) => isError && !data)?.error ??
+            null),
+        isPending: !found && results.some(({ isPending }) => isPending),
+        refetch: () => {
+          for (const result of results) if (!result.data) void result.refetch();
+        },
+      };
+    },
   });
 }
 
@@ -55,18 +73,43 @@ export function FirstRunChecklist() {
   const principalsQuery = usePrincipals();
   const principals = principalsQuery.data?.principals;
   const succeeded = useRecentEventsPage(FIRST_SUCCESS, ONE_EVENT);
-  const hasKey = useHasKey(principals);
+  const liveKey = useLiveKey(principals);
   const can = useOrdinaryPermission();
   if (
     upstreamsQuery.isPending ||
     principalsQuery.isPending ||
-    succeeded.isPending
+    succeeded.isPending ||
+    liveKey.isPending
   ) {
     return null;
   }
+  // The page itself reports an upstream list that it could not read.
+  if (!upstreamsQuery.data && !isPermissionDenied(upstreamsQuery.error))
+    return null;
+  // A read that failed is not a step that is still to do.
+  const reads = [
+    { what: 'principals', query: principalsQuery },
+    { what: 'keys', query: { ...liveKey, data: liveKey.data || undefined } },
+    { what: 'requests', query: succeeded },
+  ];
+  const failed = reads.find(
+    ({ query: { data, error } }) =>
+      data === undefined && error != null && !isPermissionDenied(error),
+  );
   const answered = (succeeded.data?.events.length ?? 0) > 0;
   // Without any upstream the next request fails, whatever once succeeded.
   if (answered && upstreamsQuery.data?.upstreams.length !== 0) return null;
+
+  if (failed)
+    return (
+      <PageSection title="Set up cc-lb">
+        <LoadFailure
+          what={failed.what}
+          error={failed.query.error}
+          onRetry={() => void failed.query.refetch()}
+        />
+      </PageSection>
+    );
 
   // A list the viewer may not read counts as not done; its step says how.
   const [firstPrincipal] = principals ?? [];
@@ -106,7 +149,7 @@ export function FirstRunChecklist() {
       id: 'key',
       title: 'Issue a key',
       detail: 'Not needed for sign-in through Federation.',
-      done: hasKey,
+      done: liveKey.data,
       action: (className) =>
         firstPrincipal ? (
           <Link
@@ -126,7 +169,7 @@ export function FirstRunChecklist() {
     },
     {
       id: 'client',
-      title: 'Connect a client',
+      title: 'Connect a tool',
       detail: 'Done with the first successful request.',
       done: answered,
       action: (className) => (

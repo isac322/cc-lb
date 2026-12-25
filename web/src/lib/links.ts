@@ -6,6 +6,7 @@ export interface LogsLinkTarget {
   principal?: string | undefined;
   upstream?: string | undefined;
   provider?: ProviderFamily | undefined;
+  model?: string | undefined;
   harness?: string | undefined;
   /** A client's session, with the requests of its subagents. */
   session?: string | undefined;
@@ -24,6 +25,7 @@ export function logsLink(target: LogsLinkTarget = {}) {
       principal_id: target.principal,
       upstream_id: target.upstream,
       provider: target.provider,
+      model: target.model,
       harness: target.harness,
       session_id: target.session,
       session: target.thread,

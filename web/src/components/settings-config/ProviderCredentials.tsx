@@ -1,7 +1,14 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { ChevronDown, Plus } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, Plus, Trash2 } from 'lucide-react';
+import {
+  type RefObject,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
@@ -13,9 +20,14 @@ import {
   useUpstreams,
 } from '../../lib/queries';
 import { CodeBlock } from '../kit/CopyField';
-import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
+import {
+  type DirtyGuard,
+  DirtyGuardDialog,
+  useDirtyGuard,
+} from '../kit/DirtyGuard';
 import { ImpactDialog } from '../kit/ImpactDialog';
 import { OverflowMenu } from '../kit/OverflowMenu';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
 import {
   Button,
@@ -81,17 +93,11 @@ function WorkloadIdentities() {
       return <PermissionState headingLevel={4} />;
     if (!catalog.data && catalog.isError)
       return (
-        <Notice
-          tone="danger"
-          title="Could not load the workload identities"
-          action={
-            <Button
-              loading={catalog.isFetching}
-              onClick={() => void catalog.refetch()}
-            >
-              Retry
-            </Button>
-          }
+        <LoadFailure
+          what="the workload identities"
+          error={catalog.error}
+          retrying={catalog.isFetching}
+          onRetry={() => void catalog.refetch()}
         />
       );
     if (!catalog.data) return <LoadingRows />;
@@ -147,11 +153,7 @@ function WorkloadIdentities() {
           ];
           const count =
             boundCounts.get(identity.id) ?? identity.upstream_count ?? 0;
-          const blocked = !canCreate
-            ? 'You need permission to add upstreams'
-            : identity.available
-              ? null
-              : 'Not available in this deployment';
+          const reasonId = `wif-${identity.id}-reason`;
           return (
             <li
               key={identity.id}
@@ -162,9 +164,11 @@ function WorkloadIdentities() {
                   <span className="text-body font-medium text-text">
                     {identity.label || identity.id}
                   </span>
-                  <code className="font-mono text-[0.78125rem] text-text-muted">
-                    {identity.id}
-                  </code>
+                  {identity.label ? (
+                    <code className="font-mono text-[0.78125rem] text-text-muted">
+                      {identity.id}
+                    </code>
+                  ) : null}
                 </div>
                 <span className="font-mono text-[0.78125rem] leading-5 text-text-muted">
                   {identity.target_summary}
@@ -187,7 +191,7 @@ function WorkloadIdentities() {
                   )}
                 </span>
                 {identity.available ? null : (
-                  <span className="text-body-sm text-warn-text">
+                  <span id={reasonId} className="text-body-sm text-warn-text">
                     Unavailable.{' '}
                     {identity.restriction_reason ??
                       'This deployment does not allow it.'}
@@ -200,17 +204,23 @@ function WorkloadIdentities() {
                 ) : null}
               </div>
               <div className="flex flex-col items-start gap-1 @xl:items-end">
-                {blocked ? (
+                {!canCreate || !identity.available ? (
                   <>
                     <Button
                       disabled
+                      aria-describedby={reasonId}
                       data-testid={`wif-add-upstream-${identity.id}`}
                     >
                       Add upstream
                     </Button>
-                    <span className="text-caption text-text-faint">
-                      {blocked}
-                    </span>
+                    {identity.available ? (
+                      <span
+                        id={reasonId}
+                        className="text-caption text-text-faint"
+                      >
+                        You need permission to add upstreams
+                      </span>
+                    ) : null}
                   </>
                 ) : (
                   <Link
@@ -258,9 +268,15 @@ interface FormState {
 
 function ReportingKeyForm({
   initial,
+  existing,
+  guardRef,
   onClose,
 }: {
   initial: FormState;
+  /** Organizations that have a key, with its label. */
+  existing: ReadonlyMap<string, string>;
+  /** Lets the page ask before it opens another form. */
+  guardRef: RefObject<DirtyGuard | null>;
   onClose: () => void;
 }) {
   const upsert = useUpsertOpenAiOrgReportingCredential();
@@ -272,9 +288,17 @@ function ReportingKeyForm({
     form.label !== initial.label ||
     form.key !== '';
   const guard = useDirtyGuard({ dirty, searchKeys: ['category'] });
+  useImperativeHandle(guardRef, () => guard, [guard]);
   const replaces = form.replaces;
+  // Saving would replace that key for good.
+  const taken = replaces === null && existing.has(form.orgId.trim());
+  const [leftOrg, setLeftOrg] = useState(false);
   const errors = {
-    orgId: form.orgId.trim() ? undefined : 'Enter the organization ID',
+    orgId: taken
+      ? 'This organization already has a key'
+      : form.orgId.trim()
+        ? undefined
+        : 'Enter the organization ID',
     key: form.key.trim() ? undefined : 'Enter the admin API key',
   };
   // Opening the form moves the keyboard to its first empty field.
@@ -320,32 +344,61 @@ function ReportingKeyForm({
         void submit();
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && !upsert.isPending) {
+        if (
+          event.key === 'Escape' &&
+          !event.defaultPrevented &&
+          !upsert.isPending &&
+          event.target instanceof Node &&
+          event.currentTarget.contains(event.target)
+        ) {
           event.preventDefault();
           guard.guardClose(onClose);
         }
       }}
     >
       <div className="grid grid-cols-1 gap-4 @xl:grid-cols-2">
-        <Field
-          label="Organization ID"
-          required
-          error={tried ? errors.orgId : undefined}
-        >
-          <Input
-            name="org"
-            className={INPUT_CLASS}
-            placeholder="org-..."
-            spellCheck={false}
-            autoComplete="off"
-            readOnly={replaces !== null}
-            value={form.orgId}
-            disabled={upsert.isPending}
-            onChange={(event) =>
-              setForm({ ...form, orgId: event.currentTarget.value })
-            }
-          />
-        </Field>
+        <div className="flex flex-col items-start gap-1 *:w-full">
+          <Field
+            label="Organization ID"
+            required
+            error={tried || (leftOrg && taken) ? errors.orgId : undefined}
+          >
+            <Input
+              name="org"
+              className={INPUT_CLASS}
+              placeholder="org-..."
+              spellCheck={false}
+              autoComplete="off"
+              readOnly={replaces !== null || upsert.isPending}
+              value={form.orgId}
+              onBlur={() => setLeftOrg(true)}
+              onChange={(event) => {
+                setLeftOrg(false);
+                setForm({ ...form, orgId: event.currentTarget.value });
+              }}
+            />
+          </Field>
+          {taken && (tried || leftOrg) ? (
+            <Button
+              variant="ghost"
+              className="-ml-3 !w-auto"
+              onClick={() => {
+                const orgId = form.orgId.trim();
+                setForm({
+                  orgId,
+                  label: form.label || (existing.get(orgId) ?? ''),
+                  key: form.key,
+                  replaces: orgId,
+                });
+                formRef.current
+                  ?.querySelector<HTMLInputElement>('[name=key]')
+                  ?.focus();
+              }}
+            >
+              Replace its key
+            </Button>
+          ) : null}
+        </div>
         <Field label="Label (optional)">
           <Input
             name="label"
@@ -353,7 +406,7 @@ function ReportingKeyForm({
             className={INPUT_CLASS}
             autoComplete="off"
             value={form.label}
-            disabled={upsert.isPending}
+            readOnly={upsert.isPending}
             onChange={(event) =>
               setForm({ ...form, label: event.currentTarget.value })
             }
@@ -373,7 +426,7 @@ function ReportingKeyForm({
               placeholder="sk-admin-..."
               autoComplete="off"
               value={form.key}
-              disabled={upsert.isPending}
+              readOnly={upsert.isPending}
               onChange={(event) =>
                 setForm({ ...form, key: event.currentTarget.value })
               }
@@ -392,7 +445,10 @@ function ReportingKeyForm({
         <Button
           type="button"
           disabled={upsert.isPending}
-          onClick={() => guard.guardClose(onClose)}
+          onClick={() => {
+            guard.release();
+            onClose();
+          }}
         >
           Cancel
         </Button>
@@ -420,14 +476,18 @@ function ReportingKeys() {
   const [removing, setRemoving] = useState<string | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const addRef = useRef<HTMLButtonElement>(null);
+  const guardRef = useRef<DirtyGuard>(null);
   if (!canRead) return null;
   const entries = credentials.data?.credentials ?? [];
   const open = (next: FormState) => {
-    openerRef.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    setForm(next);
+    const opener = document.activeElement;
+    const show = () => {
+      openerRef.current = opener instanceof HTMLElement ? opener : null;
+      setForm(next);
+    };
+    if (form && form.replaces === next.replaces) return;
+    if (form && guardRef.current) guardRef.current.guardClose(show);
+    else show();
   };
   const close = () => {
     setForm(null);
@@ -444,17 +504,11 @@ function ReportingKeys() {
       return <PermissionState headingLevel={4} />;
     if (!credentials.data && credentials.isError)
       return (
-        <Notice
-          tone="danger"
-          title="Could not load the reporting keys"
-          action={
-            <Button
-              loading={credentials.isFetching}
-              onClick={() => void credentials.refetch()}
-            >
-              Retry
-            </Button>
-          }
+        <LoadFailure
+          what="the reporting keys"
+          error={credentials.error}
+          retrying={credentials.isFetching}
+          onRetry={() => void credentials.refetch()}
         />
       );
     if (!credentials.data) return <LoadingRows />;
@@ -513,6 +567,7 @@ function ReportingKeys() {
                       {
                         id: 'remove',
                         label: 'Remove reporting key',
+                        icon: <Trash2 aria-hidden="true" />,
                         tone: 'danger',
                         onSelect: () => {
                           remove.reset();
@@ -549,7 +604,20 @@ function ReportingKeys() {
     >
       <div className="@container">
         {form && canUpdate ? (
-          <ReportingKeyForm key={form.orgId} initial={form} onClose={close} />
+          <ReportingKeyForm
+            key={form.replaces ?? ''}
+            initial={form}
+            existing={
+              new Map(
+                entries.map((entry) => [
+                  entry.organization_id,
+                  entry.label ?? '',
+                ]),
+              )
+            }
+            guardRef={guardRef}
+            onClose={close}
+          />
         ) : null}
         {body()}
       </div>
@@ -568,6 +636,12 @@ function ReportingKeys() {
               ? remove.error.message
               : 'The key could not be removed.'
             : undefined
+        }
+        finalFocus={() =>
+          // Removed, the menu that opened the question is gone too.
+          entries.some((entry) => entry.organization_id === removing)
+            ? true
+            : addRef.current
         }
         onCancel={() => setRemoving(null)}
         onConfirm={() => {

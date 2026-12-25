@@ -87,6 +87,44 @@ describe('TimeRangeStrip', () => {
     });
   });
 
+  it('counts failures inside the chosen range only', () => {
+    const buckets = [
+      bucket(0, { total: 5, server: 4 }),
+      bucket(1, { total: 5, server: 1 }),
+      bucket(2),
+      bucket(3),
+    ];
+    const selection = { a: 60_000, b: 120_000 };
+    render(<TimeRangeStrip {...props({ buckets, selection })} />);
+    expect(screen.getByText(/^5xx responses/).textContent).toBe(
+      '5xx responses 1',
+    );
+  });
+
+  it('keeps the reading of a tapped bar', () => {
+    const buckets = [bucket(0), bucket(1, { total: 9 }), bucket(2), bucket(3)];
+    render(<TimeRangeStrip {...props({ buckets })} />);
+    const at = {
+      clientX: 150,
+      clientY: 20,
+      button: 0,
+      pointerType: 'touch',
+    };
+    fireEvent.pointerDown(plot(), at);
+    fireEvent.pointerUp(plot(), at);
+    fireEvent.pointerLeave(plot(), at);
+    expect(reading()).toMatch(/9 requests/);
+  });
+
+  it('does not move past now', () => {
+    const p = props({ view: { a: Date.now() - 240_000, b: Date.now() } });
+    render(<TimeRangeStrip {...p} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Later' }));
+    expect(p.onViewChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Earlier' }));
+    expect(p.onViewChange).toHaveBeenCalledOnce();
+  });
+
   it('drops a draft on Escape before it clears the applied range', () => {
     const p = props({ selection: { a: 60_000, b: 120_000 } });
     render(<TimeRangeStrip {...p} />);

@@ -13,6 +13,7 @@ import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import {
   Button,
   ConfirmDialog,
+  IconButton,
   Modal,
   Section,
   SegmentedControl,
@@ -165,22 +166,56 @@ describe('Skeleton dimensions', () => {
 });
 
 describe('Button loading state', () => {
-  it('disables the button, exposes busy state, and replaces its leading icon with a spinner', () => {
-    render(
-      <Button
-        iconLeft={<span data-testid="button-leading-icon">Icon</span>}
-        loading
-      >
-        Save changes
-      </Button>,
+  it('keeps focus, ignores presses, and replaces its leading icon with a spinner', () => {
+    const onClick = vi.fn();
+    const onSubmit = vi.fn((event) => event.preventDefault());
+    const form = (loading: boolean) => (
+      <form onSubmit={onSubmit}>
+        <Button
+          type="submit"
+          onClick={onClick}
+          iconLeft={<span data-testid="button-leading-icon">Icon</span>}
+          loading={loading}
+        >
+          Save changes
+        </Button>
+      </form>
     );
-
-    const button = screen.getByRole('button', { name: 'Save changes' });
-    expect(button.hasAttribute('disabled')).toBe(true);
+    const { rerender } = render(form(false));
+    const button = screen.getByRole('button', { name: /Save changes/ });
+    button.focus();
+    rerender(form(true));
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    expect(onClick).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(button.hasAttribute('disabled')).toBe(false);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
     expect(button.getAttribute('aria-busy')).toBe('true');
     expect(button.querySelector('svg.animate-spin')).not.toBeNull();
     expect(screen.getByText('Save changes')).toBeDefined();
     expect(screen.queryByTestId('button-leading-icon')).toBeNull();
+  });
+});
+
+describe('IconButton', () => {
+  it('shows its name on hover and puts it away when pressed', async () => {
+    const user = createSdkUser();
+    const onClick = vi.fn();
+    render(
+      <IconButton label="Refresh audit" onClick={onClick}>
+        <svg />
+      </IconButton>,
+    );
+    const button = screen.getByRole('button', { name: 'Refresh audit' });
+    await user.hover(button);
+    expect((await screen.findByRole('tooltip')).textContent).toBe(
+      'Refresh audit',
+    );
+    expect(button.hasAttribute('aria-describedby')).toBe(false);
+    await user.click(button);
+    expect(onClick).toHaveBeenCalledOnce();
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
   });
 });
 
@@ -229,7 +264,7 @@ describe('ConfirmDialog pending state', () => {
     const cancelButton = screen.getByRole('button', { name: 'Cancel' });
     const confirmButton = screen.getByRole('button', { name: 'Delete' });
     expect(cancelButton.hasAttribute('disabled')).toBe(true);
-    expect(confirmButton.hasAttribute('disabled')).toBe(true);
+    expect(confirmButton.getAttribute('aria-disabled')).toBe('true');
     expect(confirmButton.getAttribute('aria-busy')).toBe('true');
     expect(confirmButton.querySelector('svg.animate-spin')).not.toBeNull();
 

@@ -1,5 +1,5 @@
-import { formatCostMicros } from '../../lib/format';
 import { hasMediaUnits } from '../../lib/mediaUsage';
+import { useNumbers } from '../../lib/numbers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { BreakdownPopover } from './BreakdownPopover';
 import { CostFigure } from './CostFigure';
@@ -93,6 +93,7 @@ export function CostCell({
   isPartial?: boolean;
   className?: string;
 }) {
+  const { requestCost } = useNumbers();
   const c = costBreakdown(event);
   const segments = costSegments(event);
   const totalKnown = event.cost_usd_micros != null;
@@ -100,7 +101,7 @@ export function CostCell({
     return <EmptyMetricCell label="No cost recorded" className={className} />;
   }
   const formatTotal = (micros: number) =>
-    `${totalKnown ? '' : '+'}${formatCostMicros(micros)}`;
+    `${totalKnown ? '' : '+'}${requestCost(micros)}`;
 
   const popover = (
     <BreakdownPopover
@@ -110,7 +111,7 @@ export function CostCell({
         label: segment.label,
         value: segment.value,
         color: segment.color,
-        fmt: formatCostMicros,
+        fmt: requestCost,
       }))}
       note={
         segments.length === 0

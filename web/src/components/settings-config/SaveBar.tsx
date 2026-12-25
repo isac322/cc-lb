@@ -1,5 +1,5 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import type { Ref } from 'react';
+import { type Ref, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { copyText } from '../../lib/copyText';
@@ -29,11 +29,12 @@ export function SaveBar({
   save,
   count,
   errorCount,
-  hasLocalErrors,
   writable,
   behind,
   storedOnServer,
+  onLoadLatest,
   onDiscarded,
+  onGone,
   onShowError,
   compact,
   ref,
@@ -41,12 +42,14 @@ export function SaveBar({
   save: SettingsSave;
   count: number;
   errorCount: number;
-  hasLocalErrors: boolean;
   writable: boolean;
   /** Another session saved a newer version. */
   behind: boolean;
   storedOnServer: boolean;
+  onLoadLatest: () => void;
   onDiscarded: () => void;
+  /** The bar went away with the button that had the focus. */
+  onGone: () => void;
   /** Goes to the first error that belongs to a setting. */
   onShowError?: () => void;
   /** Very large text: one action, the rest in the menu. */
@@ -57,12 +60,18 @@ export function SaveBar({
   const canEdit = can('config:update');
   const canExport = can('config:export');
   const { stage } = save;
-  // A newer version explains the failure and has its own notice.
+  // A newer version explains the failure.
   const problem = behind ? null : save.problem;
-  if (count === 0 && !problem && stage === null) return null;
+  const shown = count > 0 || problem !== null || stage !== null;
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    if (wasShown.current && !shown && document.activeElement === document.body)
+      onGone();
+    wasShown.current = shown;
+  }, [shown, onGone]);
+  if (!shown) return null;
   const busy = stage !== null;
-  const blocked = busy || behind;
-  const review = () => save.review(hasLocalErrors);
+  const starting = stage === 'draft' || stage === 'check';
   const waitReason = behind ? 'Load the latest version first' : undefined;
   const exportReason = canExport
     ? waitReason
@@ -81,7 +90,7 @@ export function SaveBar({
     },
     {
       id: 'validate',
-      label: 'Validate only',
+      label: 'Save draft and validate',
       disabledReason: waitReason,
       onSelect: save.checkOnly,
     },
@@ -119,7 +128,7 @@ export function SaveBar({
     : problem
       ? null
       : behind
-        ? 'waiting for the latest version'
+        ? 'someone saved a newer version'
         : !canEdit
           ? 'saved as a draft by an administrator'
           : !writable
@@ -134,16 +143,23 @@ export function SaveBar({
       data-testid="settings-save-bar"
       className="shell-sticky sticky bottom-[calc(var(--shell-bottom,0px)+var(--shell-inset,0px))] z-20 mt-7 max-w-narrow bg-bg pb-3 @2xl:ml-[13.875rem] @4xl:ml-[14.625rem]"
     >
-      <div className="surface-overlay flex flex-col gap-x-4 gap-y-2 rounded-md px-4 py-3 @xl:flex-row @xl:items-center">
+      <div
+        data-toast-clear=""
+        className="surface-overlay flex flex-col gap-x-4 gap-y-2 rounded-md px-4 py-3 @xl:flex-row @xl:items-center"
+      >
         <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 text-body text-text-muted">
           <div role="status" className="min-w-0">
             {count > 0 ? (
-              <span className="mr-3 font-medium text-text tabular-nums">
-                {count} {count === 1 ? 'change' : 'changes'}
-              </span>
+              <>
+                <span className="mr-2 font-medium text-text tabular-nums">
+                  {count} {count === 1 ? 'change' : 'changes'}
+                </span>{' '}
+              </>
             ) : null}
             {status ? (
-              <span className={compact && !stage ? 'sr-only' : undefined}>
+              <span
+                className={compact && !stage && !behind ? 'sr-only' : undefined}
+              >
                 {status}
               </span>
             ) : null}
@@ -179,16 +195,30 @@ export function SaveBar({
                 <Button
                   variant="primary"
                   className="h-auto min-h-8 min-w-0 whitespace-normal py-1 @max-xl:flex-1"
-                  loading={stage === 'draft' || stage === 'check'}
-                  disabled={blocked || (!writable && !canExport)}
-                  title={!writable && !canExport ? exportReason : undefined}
-                  onClick={review}
+                  loading={starting}
+                  disabled={
+                    (busy && !starting) || (!behind && !writable && !canExport)
+                  }
+                  title={
+                    !behind && !writable && !canExport
+                      ? exportReason
+                      : undefined
+                  }
+                  onClick={(event) => {
+                    if (behind) onLoadLatest();
+                    // The second press of a double click on "Load latest".
+                    else if (event.detail < 2) save.review();
+                  }}
                 >
-                  {compact
-                    ? 'Review'
-                    : writable
-                      ? 'Review and save'
-                      : 'Review and download'}
+                  {behind
+                    ? compact
+                      ? 'Load latest'
+                      : 'Load latest and keep my changes'
+                    : compact
+                      ? 'Review'
+                      : writable
+                        ? 'Review and save'
+                        : 'Review and download'}
                 </Button>
               </>
             ) : problem?.stage === 'discard' ? (

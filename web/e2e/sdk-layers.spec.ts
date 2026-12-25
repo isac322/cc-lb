@@ -27,7 +27,7 @@ test('a Select stays usable above its dialog on a short phone viewport', async (
   const opener = page.getByRole('button', { name: 'Add upstream', exact: true }).first();
   await opener.press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Add upstream', exact: true });
-  await dialog.getByRole('button', { name: 'Google Gemini' }).click();
+  await dialog.getByRole('button', { name: 'Gemini' }).click();
   await dialog.getByRole('button', { name: /^Workload identity/ }).click();
   const select = dialog.getByRole('combobox', { name: 'Google API', exact: true });
   const listbox = page.getByRole('listbox');
@@ -81,7 +81,7 @@ test('a confirmation above a drawer traps focus and closes alone', async ({ page
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
   await page.getByRole('tab', { name: 'Routing', exact: true }).click();
-  const opener = page.getByRole('button', { name: 'Edit OpenAI compatibility', exact: true });
+  const opener = page.getByRole('button', { name: 'Open OpenAI compatibility', exact: true });
   await opener.press('Enter');
   const drawer = page.getByRole('dialog', { name: 'OpenAI compatibility', exact: true });
   await drawer.getByRole('button', { name: /^Chat, compact and audio/ }).click();

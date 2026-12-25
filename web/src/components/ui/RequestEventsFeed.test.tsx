@@ -1,10 +1,10 @@
-import { fireEvent, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { renderRouted } from '../../lib/test-utils/routed';
 import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import type { RequestEventsFeedState } from '../../lib/useRequestEventsFeed';
-import { RequestEventsFeed } from './RequestEventsFeed';
+import { liveStatus, RequestEventsFeed } from './RequestEventsFeed';
 
 vi.mock('../../lib/hooks/useUpstreamStates', () => ({
   useUpstreamStates: () => upstreamStatesOf(),
@@ -112,6 +112,29 @@ it('holds the order while someone points at the rows, but updates them', () => {
   expect(onHeldChange).toHaveBeenLastCalledWith(false);
 });
 
+it('holds the order for keys, not for focus that comes back to a row', () => {
+  const { box, update } = show(feedOf([event(2), event(1)]));
+  const row = document.querySelector<HTMLElement>('[data-request-id="e2"]');
+  // Closing a detail with Escape puts focus on its row.
+  act(() => row?.focus());
+  fireEvent.keyUp(row as HTMLElement, { key: 'Escape' });
+  update(feedOf([event(3), event(2), event(1)]));
+  expect(ids()).toEqual(['e3', 'e2', 'e1']);
+
+  fireEvent.keyUp(row as HTMLElement, { key: 'ArrowDown' });
+  update(feedOf([event(4), event(3), event(2), event(1)]));
+  expect(ids()).toEqual(['e3', 'e2', 'e1']);
+  // The pointer that leaves ends the reading, whatever has focus.
+  fireEvent.pointerLeave(box);
+  expect(ids()).toEqual(['e4', 'e3', 'e2', 'e1']);
+});
+
+it('does not call a feed live whose first read failed', () => {
+  const failed = feedOf([], { error: new Error('down') });
+  expect(liveStatus(failed, false).label).not.toBe('Live');
+  expect(liveStatus(feedOf([event(1)]), false).label).toBe('Live');
+});
+
 it('holds the order while scrolled down, until the top or the count is chosen', () => {
   const { box, update } = show(feedOf([event(2), event(1)]));
   box.scrollTop = 200;
@@ -161,9 +184,8 @@ it('keeps the rows it has when a refresh fails, and offers a retry', () => {
   const retry = vi.fn();
   show(feedOf([event(1)], { error: new Error('Server is away'), retry }));
   expect(ids()).toEqual(['e1']);
-  const notice = screen.getByRole('alert');
-  expect(notice.textContent).toContain('Server is away');
-  fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }));
+  expect(screen.getByText('Could not refresh requests')).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   expect(retry).toHaveBeenCalledOnce();
 });
 

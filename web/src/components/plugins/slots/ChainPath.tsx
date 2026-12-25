@@ -334,18 +334,21 @@ export function ChoiceRows({
   /** The choice being saved. */
   pendingValue?: string | null;
 }) {
-  // A choice being saved keeps its look. A read-only group dims, except the
-  // name of the current choice, which is still the answer.
-  const dim = disabled && pendingValue == null;
+  // While a choice is saved the group keeps its look and its focus and only
+  // ignores further picks. A read-only group dims, except the name of the
+  // current choice, which is still the answer.
+  const saving = pendingValue != null;
+  const dim = disabled && !saving;
   return (
     <RadioGroup
       aria-label={ariaLabel}
-      aria-busy={pendingValue != null || undefined}
+      aria-busy={saving || undefined}
       className="-mx-2 flex flex-col"
-      disabled={disabled}
+      disabled={dim}
+      readOnly={saving}
       value={value}
       onValueChange={(next) => {
-        if (typeof next === 'string') onChange(next);
+        if (typeof next === 'string' && !saving) onChange(next);
       }}
     >
       {options.map((option) => (
@@ -353,14 +356,16 @@ export function ChoiceRows({
           key={option.value}
           className={cx(
             'flex min-h-11 items-start gap-3 rounded-sm px-2 py-3 lg:min-h-8 lg:py-2',
-            disabled
+            dim
               ? 'cursor-not-allowed'
-              : 'cursor-pointer hover:bg-hover-bg',
+              : saving
+                ? 'cursor-progress'
+                : 'cursor-pointer hover:bg-hover-bg',
           )}
         >
           <Radio
             className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-            disabled={disabled}
+            disabled={dim}
             value={option.value}
           >
             {pendingValue === option.value ? (

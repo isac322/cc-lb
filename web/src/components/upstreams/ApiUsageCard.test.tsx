@@ -19,7 +19,10 @@ import type {
 } from '../../lib/api';
 import { derivePricingCompleteness } from '../../lib/pricingCompleteness';
 import { renderRouted } from '../../lib/test-utils/routed';
+import { undoToast } from '../kit/undoToast';
 import { ApiUsageCard } from './ApiUsageCard';
+
+vi.mock('../kit/undoToast', () => ({ undoToast: vi.fn() }));
 
 const NOW = Math.floor(Date.now() / 1000);
 const HOUR = 3_600;
@@ -122,6 +125,7 @@ function renderCard(props: Partial<ComponentProps<typeof ApiUsageCard>> = {}) {
 
 afterEach(() => {
   cleanup();
+  vi.mocked(undoToast).mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -186,9 +190,7 @@ describe('this month', () => {
     const { cell, root } = renderCard({ monthError: 'Down', onRetry });
     expect(cell('Tokens')).toContain('48.2M');
     expect(within(root).getByText('Not refreshed')).toBeDefined();
-    fireEvent.click(
-      within(root).getByRole('button', { name: 'Retry this month' }),
-    );
+    fireEvent.click(within(root).getByRole('button', { name: 'Retry' }));
     expect(onRetry).toHaveBeenCalledOnce();
   });
 
@@ -435,7 +437,11 @@ describe('credit grant', () => {
             });
       }),
     );
-    renderCard({ creditGrant: GRANT, upstreamId: 'u1', canEditBudget: true });
+    renderCard({
+      creditGrant: GRANT,
+      upstream: { id: 'u1', name: 'openai-main' },
+      canEditBudget: true,
+    });
     fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
     fireEvent.change(screen.getByLabelText('Grant total (USD)'), {
       target: { value: '300' },
@@ -455,19 +461,70 @@ describe('credit grant', () => {
     });
     fireEvent.click(await screen.findByTestId('edit-credit-budget-btn'));
     fireEvent.click(screen.getByRole('button', { name: 'Remove grant' }));
-    expect(calls.filter(({ method }) => method === 'DELETE')).toHaveLength(0);
-    expect(screen.getByText('Stop tracking this grant?')).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: 'Remove grant' }));
     await waitFor(() =>
       expect(calls.filter(({ method }) => method === 'DELETE')).toHaveLength(1),
+    );
+    // Undo puts the removed grant back exactly.
+    await waitFor(() => expect(undoToast).toHaveBeenCalledTimes(2));
+    vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2]?.body).toEqual({
+      total_amount_usd_micros: GRANT.total_amount_usd_micros,
+      baseline_spent_usd_micros: GRANT.baseline_spent_usd_micros,
+      label: GRANT.label,
+      tracking_start_unix_secs: GRANT.tracking_start_unix_secs,
+      expires_at_unix_secs: GRANT.expires_at_unix_secs,
+    });
+  });
+
+  test('refuses impossible amounts and dates at their fields', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    renderCard({
+      upstream: { id: 'u1', name: 'openai-main' },
+      canEditBudget: true,
+    });
+    fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
+    const type = (label: string, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    type('Grant total (USD)', '100');
+    type('Already spent (USD)', '900');
+    type('Tracking start (UTC)', '2027-06-01');
+    type('Expires (UTC)', '2020-01-01');
+    fireEvent.click(screen.getByRole('button', { name: 'Save grant' }));
+    expect(screen.getByText('Cannot be above the total.')).toBeDefined();
+    expect(screen.getByText('Must be after the start.')).toBeDefined();
+    expect(document.activeElement).toBe(
+      screen.getByLabelText('Already spent (USD)'),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('Cancel gives focus back to Edit', async () => {
+    renderCard({
+      creditGrant: GRANT,
+      upstream: { id: 'u1', name: 'openai-main' },
+      canEditBudget: true,
+    });
+    fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(document.activeElement).toBe(
+      screen.getByTestId('edit-credit-budget-btn'),
     );
   });
 
   test('a role that may not edit gets no way to', () => {
-    renderCard({ creditGrant: GRANT, upstreamId: 'u1', canEditBudget: false });
+    renderCard({
+      creditGrant: GRANT,
+      upstream: { id: 'u1', name: 'openai-main' },
+      canEditBudget: false,
+    });
     expect(screen.queryByTestId('edit-credit-budget-btn')).toBeNull();
     cleanup();
-    renderCard({ upstreamId: 'u1', canEditBudget: false });
+    renderCard({
+      upstream: { id: 'u1', name: 'openai-main' },
+      canEditBudget: false,
+    });
     expect(screen.queryByText('Track credit grant')).toBeNull();
   });
 });

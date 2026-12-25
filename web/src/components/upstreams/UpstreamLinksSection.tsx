@@ -1,4 +1,4 @@
-import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Link } from '@tanstack/react-router';
 import { Link2, Plus, Unlink } from 'lucide-react';
 import {
   type KeyboardEvent,
@@ -7,7 +7,6 @@ import {
   useRef,
   useState,
 } from 'react';
-import { toast } from 'sonner';
 import type { Upstream, UpstreamLink } from '../../lib/api';
 import { failureText, reportFailure } from '../../lib/errors';
 import {
@@ -21,6 +20,7 @@ import {
 } from '../../lib/queries';
 import { useUpstreamType } from '../../lib/upstreamType';
 import { undoToast } from '../kit/undoToast';
+import { focusDetailTitle } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { Button, Notice } from '../ui/primitives';
@@ -81,7 +81,6 @@ export function UpstreamLinksSection({
   hasCompatibleWifIdentity = false,
   pickerOpenControlled,
   onPickerOpenChange,
-  onSelectUpstream,
   onCreateAndLinkWif,
   onCreateAndLinkApiKey,
 }: {
@@ -93,7 +92,6 @@ export function UpstreamLinksSection({
   hasCompatibleWifIdentity?: boolean;
   pickerOpenControlled?: boolean;
   onPickerOpenChange?: (open: boolean) => void;
-  onSelectUpstream: (id: string) => void;
   onCreateAndLinkWif: (source: Upstream) => void;
   onCreateAndLinkApiKey?: (source: Upstream) => void;
 }) {
@@ -132,28 +130,33 @@ export function UpstreamLinksSection({
   );
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const returnFocusRef = useRef(false);
   const busy = createLink.isPending || deleteLink.isPending;
   useEffect(() => {
-    // The button takes no focus until the link is saved.
-    if (pickerOpen || busy || !returnFocusRef.current) return;
-    returnFocusRef.current = false;
-    if (document.activeElement === document.body) triggerRef.current?.focus();
-  }, [pickerOpen, busy]);
+    if (!pickerOpen) return;
+    panelRef.current
+      ?.querySelector<HTMLElement>('[role=combobox], button')
+      ?.focus({ preventScroll: true });
+  }, [pickerOpen]);
+  // An unlinked row takes its button along; focus goes to the one that links.
+  const unlinkedRef = useRef(false);
+  const linkCount = relevantLinks.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a row that goes is the trigger, not a read
+  useEffect(() => {
+    if (!unlinkedRef.current) return;
+    unlinkedRef.current = false;
+    if (document.activeElement === document.body) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+  }, [linkCount]);
 
   if (!applies && !pickerOpen) return null;
 
-  const effectiveTargetId = candidateOptions.some(
-    (opt) => opt.value === selectedTargetId,
-  )
-    ? selectedTargetId
-    : (candidateOptions[0]?.value ?? '');
+  const target = candidates.find(({ id }) => id === selectedTargetId);
 
   /** Focus inside the picker goes back to the button that opened it. */
   const closePicker = () => {
     const active = document.activeElement;
     if (active === document.body || panelRef.current?.contains(active)) {
-      returnFocusRef.current = true;
       triggerRef.current?.focus();
     }
     setPickerOpen(false);
@@ -169,20 +172,33 @@ export function UpstreamLinksSection({
     closePicker();
   };
 
+  const peerKey = (peerId: string) => `upstream:${upstream.id}:link:${peerId}`;
+  const link = (peerId: string, relation: UpstreamLink['relation']) =>
+    createLink.mutateAsync({
+      sourceId: isSubscription ? upstream.id : peerId,
+      body: {
+        target_upstream_id: isSubscription ? peerId : upstream.id,
+        relation,
+      },
+    });
+  const unlink = (peerId: string, relation: UpstreamLink['relation']) =>
+    deleteLink.mutateAsync({ id: upstream.id, peerId, relation });
+
   const handleLinkExisting = async () => {
-    if (!effectiveTargetId || createLink.isPending) return;
+    if (!target || busy) return;
+    const { id, name } = target;
     setLinkError(null);
     try {
-      const sourceId = isSubscription ? upstream.id : effectiveTargetId;
-      const targetId = isSubscription ? effectiveTargetId : upstream.id;
-      const created = await createLink.mutateAsync({
-        sourceId,
-        body: {
-          target_upstream_id: targetId,
-          relation: 'subscription_credits',
+      await link(id, 'subscription_credits');
+      undoToast({
+        key: peerKey(id),
+        message: `Linked ${upstream.name} and ${name}`,
+        onUndo: () => {
+          unlink(id, 'subscription_credits').catch((err: unknown) =>
+            reportFailure(`${name} was not unlinked again`, err),
+          );
         },
       });
-      toast.success(`Linked ${created.peer_name}`);
       setSelectedTargetId('');
       closePicker();
     } catch (err) {
@@ -190,34 +206,27 @@ export function UpstreamLinksSection({
     }
   };
 
-  const handleUnlink = async (link: UpstreamLink) => {
-    if (deleteLink.isPending) return;
+  const handleUnlink = async ({
+    peer_id: id,
+    peer_name: name,
+    relation,
+  }: UpstreamLink) => {
+    if (busy) return;
     setLinkError(null);
+    unlinkedRef.current = true;
     try {
-      await deleteLink.mutateAsync({
-        id: upstream.id,
-        peerId: link.peer_id,
-        relation: link.relation,
-      });
+      await unlink(id, relation);
       undoToast({
-        message: `Unlinked ${link.peer_name}`,
+        key: peerKey(id),
+        message: `Unlinked ${upstream.name} and ${name}`,
         onUndo: () => {
-          const sourceId = isSubscription ? upstream.id : link.peer_id;
-          const targetId = isSubscription ? link.peer_id : upstream.id;
-          void createLink
-            .mutateAsync({
-              sourceId,
-              body: {
-                target_upstream_id: targetId,
-                relation: link.relation,
-              },
-            })
-            .catch((err) => {
-              reportFailure(`${link.peer_name} was not linked again`, err);
-            });
+          link(id, relation).catch((err: unknown) =>
+            reportFailure(`${name} was not linked again`, err),
+          );
         },
       });
     } catch (err) {
+      unlinkedRef.current = false;
       setLinkError(failureText('The upstream was not unlinked', err));
     }
   };
@@ -249,8 +258,8 @@ export function UpstreamLinksSection({
             variant={pickerOpen ? 'ghost' : 'secondary'}
             iconLeft={pickerOpen ? undefined : <Link2 />}
             data-testid="link-api-credits-btn"
-            disabled={busy}
             onClick={() => {
+              if (busy) return;
               setLinkError(null);
               setPickerOpen((prev) => !prev);
             }}
@@ -287,17 +296,17 @@ export function UpstreamLinksSection({
                         ? 'Credit upstream to link'
                         : 'Subscription upstream to link'
                     }
-                    value={effectiveTargetId}
+                    value={selectedTargetId}
+                    placeholder="Choose an upstream"
                     options={candidateOptions}
-                    disabled={busy}
                     className="w-full"
-                    onChange={(next) => setSelectedTargetId(next)}
+                    onChange={setSelectedTargetId}
                   />
                 </div>
                 <Button
                   variant="primary"
                   loading={createLink.isPending}
-                  disabled={!effectiveTargetId || busy}
+                  disabled={!target}
                   data-testid="confirm-link-upstream-btn"
                   onClick={() => void handleLinkExisting()}
                 >
@@ -367,11 +376,20 @@ export function UpstreamLinksSection({
                 key={`${link.direction}:${link.peer_id}:${link.relation}`}
                 className="flex min-h-11 items-center justify-between gap-x-4 text-body lg:min-h-8"
               >
-                <SdkButton
-                  type="button"
+                <Link
+                  from="/upstreams"
+                  to="/upstreams"
+                  search={(previous) => ({
+                    ...previous,
+                    selectedId: link.peer_id,
+                    request: undefined,
+                  })}
+                  resetScroll={false}
                   data-testid={`upstream-link-jump-${link.peer_id}`}
-                  onClick={() => {
-                    onSelectUpstream(link.peer_id);
+                  onClick={(event) => {
+                    if (event.metaKey || event.ctrlKey || event.shiftKey)
+                      return;
+                    focusDetailTitle(link.peer_id);
                   }}
                   className="group/peer inline-flex min-h-6 min-w-0 items-center gap-2 rounded-xs text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
                 >
@@ -390,14 +408,17 @@ export function UpstreamLinksSection({
                     ) : null}
                     <PeerType link={link} />
                   </span>
-                </SdkButton>
+                </Link>
                 {canUpdate ? (
                   <Button
                     variant="ghost"
                     className="-mr-3 shrink-0"
                     iconLeft={<Unlink />}
                     aria-label={`Unlink ${link.peer_name}`}
-                    disabled={busy}
+                    loading={
+                      deleteLink.isPending &&
+                      deleteLink.variables.peerId === link.peer_id
+                    }
                     data-testid={`upstream-unlink-${link.peer_id}`}
                     onClick={() => void handleUnlink(link)}
                   >

@@ -5,12 +5,11 @@ import { LimitRows } from '../components/kit/LimitRows';
 import { PageSection } from '../components/kit/PageSection';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { LoadFailure } from '../components/ui/LoadFailure';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
-  Button,
   cx,
   Hint,
-  Notice,
   SECTION_LINK_CLASS,
   Skeleton,
 } from '../components/ui/primitives';
@@ -21,6 +20,7 @@ import {
   TableHead,
   TableHeadCell,
   TableRow,
+  TableRowLink,
 } from '../components/ui/Table';
 import { UpstreamType } from '../components/ui/UpstreamType';
 import { WindowSwatch } from '../components/ui/WindowSwatch';
@@ -156,23 +156,36 @@ function LimitResetButton({
   );
 }
 
-function UpstreamName({ state }: { state: UpstreamState }) {
+/** Its page, on the tab that fixes what is wrong with it. */
+function upstreamLink({ upstream, faults }: UpstreamState) {
+  return {
+    to: '/upstreams',
+    search: { selectedId: upstream.id, view: faults[0]?.action?.search.view },
+  } as const;
+}
+
+function UpstreamName({
+  state,
+  inRow = false,
+}: {
+  state: UpstreamState;
+  /** Its table row is the link. */
+  inRow?: boolean;
+}) {
   const { upstream, faults, off } = state;
+  const nameClass = cx(
+    'touch-target inline-flex min-h-6 items-center rounded-sm font-medium wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+    off ? 'text-text-faint' : 'text-text',
+  );
   return (
     <>
-      <Link
-        to="/upstreams"
-        search={{
-          selectedId: upstream.id,
-          view: faults[0]?.action?.search.view,
-        }}
-        className={cx(
-          'touch-target inline-flex min-h-6 items-center rounded-sm font-medium wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
-          off ? 'text-text-faint' : 'text-text',
-        )}
-      >
-        {upstream.name}
-      </Link>
+      {inRow ? (
+        <TableRowLink className={nameClass}>{upstream.name}</TableRowLink>
+      ) : (
+        <Link {...upstreamLink(state)} className={nameClass}>
+          {upstream.name}
+        </Link>
+      )}
       <UpstreamType upstream={upstream} />
       {off ? (
         <span className="block text-caption text-text-faint">Off</span>
@@ -384,9 +397,9 @@ export function UpstreamLimits({
         </TableHead>
         <tbody>
           {sorted.map((state) => (
-            <TableRow key={state.upstream.id}>
+            <TableRow key={state.upstream.id} link={upstreamLink(state)}>
               <TableCell className="py-3 align-top">
-                <UpstreamName state={state} />
+                <UpstreamName state={state} inRow />
               </TableCell>
               {isKey(state) ? (
                 <TableCell
@@ -459,17 +472,22 @@ export function UpstreamLimits({
       title="Upstreams"
       subtitle={numbers.exact(states.length)}
       action={
-        <Link to="/upstreams" className={SECTION_LINK_CLASS}>
+        <Link
+          to="/upstreams"
+          search={{ providerFilter: provider }}
+          className={SECTION_LINK_CLASS}
+        >
           Manage upstreams
         </Link>
       }
     >
       <LimitsNotice stale={states.some(({ limits }) => limits.length > 0)} />
       {credits.isError ? (
-        <Notice
-          tone="warning"
-          title="Could not load credit balances"
-          action={<Button onClick={() => void credits.refetch()}>Retry</Button>}
+        <LoadFailure
+          what="credit balances"
+          error={credits.error}
+          onRetry={() => void credits.refetch()}
+          stale={credits.data !== undefined}
         />
       ) : null}
       <div ref={frameRef}>{body}</div>

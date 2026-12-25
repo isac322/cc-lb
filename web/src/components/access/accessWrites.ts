@@ -193,6 +193,7 @@ export function offerRoleUndo({
     await saveRoles(now, previous, roles);
   };
   undoToast({
+    key: `access:${record.actor.id}:roles`,
     message,
     onUndo: () => undo(write, run, `The roles of ${name} are back as before.`),
   });
@@ -232,6 +233,7 @@ export function offerDefaultRoleUndo({
     });
   };
   undoToast({
+    key: 'access:default-role',
     message,
     onUndo: () =>
       undo(write, run, 'The role for new people is back as before.'),

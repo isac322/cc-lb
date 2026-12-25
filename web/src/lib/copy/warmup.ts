@@ -21,8 +21,6 @@ export const COPY = {
   fireNowButtonLabel: 'Run now',
   confirmFireConfirmLabel: 'Run warm-up',
   confirmClearPluginConfirmLabel: 'Remove plugin',
-  dialectPluginSaveSuccess: 'Warm-up request plugin saved',
-  dialectPluginClearSuccess: 'Warm-up request plugin removed',
   fireSuccess: 'Warm-up sent',
   fireSuccessLaneTemplate: 'Warm-up sent for {lane}',
   leaseHeldTemplate:

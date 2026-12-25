@@ -131,4 +131,29 @@ describe('queryClient query error handling (D-UX1)', () => {
     ).rejects.toThrow('principals failed');
     expect(toast.error).not.toHaveBeenCalled();
   });
+
+  test('tells a failed refresh of figures the page keeps showing', async () => {
+    window.history.replaceState(null, '', '/providers/openai');
+    onTestFinished(() => window.history.replaceState(null, '', '/'));
+    let failing = false;
+    const read = () =>
+      queryClient.fetchQuery({
+        queryKey: ['summary', 'openai'],
+        retry: false,
+        staleTime: 0,
+        queryFn: async () => {
+          if (failing) throw new Error('down');
+          return 'figures';
+        },
+      });
+    await read();
+    failing = true;
+    await expect(read()).rejects.toThrow('down');
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('traffic totals'),
+      expect.objectContaining({
+        description: 'What you see may be old or incomplete.',
+      }),
+    );
+  });
 });

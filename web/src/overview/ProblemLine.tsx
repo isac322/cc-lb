@@ -1,10 +1,11 @@
 import { ChevronDown, CircleAlert, TriangleAlert } from 'lucide-react';
-import { useId, useState } from 'react';
+import { useId } from 'react';
 import { NeedsActionRows } from '../components/kit/NeedsActionRows';
 import { Button, cx } from '../components/ui/primitives';
 import type { BillingChecks } from '../lib/hooks/useUpstreamStates';
 import type { UpstreamState } from '../lib/upstreamState';
 import { billingGap, billingGapShort } from './BillingNotice';
+import { useOverviewParam } from './overviewSearch';
 
 /**
  * The one line about upstreams that need an operator. Opening it lists them
@@ -21,7 +22,8 @@ export function ProblemLine({
   /** More problems may still come in. */
   settling: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [shown, setShown] = useOverviewParam('problems');
+  const open = shown === 'open';
   const listId = useId();
   const count = states.length;
   const failed = billing.failed.length > 0;
@@ -49,7 +51,7 @@ export function ProblemLine({
           type="button"
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
-          onClick={() => setOpen(!open)}
+          onClick={() => setShown(open ? undefined : 'open')}
           className="flex min-h-11 w-full items-center gap-3 rounded-md px-4 py-1.5 text-left text-body hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
         >
           <Icon

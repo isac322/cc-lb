@@ -1,4 +1,4 @@
-import { ChevronRight, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronUp, X } from 'lucide-react';
 import {
   Component,
   type KeyboardEvent,
@@ -9,22 +9,16 @@ import {
   useRef,
   useState,
 } from 'react';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
-import {
-  Button,
-  cx,
-  Drawer,
-  EmptyState,
-  IconButton,
-  Skeleton,
-} from '../ui/primitives';
+import { cx, Drawer, EmptyState, IconButton, Skeleton } from '../ui/primitives';
 import { scrollParentOf } from './scrollParent';
 import { useElementWidth } from './useElementWidth';
 
 const PANEL_WIDTH = 400;
 const GAP = 28;
 const INTERACTIVE =
-  'a, button, input, textarea, select, summary, [role=slider], [tabindex="0"]';
+  'a, button:not([data-step]), input, textarea, select, summary, [role=slider], [tabindex="0"]';
 
 const HOLD_MS = 500;
 
@@ -120,12 +114,14 @@ class KeepPlace extends Component<{
  * Lays out a feed with the inspector of its selected row: beside the feed
  * while the feed keeps `minMain` pixels, otherwise in a drawer over it.
  *
- * Opening moves focus to the title, closing returns it to the opener (or
- * `returnFocus`). Up and Down on the panel call `onStep` for the next row.
+ * Opening moves focus to the title, as does choosing another item while it is
+ * docked. Closing returns it to the opener (or `returnFocus`). Escape closes the
+ * panel from anywhere in feed or panel; Up and Down on the panel call `onStep`.
  */
 export function Inspector({
   open,
   onClose,
+  itemId,
   title,
   meta,
   content,
@@ -138,6 +134,8 @@ export function Inspector({
 }: {
   open: boolean;
   onClose: () => void;
+  /** Tells one item from the next. */
+  itemId: string | null;
   title: ReactNode;
   /** Faint text beside the title, e.g. the HTTP status. */
   meta?: ReactNode;
@@ -151,8 +149,8 @@ export function Inspector({
   /** The feed; a function learns whether the panel is docked beside it. */
   children: ReactNode | ((docked: boolean) => ReactNode);
   /**
-   * On a console page: takes the rest of a tall screen, where the feed and the
-   * panel scroll on their own. The feed brings a `CONSOLE_PANE_CLASS` box.
+   * On a console page: takes the rest of a roomy screen, where the feed and the
+   * panel scroll on their own. The feed brings a `ConsolePane`.
    */
   fill?: boolean;
 }) {
@@ -186,22 +184,40 @@ export function Inspector({
       target?.focus({ preventScroll: true });
     };
   }, [docked]);
-
-  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (event.defaultPrevented) return;
-    if (event.key === 'Escape' && docked) {
-      event.preventDefault();
-      onClose();
+  // Another row was opened beside the panel: go to it, as on the first one.
+  // Steps and links from inside the panel keep focus where it is.
+  const shownId = useRef(itemId);
+  useEffect(() => {
+    const changed = shownId.current !== itemId;
+    shownId.current = itemId;
+    if (!docked || !changed) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && mainRef.current?.contains(active)) {
+      opener.current = active;
+    } else if (active && active !== document.body) {
       return;
     }
+    titleRef.current?.focus({ preventScroll: true });
+  }, [docked, itemId]);
+
+  const onEscape = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || !docked) return;
+    // React also hands on key presses from popups and dialogs opened here.
+    if (!event.currentTarget.contains(event.target as Node)) return;
+    event.preventDefault();
+    onClose();
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented) return;
     if (!onStep || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) {
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
       return;
     }
-    const target = event.target as HTMLElement;
-    if (target !== event.currentTarget && target.closest(INTERACTIVE)) return;
+    // A control around the panel (a focusable tab panel) does not count.
+    const control = (event.target as HTMLElement).closest(INTERACTIVE);
+    if (control && !control.contains(event.currentTarget)) return;
     event.preventDefault();
     onStep(event.key === 'ArrowDown' ? 1 : -1);
   };
@@ -209,7 +225,11 @@ export function Inspector({
   return (
     <div
       ref={frameRef}
-      className={cx('min-w-0', fill && 'tall:min-h-64 tall:flex-1')}
+      onKeyDown={onEscape}
+      className={cx(
+        'min-w-0',
+        fill && 'in-data-panes:min-h-0 in-data-panes:flex-1',
+      )}
     >
       <KeepPlace
         docked={docked}
@@ -227,8 +247,8 @@ export function Inspector({
       <div
         className={cx(
           docked && 'grid items-start',
-          fill && 'tall:h-full',
-          fill && docked && 'tall:grid-rows-[minmax(0,1fr)]',
+          fill && 'in-data-panes:h-full',
+          fill && docked && 'in-data-panes:grid-rows-[minmax(0,1fr)]',
         )}
         style={
           docked
@@ -243,7 +263,8 @@ export function Inspector({
           ref={mainRef}
           className={cx(
             'min-w-0',
-            fill && 'tall:flex tall:h-full tall:flex-col',
+            fill &&
+              'in-data-panes:flex in-data-panes:h-full in-data-panes:min-h-0 in-data-panes:flex-col',
           )}
         >
           {typeof children === 'function' ? children(docked) : children}
@@ -254,7 +275,7 @@ export function Inspector({
             onKeyDown={onKeyDown}
             className={cx(
               'sticky top-[calc(var(--shell-top)+1rem)] max-h-[calc(100dvh-var(--shell-chrome)-2rem)] surface-raise overflow-y-auto rounded-md px-5 py-4',
-              fill && 'tall:static tall:max-h-full',
+              fill && 'in-data-panes:static in-data-panes:max-h-full',
             )}
           >
             <header className="flex items-start justify-between gap-3">
@@ -309,6 +330,40 @@ export function Inspector({
         </Drawer>
       </div>
     </div>
+  );
+}
+
+/** Moves to the item above or below in the list the detail belongs to. */
+export function InspectorSteps({
+  noun,
+  onStep,
+  canStep,
+}: {
+  /** What the list holds, e.g. "request". */
+  noun: string;
+  onStep: (direction: 1 | -1) => void;
+  canStep: { previous: boolean; next: boolean };
+}) {
+  const steps = [
+    ['Previous', 'Up', -1, canStep.previous, ChevronUp],
+    ['Next', 'Down', 1, canStep.next, ChevronDown],
+  ] as const;
+  return (
+    <span className="ml-auto flex">
+      {steps.map(([word, key, direction, possible, Icon]) => (
+        <IconButton
+          key={word}
+          label={`${word} ${noun} (${key})`}
+          data-step=""
+          // Stays focusable, so the arrow keys go on at the end of the list.
+          aria-disabled={!possible || undefined}
+          className={possible ? undefined : 'control-disabled'}
+          onClick={possible ? () => onStep(direction) : undefined}
+        >
+          <Icon aria-hidden="true" strokeWidth={1.75} />
+        </IconButton>
+      ))}
+    </span>
   );
 }
 
@@ -374,19 +429,24 @@ export function InspectorLookup({
   noun,
   id,
   state,
+  error,
   onRetry,
 }: {
   /** What the ID names, e.g. "request". */
   noun: string;
   id: string;
   state: LookupState;
+  /** What a failed read answered. */
+  error?: unknown;
   onRetry?: () => void;
 }) {
   if (state === 'failed') {
     return (
-      <EmptyState
-        title={`Could not load this ${noun}`}
-        action={<Button onClick={onRetry}>Retry</Button>}
+      <LoadFailure
+        className="mt-3"
+        what={`this ${noun}`}
+        error={error}
+        onRetry={() => onRetry?.()}
       />
     );
   }

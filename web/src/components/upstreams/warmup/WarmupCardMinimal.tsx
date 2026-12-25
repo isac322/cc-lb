@@ -33,9 +33,11 @@ import {
 } from '../../../lib/queries';
 import { ImpactDialog } from '../../kit/ImpactDialog';
 import { undoToast } from '../../kit/undoToast';
+import { LoadFailure } from '../../ui/LoadFailure';
 import {
   Button,
   cx,
+  Hint,
   Notice,
   SegmentedControl,
   Skeleton,
@@ -47,6 +49,7 @@ import { Select } from '../../ui/Select';
 import { WindowSwatch } from '../../ui/WindowSwatch';
 import { ANCHOR_CLASS } from '../connect/parts';
 import { SetupRow } from '../SetupRow';
+import { useUndoRevision } from '../undoRevision';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
 import { laneFailureAttempt } from './parts/warmupViewModel';
 import { WarmupHistoryDrawer } from './WarmupHistoryDrawer';
@@ -349,12 +352,9 @@ export function WarmupCardMinimal({
   if (!capabilitiesOf(upstream.kind).warmup) {
     return null;
   }
-  const stateKey = `${upstream.id}:${
-    upstream.warmup_dialect_plugin?.wasm_registry_id ?? ''
-  }`;
   return (
     <WarmupCardMinimalInner
-      key={stateKey}
+      key={upstream.id}
       upstream={upstream}
       credentialNoticeShown={credentialNoticeShown}
     />
@@ -419,7 +419,10 @@ function WarmupCardMinimalInner({
   }, []);
 
   const [confirmFireOpen, setConfirmFireOpen] = useState(false);
-  const [confirmClearPluginOpen, setConfirmClearPluginOpen] = useState(false);
+  // Asked only when the plugin in use has settings that would be lost.
+  const [confirmPluginOpen, setConfirmPluginOpen] = useState(false);
+  const [confirmPluginValue, setConfirmPluginValue] = useState('');
+  const undoRevision = useUndoRevision();
   const runReasonId = useId();
   const unavailableFireLane =
     fireLaneChoice !== 'both' && !fireLaneChoices.includes(fireLaneChoice)
@@ -439,6 +442,9 @@ function WarmupCardMinimalInner({
 
   const storedPluginId = upstream.warmup_dialect_plugin?.wasm_registry_id ?? '';
   const selectedPluginValue = pendingPluginValue ?? storedPluginId;
+  // The saved choice stays on show until the inventory carries it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the stored plugin is the trigger, not a read
+  useEffect(() => setPendingPluginValue(null), [storedPluginId]);
 
   useEffect(() => {
     if (leasePanels.length === 0) return;
@@ -455,18 +461,8 @@ function WarmupCardMinimalInner({
     setRevisionOverride(null);
   }, [upstream.spec_revision]);
 
-  const undoSetting = (
-    revision: number,
-    body: Parameters<typeof updateSettings.mutateAsync>[0]['body'],
-  ) => {
-    updateSettings
-      .mutateAsync({ id: upstream.id, spec_revision: revision, body })
-      .catch((err: unknown) => {
-        reportFailure('The change was not undone', err);
-      });
-  };
-
   const handleToggle = async () => {
+    if (settingsPending) return;
     const wasOn = upstream.warmup_enabled;
     try {
       const updated = await updateSettings.mutateAsync({
@@ -477,9 +473,22 @@ function WarmupCardMinimalInner({
       setStaleRevisionVisible(false);
       setRevisionOverride(null);
       undoToast({
+        key: `upstream:${upstream.id}:warmup`,
         message: `Warm-up turned ${wasOn ? 'off' : 'on'} for ${upstream.name}`,
-        onUndo: () =>
-          undoSetting(updated.spec_revision, { warmup_enabled: wasOn }),
+        onUndo: () => {
+          updateSettings
+            .mutateAsync({
+              id: upstream.id,
+              spec_revision: undoRevision(
+                updated,
+                (now) => now.warmup_enabled === !wasOn,
+              ),
+              body: { warmup_enabled: wasOn },
+            })
+            .catch((err: unknown) =>
+              reportFailure('The change was not undone', err),
+            );
+        },
       });
     } catch (err) {
       if (isStaleRevisionError(err) && isMountedRef.current) {
@@ -491,67 +500,74 @@ function WarmupCardMinimalInner({
     }
   };
 
-  // A saved plugin remounts this section (the plugin is part of its key), so
-  // the outcome is reported from the promise, which outlives it.
-  const handlePluginChange = async (val: string) => {
-    const previous = upstream.warmup_dialect_plugin;
-    if (!val) {
-      if (previous) setConfirmClearPluginOpen(true);
-      return;
-    }
-    if (val === storedPluginId) return;
-    setPendingPluginValue(val);
+  /** Saves a plugin, or none for `''`. */
+  const putPlugin = (pluginId: string, specRevision: number) =>
+    pluginId
+      ? updateSettings.mutateAsync({
+          id: upstream.id,
+          spec_revision: specRevision,
+          body: {
+            warmup_dialect_plugin: { wasm_registry_id: pluginId, config: {} },
+          },
+        })
+      : clearPlugin.mutateAsync({
+          id: upstream.id,
+          spec_revision: specRevision,
+        });
+
+  const applyPlugin = async (next: string) => {
+    const previous = storedPluginId;
+    const settingsLost = Boolean(plugin?.config_set);
+    setPendingPluginValue(next);
     try {
-      await updateSettings.mutateAsync({
-        id: upstream.id,
-        spec_revision: revisionOverride ?? upstream.spec_revision,
-        body: { warmup_dialect_plugin: { wasm_registry_id: val, config: {} } },
-      });
-      toast.success(COPY.dialectPluginSaveSuccess, {
-        duration: TOAST_DURATIONS.success,
-      });
-      if (!isMountedRef.current) return;
-      setPendingPluginValue(null);
+      const updated = await putPlugin(
+        next,
+        revisionOverride ?? upstream.spec_revision,
+      );
+      const message = `Warm-up of ${upstream.name} uses ${
+        next ? pluginNameOf(next) : 'the default request'
+      }`;
+      if (settingsLost) toast.success(message);
+      else {
+        undoToast({
+          key: `upstream:${upstream.id}:warmup-plugin`,
+          message,
+          onUndo: () => {
+            putPlugin(
+              previous,
+              undoRevision(
+                updated,
+                (now) =>
+                  (now.warmup_dialect_plugin?.wasm_registry_id ?? '') === next,
+              ),
+            ).catch((err: unknown) =>
+              reportFailure('The change was not undone', err),
+            );
+          },
+        });
+      }
       setStaleRevisionVisible(false);
       setRevisionOverride(null);
     } catch (err) {
-      if (!isStaleRevisionError(err)) {
-        reportFailure('The request plugin was not changed', err);
-      }
-      if (!isMountedRef.current) return;
-      if (isStaleRevisionError(err)) {
+      if (isStaleRevisionError(err) && isMountedRef.current) {
         setStaleRevisionVisible(true);
         setRevisionOverride(currentRevisionFromError(err));
-      } else {
-        setPendingPluginValue(null);
+        return;
       }
+      setPendingPluginValue(null);
+      reportFailure('The request plugin was not changed', err);
+    } finally {
+      setConfirmPluginOpen(false);
     }
   };
 
-  const handleClearPlugin = async () => {
-    try {
-      await clearPlugin.mutateAsync({
-        id: upstream.id,
-        spec_revision: revisionOverride ?? upstream.spec_revision,
-      });
-      toast.success(COPY.dialectPluginClearSuccess, {
-        duration: TOAST_DURATIONS.success,
-      });
-      if (!isMountedRef.current) return;
-      setPendingPluginValue(null);
-      setConfirmClearPluginOpen(false);
-      setStaleRevisionVisible(false);
-      setRevisionOverride(null);
-    } catch (err) {
-      if (!isStaleRevisionError(err)) {
-        reportFailure('The request plugin was not removed', err);
-      }
-      if (!isMountedRef.current) return;
-      if (isStaleRevisionError(err)) {
-        setStaleRevisionVisible(true);
-        setRevisionOverride(currentRevisionFromError(err));
-        setConfirmClearPluginOpen(false);
-      }
+  const handlePluginChange = (next: string) => {
+    if (settingsPending || next === storedPluginId) return;
+    if (plugin?.config_set) {
+      setConfirmPluginValue(next);
+      setConfirmPluginOpen(true);
+    } else {
+      void applyPlugin(next);
     }
   };
 
@@ -609,7 +625,7 @@ function WarmupCardMinimalInner({
         }
       });
       if (!mounted) {
-        // Card unmounted (e.g. plugin key changed while request was in flight):
+        // Card unmounted (another upstream or tab opened meanwhile):
         // skip component state/timers while preserving user-visible feedback.
         for (const lease of leases) {
           const name = laneName(lease.lane);
@@ -698,9 +714,9 @@ function WarmupCardMinimalInner({
     canEdit && (shapePlugins.length > 0 || Boolean(storedPluginId));
   const nonePluginFits =
     !storedPluginId && registry.data !== undefined && shapePlugins.length === 0;
-  const pluginName =
-    shapePlugins.find((p) => p.id === selectedPluginValue)?.name ??
-    COPY.unknownPluginTemplate.replace('{id}', selectedPluginValue);
+  const pluginNameOf = (id: string) =>
+    shapePlugins.find((p) => p.id === id)?.name ??
+    COPY.unknownPluginTemplate.replace('{id}', id);
   const vendor = PROVIDER_NAME[provider];
 
   return (
@@ -724,27 +740,31 @@ function WarmupCardMinimalInner({
             >
               History
             </Button>
-            <Button
-              data-testid="warmup-fire-now"
-              onClick={openFireConfirm}
-              // Model groups come from the summary; running before it loads
-              // would silently drop one of them.
-              disabled={
-                runBlocked != null || !summary || firing || fireWarmup.isPending
-              }
-              aria-disabled={fireCooldown || undefined}
-              aria-describedby={runBlocked ? runReasonId : undefined}
-              title={runBlocked ?? undefined}
-            >
-              {COPY.fireNowButtonLabel}
-            </Button>
+            <Hint label={runBlocked} openOnActivate={runBlocked != null}>
+              <Button
+                data-testid="warmup-fire-now"
+                onClick={openFireConfirm}
+                // Model groups come from the summary; running before it loads
+                // would silently drop one of them.
+                disabled={
+                  runBlocked == null &&
+                  (!summary || firing || fireWarmup.isPending)
+                }
+                // Not `disabled` with a reason: the keyboard must reach it.
+                aria-disabled={runBlocked != null || fireCooldown || undefined}
+                aria-describedby={runBlocked ? runReasonId : undefined}
+                className={runBlocked ? 'control-disabled' : undefined}
+              >
+                {COPY.fireNowButtonLabel}
+              </Button>
+            </Hint>
             <ToggleSwitch
               variant="compact"
               role="switch"
               aria-label="Warm-up"
               checked={upstream.warmup_enabled}
               data-testid="warmup-switch"
-              disabled={!canEdit || settingsPending}
+              disabled={!canEdit}
               title={canEdit ? undefined : 'Your role cannot change warm-up'}
               onChange={() => void handleToggle()}
               className="ml-1"
@@ -780,16 +800,11 @@ function WarmupCardMinimalInner({
           </Notice>
         ) : null}
         {summaryQ.isError ? (
-          <Notice
-            title="Could not load the warm-up status"
-            action={
-              <Button
-                loading={summaryQ.isFetching}
-                onClick={() => void summaryQ.refetch()}
-              >
-                Retry
-              </Button>
-            }
+          <LoadFailure
+            what="the warm-up status"
+            error={summaryQ.error}
+            retrying={summaryQ.isFetching}
+            onRetry={() => void summaryQ.refetch()}
           />
         ) : null}
         {leasePanels.map(({ lane, heldBy }) => (
@@ -897,8 +912,7 @@ function WarmupCardMinimalInner({
                   data-testid="warmup-plugin-select"
                   className="w-full"
                   value={selectedPluginValue}
-                  onChange={(val) => void handlePluginChange(val)}
-                  disabled={settingsPending}
+                  onChange={handlePluginChange}
                   aria-label={COPY.dialectPluginLabel}
                   allLabel={COPY.defaultPluginOption}
                   options={[
@@ -921,7 +935,9 @@ function WarmupCardMinimalInner({
                 />
               </div>
             ) : (
-              <span className="font-medium text-text">{pluginName}</span>
+              <span className="font-medium text-text">
+                {pluginNameOf(selectedPluginValue)}
+              </span>
             )}
             {plugin?.config_set ? (
               <span className="text-body-sm text-text-faint">
@@ -978,14 +994,26 @@ function WarmupCardMinimalInner({
           ) : null}
         </ImpactDialog>
         <ImpactDialog
-          open={confirmClearPluginOpen}
-          title={`Remove ${pluginName} from warm-up?`}
-          stops={['Warm-up goes back to the default request.']}
-          lost={plugin?.config_set ? ['The plugin’s saved settings.'] : []}
-          confirmLabel={COPY.confirmClearPluginConfirmLabel}
-          pending={clearPlugin.isPending}
-          onCancel={() => setConfirmClearPluginOpen(false)}
-          onConfirm={() => void handleClearPlugin()}
+          open={confirmPluginOpen}
+          title={
+            confirmPluginValue
+              ? `Use ${pluginNameOf(confirmPluginValue)} instead of ${pluginNameOf(storedPluginId)}?`
+              : `Remove ${pluginNameOf(storedPluginId)} from warm-up?`
+          }
+          stops={
+            confirmPluginValue
+              ? []
+              : ['Warm-up goes back to the default request.']
+          }
+          lost={['The plugin’s saved settings.']}
+          confirmLabel={
+            confirmPluginValue
+              ? 'Replace plugin'
+              : COPY.confirmClearPluginConfirmLabel
+          }
+          pending={settingsPending}
+          onCancel={() => setConfirmPluginOpen(false)}
+          onConfirm={() => void applyPlugin(confirmPluginValue)}
         />
       </SetupRow>
       <WarmupHistoryDrawer

@@ -134,7 +134,7 @@ for (const viewport of [
     };
 
     await searchTrigger.focus();
-    await page.keyboard.press('Control+k');
+    await page.keyboard.press('ControlOrMeta+k');
     await expectOpenPalette();
     if (viewport.width < 768) {
       await expect(palette).toHaveCSS('width', `${viewport.width}px`);
@@ -158,16 +158,16 @@ for (const viewport of [
     for (const change of changes) {
       expect(Object.keys(change).sort()).toEqual(['component', 'key', 'reason', 'ref', 'source']);
     }
-    await expect(page).toHaveURL(/\/connect$/);
+    await expect(page).toHaveURL(/\/connect\?tool=claude$/);
     await search.fill('zzzz-no-matching-command');
     await expect(palette.getByText('No matches found.', { exact: true })).toBeVisible();
     await expect(options).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expectClosedPalette();
     await expect(searchTrigger).toBeFocused();
-    await expect(page).toHaveURL(/\/connect$/);
+    await expect(page).toHaveURL(/\/connect\?tool=claude$/);
 
-    await page.keyboard.press('Control+k');
+    await page.keyboard.press('ControlOrMeta+k');
     await expectOpenPalette();
     await expectResult('go to plugins', 'Plugins');
     await page.keyboard.press('Enter');
@@ -201,5 +201,38 @@ for (const viewport of [
     const errorsOnly = page.getByRole('button', { name: 'Errors only', exact: true });
     await expect(errorsOnly).toBeVisible();
     await expect(errorsOnly).toHaveAttribute('aria-pressed', 'true');
+  });
+}
+
+for (const { system, userAgent, opens, ignored } of [
+  {
+    system: 'Windows',
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+    opens: 'Control+k',
+    ignored: 'Meta+k',
+  },
+  {
+    system: 'a Mac',
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+    opens: 'Meta+k',
+    // In a text field this deletes to the end of the line.
+    ignored: 'Control+k',
+  },
+]) {
+  test.describe(`on ${system}`, () => {
+    test.use({ userAgent });
+    test(`${opens} opens the command palette and ${ignored} does not`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await installFixtures(page, 'dark', { registry: 'populated', referencesFail: false });
+      await page.goto('/connect');
+      await expect(page.getByRole('button', { name: /^Search or jump to/ })).toBeVisible();
+      const palette = page.getByRole('dialog', { name: paletteName, exact: true });
+      await page.keyboard.press(ignored);
+      await page.keyboard.press(opens);
+      // Had both keys counted, the second would have closed it again.
+      await expect(palette).toBeVisible();
+      await page.keyboard.press(opens);
+      await expect(palette).toBeHidden();
+    });
   });
 }

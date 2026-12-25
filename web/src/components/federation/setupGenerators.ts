@@ -568,6 +568,10 @@ export function parseAndValidateMatchClaims(
         error: null,
       };
     }
+    if (idpPreset === 'entra_id') {
+      // Entra ID does not say whether an email was verified.
+      return { claims: { exact_claims: { tid: '<tenant-id>' } }, error: null };
+    }
     if (idpPreset === 'cloudflare_access') {
       return {
         claims: { sub_exact: '<cloudflare-access-sub>' },

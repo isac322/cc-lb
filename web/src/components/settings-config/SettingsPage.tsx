@@ -18,14 +18,12 @@ import {
 import { useLocale } from '../../lib/locale';
 import { useConfigEditor, useConfigHistory } from '../../lib/queries';
 import { useElementWidth } from '../kit/useElementWidth';
+import { useShellTitle } from '../layout/shellTitle';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
 import { Button, cx, Notice, SECTION_LINK_CLASS } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
-import {
-  ConfigPlace,
-  ConfigPlaceSkeleton,
-  ConfigUnavailable,
-} from './ConfigPlace';
+import { ConfigPlace, ConfigPlaceSkeleton } from './ConfigPlace';
 import { DisplaySettings } from './DisplaySettings';
 import {
   adoptServerVersion,
@@ -33,12 +31,12 @@ import {
   isBehind,
   isLocallyEdited,
   loadLatestKeepingEdits,
-  restartFrom,
   useSettingsDraft,
 } from './draftStore';
 import { HistoryBackup } from './HistoryBackup';
 import { IssueList, type ListedIssue } from './IssueList';
 import { updateSettingsMarker, useRestartPending } from './marker';
+import { PlaceHeading } from './PlaceHeading';
 import { ProviderCredentials } from './ProviderCredentials';
 import { ReviewDialog } from './ReviewDialog';
 import { SaveBar } from './SaveBar';
@@ -61,10 +59,10 @@ import {
   listChanges,
   localError,
   mayOpenPlace,
-  missingProviderFields,
   OTHER_PLACES,
   type PlaceId,
   pathContains,
+  providerErrors,
   reportIssues,
   reportIsValid,
   rowForPath,
@@ -115,6 +113,15 @@ function focusSetting(path: string): boolean {
   return true;
 }
 
+/** The title of the open place, or of the page while no place is shown. */
+function focusTitle() {
+  for (const id of ['settings-place-title', 'page-title']) {
+    const title = document.getElementById(id);
+    title?.focus({ preventScroll: true });
+    if (title && document.activeElement === title) return;
+  }
+}
+
 export function SettingsPage({
   search,
   hash,
@@ -122,23 +129,44 @@ export function SettingsPage({
 }: {
   search: SettingsSearchParams;
   hash: string;
-  onNavigate: (next: SettingsSearchParams) => void;
+  onNavigate: (
+    next: SettingsSearchParams,
+    options?: { replace?: boolean },
+  ) => void;
 }) {
   const can = useOrdinaryPermission();
   const canEdit = can('config:update');
   const { effective: locale } = useLocale();
   const editor = useConfigEditor();
   const history = useConfigHistory();
-  const data = editor.data;
+  const latest = editor.data;
   const draft = useSettingsDraft();
-  const save = useSettingsSave(data);
+  const newer = Boolean(latest && draft && isBehind(draft, latest));
+  // Until the newer version is loaded, the edits are compared with the file
+  // they were made on; the other person's changes are not among them.
+  const data = useMemo(
+    () =>
+      newer && latest && draft
+        ? { ...latest, file_config: draft.file }
+        : latest,
+    [newer, latest, draft],
+  );
+  const localErrors = useRef(false);
+  /** Where the keyboard goes once the review has closed. */
+  const afterReview = useRef<{ path: string } | 'title' | null>(null);
+  const save = useSettingsSave(latest, {
+    hasLocalErrors: () => localErrors.current,
+    onWritten: () => {
+      afterReview.current = 'title';
+    },
+  });
   const restart = useRestartPending();
 
   const missing = draft === null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `missing` starts over after a reset.
   useEffect(() => {
-    if (data) adoptServerVersion(data);
-  }, [data, missing]);
+    if (latest) adoptServerVersion(latest);
+  }, [latest, missing]);
 
   // Without the server settings most of the page is gone, and so is its section
   // list; the few places left are links under the reason.
@@ -146,15 +174,18 @@ export function SettingsPage({
   const stillOpen = OTHER_PLACES.filter(({ id }) => mayOpenPlace(id, can));
 
   // ── Place ──
-  const requested: PlaceId | null = isPlace(search.category)
-    ? search.category
-    : search.field
+  // A setting says itself where it is now; older links name its old place.
+  const requested: PlaceId | null =
+    search.field &&
+    (!isPlace(search.category) || isConfigPlace(search.category))
       ? (classifyConfigLeaf(search.field).categoryId as PlaceId)
-      : hash === 'workload-identities'
-        ? 'credentials'
-        : search.category
-          ? 'network'
-          : null;
+      : isPlace(search.category)
+        ? search.category
+        : hash === 'workload-identities'
+          ? 'credentials'
+          : search.category
+            ? 'network'
+            : null;
   const place = requested ?? 'network';
   const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
   // The width at which `@2xl` puts the list beside the settings.
@@ -164,6 +195,7 @@ export function SettingsPage({
   const placeLabel =
     [...CONFIG_PLACES, ...OTHER_PLACES].find((entry) => entry.id === place)
       ?.label ?? '';
+  useShellTitle(null, requested ? placeLabel : undefined);
 
   // ── Draft, problems, changes ──
   const validation = useMemo(() => {
@@ -199,7 +231,13 @@ export function SettingsPage({
   const issues = useMemo((): ListedIssue[] => {
     if (!model || !data) return [];
     const local = model.leaves.flatMap((leaf): ListedIssue[] => {
-      if (!leaf.modified || !leaf.active || leaf.unknown) return [];
+      if (
+        !leaf.modified ||
+        !leaf.active ||
+        leaf.unknown ||
+        pathContains(ADMIN_PROVIDERS_PATH, leaf.pathString)
+      )
+        return [];
       const message = localError(
         leaf.pathString,
         scalarInfo(data.schema, leaf.schema),
@@ -210,16 +248,21 @@ export function SettingsPage({
         ? [{ path: leaf.pathString, message, severity: 'error', code: 'local' }]
         : [];
     });
-    const missing = changes.some(
+    const providers = changes.some(
       (change) => change.path === ADMIN_PROVIDERS_PATH,
     )
-      ? missingProviderFields(data.schema, model.source).map(
-          (path): ListedIssue => ({
-            path,
-            message: `Provider ${Number(/\d+/.exec(path)?.[0] ?? 0) + 1} needs a value`,
-            severity: 'error',
-            code: 'local',
-          }),
+      ? providerErrors(data.schema, model.source).map(
+          ({ path, message, missing }): ListedIssue => {
+            const name = `Provider ${Number(/\d+/.exec(path)?.[0] ?? 0) + 1}`;
+            return {
+              path,
+              message: missing
+                ? `${name} needs a value`
+                : `${name}: ${message}`,
+              severity: 'error',
+              code: 'local',
+            };
+          },
         )
       : [];
     const secrets = SECRET_PATHS.flatMap((path): ListedIssue[] => {
@@ -228,11 +271,14 @@ export function SettingsPage({
         ? [{ path, message, severity: 'error', code: 'local' }]
         : [];
     });
-    const own = [...local, ...secrets, ...missing];
+    const own = [...local, ...secrets, ...providers];
     const named = new Set(own.map((issue) => issue.path));
     return [...own, ...reported.filter((issue) => !named.has(issue.path))];
   }, [changes, data, locale, model, replacements, reported]);
   const hasLocalErrors = issues.some((issue) => issue.code === 'local');
+  useLayoutEffect(() => {
+    localErrors.current = hasLocalErrors;
+  }, [hasLocalErrors]);
   // Announcing a problem waits until the value is typed; saving does not.
   const [typing, setTypingPath] = useState<string | null>(null);
   const typingTimer = useRef<number | undefined>(undefined);
@@ -286,8 +332,8 @@ export function SettingsPage({
       !(typing !== null && pathContains(typing, issue.path)),
   );
   const pendingRestart = useMemo(
-    () => (data && model ? countAwaitingRestart(data, model) : null),
-    [data, model],
+    () => (latest && model ? countAwaitingRestart(latest, model) : null),
+    [latest, model],
   );
   const edited = draft !== null && isLocallyEdited(draft);
   useEffect(() => {
@@ -308,6 +354,13 @@ export function SettingsPage({
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [conflicts, setConflicts] = useState<readonly string[]>([]);
+  // They stand above the settings, usually outside the window.
+  const conflictsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (conflicts.length === 0) return;
+    conflictsRef.current?.scrollIntoView({ block: 'center' });
+    conflictsRef.current?.focus({ preventScroll: true });
+  }, [conflicts]);
   const setOpen = useCallback((path: string, open: boolean) => {
     setOpenRows((current) => {
       if (current.has(path) === open) return current;
@@ -317,6 +370,16 @@ export function SettingsPage({
       return next;
     });
   }, []);
+  // However a row was opened, closing it leaves the keyboard on its button.
+  const shownRows = useRef(openRows);
+  useEffect(() => {
+    const closed = [...shownRows.current].find((path) => !openRows.has(path));
+    shownRows.current = openRows;
+    if (closed && document.activeElement === document.body)
+      document
+        .querySelector<HTMLElement>(`[data-config-path="${closed}"] button`)
+        ?.focus({ preventScroll: true });
+  }, [openRows]);
   const groups = useMemo(
     () =>
       model && data && isConfigPlace(place)
@@ -360,6 +423,9 @@ export function SettingsPage({
   const errorPaths = shownErrors.map((issue) => issue.path).join();
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of them moves the row or the bar.
   useLayoutEffect(keepEditedRowInView, [bar.height, openRows, errorPaths]);
+  // A row that opens gets its focus only after that.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each opened row counts.
+  useEffect(keepEditedRowInView, [openRows]);
 
   // ── Jump to a setting ──
   const [target, setTarget] = useState<string | null>(search.field ?? null);
@@ -422,9 +488,7 @@ export function SettingsPage({
     (query: string) => searchSettings(model, data?.schema ?? null, query),
     [data, model],
   );
-  const behind = Boolean(
-    data && draft && save.stage === null && isBehind(draft, data),
-  );
+  const behind = newer && save.stage === null;
   const errorPlaces = shownErrors
     .filter((issue) => issue.path)
     .map((issue) => classifyConfigLeaf(issue.path).categoryId);
@@ -468,72 +532,48 @@ export function SettingsPage({
           </Notice>
         ) : null}
         {data && editor.isError ? (
-          <Notice
-            tone="warning"
-            title="These settings may be out of date"
-            action={
-              <Button
-                loading={editor.isFetching}
-                onClick={() => void editor.refetch()}
-              >
-                Retry
-              </Button>
-            }
-          >
-            The latest version could not be loaded.
-          </Notice>
+          <LoadFailure
+            stale
+            what="the settings"
+            error={editor.error}
+            retrying={editor.isFetching}
+            onRetry={() => void editor.refetch()}
+          />
         ) : null}
-        {behind && data ? (
-          <Notice
-            tone="danger"
-            title="Someone saved a newer version of these settings"
-            action={
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  onClick={() => {
-                    save.clearProblem();
-                    setConflicts(loadLatestKeepingEdits(data));
-                  }}
-                >
-                  Load latest and keep my changes
-                </Button>
+        {conflicts.length > 0 ? (
+          <div
+            ref={conflictsRef}
+            tabIndex={-1}
+            className="rounded-md outline-none focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            <Notice
+              tone="warning"
+              title="Changed by you and by someone else"
+              action={
                 <Button
                   variant="ghost"
                   onClick={() => {
-                    save.clearProblem();
-                    restartFrom(data);
+                    setConflicts([]);
+                    focusTitle();
                   }}
                 >
-                  Discard mine
+                  Dismiss
                 </Button>
+              }
+            >
+              <div className="flex flex-col gap-2">
+                <span>Your values are kept. Check them before you save.</span>
+                <IssueList
+                  issues={conflicts.map((path) => ({
+                    path,
+                    message: 'changed on both sides',
+                    severity: 'warning',
+                  }))}
+                  onOpen={reveal}
+                />
               </div>
-            }
-          >
-            Your changes are kept but cannot be saved yet.
-          </Notice>
-        ) : null}
-        {conflicts.length > 0 ? (
-          <Notice
-            tone="warning"
-            title="Changed by you and by someone else"
-            action={
-              <Button variant="ghost" onClick={() => setConflicts([])}>
-                Dismiss
-              </Button>
-            }
-          >
-            <div className="flex flex-col gap-2">
-              <span>Your values are kept. Check them before you save.</span>
-              <IssueList
-                issues={conflicts.map((path) => ({
-                  path,
-                  message: 'changed on both sides',
-                  severity: 'warning',
-                }))}
-                onOpen={reveal}
-              />
-            </div>
-          </Notice>
+            </Notice>
+          </div>
         ) : null}
         {reported.length > 0 && !save.reviewing ? (
           <Notice
@@ -564,6 +604,8 @@ export function SettingsPage({
           validation={validation}
           save={save}
           configError={editor.error}
+          retrying={editor.isFetching}
+          onRetry={() => void editor.refetch()}
         />
       );
     if (denied)
@@ -590,17 +632,15 @@ export function SettingsPage({
       );
     if (!data && editor.isError)
       return (
-        <ConfigUnavailable
-          title={placeLabel}
-          action={
-            <Button
-              loading={editor.isFetching}
-              onClick={() => void editor.refetch()}
-            >
-              Retry
-            </Button>
-          }
-        />
+        <>
+          <PlaceHeading title={placeLabel} />
+          <LoadFailure
+            what="the settings"
+            error={editor.error}
+            retrying={editor.isFetching}
+            onRetry={() => void editor.refetch()}
+          />
+        </>
       );
     if (!context) return <ConfigPlaceSkeleton title={placeLabel} />;
     return (
@@ -639,6 +679,17 @@ export function SettingsPage({
               <SettingsSearch
                 initialText={search.q ?? ''}
                 search={searchFor}
+                missing={
+                  latest
+                    ? null
+                    : editor.isError
+                      ? 'Could not load the settings'
+                      : 'Loading the settings'
+                }
+                onClear={() => {
+                  if (search.q)
+                    onNavigate({ ...search, q: undefined }, { replace: true });
+                }}
                 onActivate={(result, query) => {
                   if (result.path) setTarget(result.path);
                   onNavigate({
@@ -678,7 +729,7 @@ export function SettingsPage({
           {content()}
         </div>
       </div>
-      {data && draft ? (
+      {latest && draft ? (
         <SaveBar
           save={save}
           count={changes.length}
@@ -689,18 +740,23 @@ export function SettingsPage({
             const first = shownErrors.find((issue) => issue.path);
             if (first) reveal(first.path);
             // A problem of the whole file is explained in the review.
-            else save.review(true);
+            else save.showProblems();
           }}
-          hasLocalErrors={hasLocalErrors}
           writable={writable}
           behind={behind}
           storedOnServer={draft.onServer && !edited}
+          onLoadLatest={() => {
+            save.clearProblem();
+            // An open row would put back a value of the older version.
+            setOpenRows(new Set());
+            setConflicts(loadLatestKeepingEdits(latest));
+          }}
+          onGone={focusTitle}
           onDiscarded={() => {
             setOpenRows(new Set());
+            setConflicts([]);
             // The bar that had the focus is gone.
-            document
-              .getElementById('settings-place-title')
-              ?.focus({ preventScroll: true });
+            focusTitle();
           }}
         />
       ) : null}
@@ -722,8 +778,30 @@ export function SettingsPage({
           }
           problem={save.reviewing ? save.problem : null}
           onOpenSetting={(path) => {
+            // The dialog holds the focus until it is gone.
+            afterReview.current = { path };
             save.closeReview();
-            reveal(path);
+          }}
+          finalFocus={() => {
+            const next = afterReview.current;
+            afterReview.current = null;
+            if (next === null) {
+              // Opened from the menu, the pressed item is gone.
+              setTimeout(() => {
+                if (document.activeElement !== document.body) return;
+                document
+                  .querySelector<HTMLElement>(
+                    '[data-testid="settings-save-bar"] [aria-haspopup]',
+                  )
+                  ?.focus();
+              });
+              return true;
+            }
+            queueMicrotask(() => {
+              if (next === 'title') focusTitle();
+              else reveal(next.path);
+            });
+            return false;
           }}
         />
       ) : null}

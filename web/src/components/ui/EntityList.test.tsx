@@ -3,6 +3,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react';
 import { useState } from 'react';
@@ -145,7 +146,11 @@ describe('EntityList', () => {
     );
     expect(screen.getByText('No things match “nope”')).toBeDefined();
     expect(screen.queryByText('Nothing yet')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    fireEvent.click(
+      within(screen.getByTestId('entity-list-no-match')).getByRole('button', {
+        name: 'Clear search',
+      }),
+    );
     expect(onClear).toHaveBeenCalledTimes(1);
   });
 
@@ -199,45 +204,74 @@ describe('EntityList', () => {
     );
   });
 
-  test('filter and clear buttons remain usable while URL navigation is pending', async () => {
-    const navigation = Promise.withResolvers<void>();
-    const change = vi.fn(() => navigation.promise);
-    const clear = vi.fn(() => navigation.promise);
+  test('filters are named radio groups, and each chip removes its own filter', async () => {
+    const remove = vi.fn();
+    const change = vi.fn();
     const user = createSdkUser();
     render(
       <EntityToolbar
         entity="upstream"
         query=""
         onSearch={vi.fn()}
-        activeLabels={['Subscription']}
-        onClear={clear}
-        sort={{ value: 'name', label: 'Name', options: [], onChange: vi.fn() }}
+        activeFilters={[
+          { label: 'Off', onRemove: vi.fn() },
+          { label: 'Subscription', onRemove: remove },
+        ]}
+        sort={{
+          value: 'name',
+          label: 'Name',
+          options: [
+            { id: 'name', label: 'Name' },
+            { id: 'usage', label: 'Usage' },
+          ],
+          onChange: change,
+        }}
       >
         <EntityFilter
           title="Status"
           value="all"
-          options={[{ id: 'disabled', label: 'Disabled' }]}
-          onChange={change}
+          options={[
+            { id: 'all', label: 'Any' },
+            { id: 'disabled', label: 'Off' },
+          ]}
+          onChange={vi.fn()}
         />
       </EntityToolbar>,
     );
-    try {
-      await user.click(screen.getByRole('button', { name: 'Filter' }));
-      const option = await screen.findByRole('button', { name: 'Disabled' });
-      await user.click(option);
-      expect(option.hasAttribute('aria-busy')).toBe(false);
-      await user.click(option);
-      expect(change.mock.calls).toEqual([['disabled'], ['disabled']]);
-      await user.keyboard('{Escape}');
-      const reset = screen.getByRole('button', {
-        name: 'Clear active filters',
-      });
-      await user.click(reset);
-      expect(reset.hasAttribute('aria-busy')).toBe(false);
-      expect(clear).toHaveBeenCalledOnce();
-    } finally {
-      navigation.resolve();
-    }
+    const trigger = screen.getByRole('button', { name: 'Filter' });
+    await user.click(trigger);
+    const group = await screen.findByRole('radiogroup', { name: 'Status' });
+    expect(
+      within(group).getByRole('radio', { name: 'Any', checked: true }),
+    ).toBeDefined();
+    await user.keyboard('{Escape}');
+
+    await user.click(
+      screen.getByRole('button', { name: 'Clear filter: Subscription' }),
+    );
+    expect(remove).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(trigger);
+
+    await user.click(screen.getByRole('button', { name: /^Sort/ }));
+    await user.click(await screen.findByRole('radio', { name: 'Usage' }));
+    expect(change).toHaveBeenCalledExactlyOnceWith('usage');
+    await waitFor(() => expect(screen.queryByRole('radiogroup')).toBeNull());
+  });
+
+  test('from the search, Down enters the rows and Enter opens the first one', async () => {
+    const user = createSdkUser();
+    const { onSelect } = renderList(
+      items(9),
+      { q: '', filter: 'all', sort: 'name' },
+      'id-0',
+    );
+    const input = screen.getByRole('searchbox');
+    await user.type(input, 'item c');
+    await user.keyboard('{Enter}');
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('id-2');
+    input.focus();
+    await user.keyboard('{ArrowDown}');
+    expect(document.activeElement?.getAttribute('data-entity-id')).toBe('id-2');
   });
 
   test('the list is one tab stop, on the selected row', () => {

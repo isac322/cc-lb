@@ -30,6 +30,22 @@ export function useSetAllowedUpstreams() {
   });
 }
 
+/**
+ * Runs a write unless another one to this principal is under way. `isPending`
+ * is published a render late, so a second click in the same instant sees none.
+ */
+export function useSingleWrite(principalId: string) {
+  const client = useQueryClient();
+  return (write: () => void) => {
+    const running = client.isMutating({
+      mutationKey: PRINCIPAL_WRITE_MUTATION_KEY,
+      predicate: ({ state }) =>
+        (state.variables as { id?: string } | undefined)?.id === principalId,
+    });
+    if (running === 0) write();
+  };
+}
+
 /** One sentence for the form that failed to save. */
 export function saveErrorText(error: unknown): string {
   if (isEditConflict(error)) {

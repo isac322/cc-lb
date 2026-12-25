@@ -184,7 +184,7 @@ export function Select({
         className={cx(
           size === 'sm' ? INPUT_SM_CLASS : INPUT_CLASS,
           'group/select flex items-center justify-between gap-2 cursor-pointer shrink-0 text-left',
-          'data-[popup-open]:border-accent data-[disabled]:control-disabled',
+          'press not-data-[disabled]:hover:border-text-faint data-[popup-open]:border-accent data-[disabled]:control-disabled',
           className,
         )}
       >

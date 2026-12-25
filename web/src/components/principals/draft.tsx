@@ -70,6 +70,23 @@ export function SaveFailure({
   );
 }
 
+/**
+ * For a button that its own click takes away: focus goes on to Save when there
+ * is something to save, else to the title.
+ */
+export function handOverFocus(from: HTMLElement) {
+  const scope =
+    from.closest<HTMLElement>('[role="dialog"]') ??
+    from.closest<HTMLElement>('form');
+  requestAnimationFrame(() => {
+    if (from.isConnected) return;
+    scope?.querySelector<HTMLElement>('[data-save]:not(:disabled)')?.focus();
+    if (scope && !scope.contains(document.activeElement)) {
+      scope.querySelector<HTMLElement>('[tabindex="-1"]')?.focus();
+    }
+  });
+}
+
 /** Shown when the record changed while the form was open. */
 export function ConflictNotice({
   subject,
@@ -92,10 +109,23 @@ export function ConflictNotice({
       >
         Your edits are still here.
         <div className="mt-3 flex flex-wrap gap-2">
-          <Button disabled={!ready} onClick={onKeep}>
+          <Button
+            disabled={!ready}
+            onClick={(event) => {
+              handOverFocus(event.currentTarget);
+              onKeep();
+            }}
+          >
             Load latest and keep my changes
           </Button>
-          <Button variant="ghost" disabled={!ready} onClick={onDiscard}>
+          <Button
+            variant="ghost"
+            disabled={!ready}
+            onClick={(event) => {
+              handOverFocus(event.currentTarget);
+              onDiscard();
+            }}
+          >
             Discard mine
           </Button>
         </div>
@@ -112,13 +142,16 @@ export function DraftFooter({
   left,
   onCancel,
   onSave,
+  form,
 }: {
   dirty: boolean;
   saving: boolean;
   disabled?: boolean;
   left?: ReactNode;
   onCancel: () => void;
-  onSave: () => void;
+  onSave?: () => void;
+  /** ID of the form Save submits, so Enter in its fields saves too. */
+  form?: string;
 }) {
   return (
     <>
@@ -128,6 +161,9 @@ export function DraftFooter({
       </Button>
       <Button
         variant="primary"
+        data-save=""
+        type={form ? 'submit' : 'button'}
+        form={form}
         loading={saving}
         disabled={disabled || !dirty}
         onClick={onSave}

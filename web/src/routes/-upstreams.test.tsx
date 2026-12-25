@@ -395,7 +395,11 @@ describe('detail header', () => {
     await headerLink('Billing not checked');
     server.replies = {};
     fireEvent.click(
-      await screen.findByRole('button', { name: 'Retry this month' }),
+      within(
+        (await screen.findByText('Could not load this month')).closest(
+          '[role]',
+        ) as HTMLElement,
+      ).getByRole('button', { name: 'Retry' }),
     );
     await waitFor(() =>
       expect(header().textContent).not.toContain('Billing not checked'),
@@ -636,7 +640,7 @@ test('Compare limits and back keep focus on the way back', async () => {
   fireEvent.click(
     await screen.findByRole('button', { name: 'Compare limits' }),
   );
-  const back = await screen.findByRole('button', { name: 'Back to list' });
+  const back = await screen.findByRole('button', { name: 'All upstreams' });
   await waitFor(() => expect(document.activeElement).toBe(back));
 
   fireEvent.click(back);
@@ -742,6 +746,32 @@ describe('turning off and deleting', () => {
     );
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     await waitFor(() => expect(within(list()).queryByText('main')).toBeNull());
+  });
+
+  test('the delete dialog names a credit grant that would be lost', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('openai_api_key', 'paid')],
+      replies: {
+        'upstreams/id-paid/usage': keyUsage({
+          credit_grant: {
+            total_amount_usd_micros: 500_000_000,
+            baseline_spent_usd_micros: 0,
+            observed_spend_usd_micros: 0,
+            estimated_remaining_usd_micros: 500_000_000,
+            tracking_start_unix_secs: nowSecs() - HOUR,
+            label: 'Startup credits',
+            superseded_by_billing_stop: false,
+            updated_at_unix_secs: nowSecs(),
+          },
+        }),
+      },
+    });
+    await renderUpstreams('?selectedId=id-paid');
+    await screen.findByText('Startup credits');
+    await openMenu('paid', 'Delete');
+    expect((await screen.findByRole('alertdialog')).textContent).toContain(
+      'The credit grant “Startup credits”.',
+    );
   });
 
   // What crates/cc-lb-admin/src/rbac/catalog.rs grants the built-in role.
@@ -1181,9 +1211,12 @@ describe('tabs', () => {
     await renderUpstreams(`?selectedId=id-main${query}`);
     await waitFor(() => expect(document.getElementById(id)).not.toBeNull());
     expect((await tab(name)).getAttribute('aria-selected')).toBe('true');
-    expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toEqual(
-      query === '&view=requests' ? [document.getElementById(id)] : [],
-    );
+    // The list brings its selected row into view on its own.
+    expect(
+      vi
+        .mocked(Element.prototype.scrollIntoView)
+        .mock.contexts.filter((element) => (element as Element).id !== ''),
+    ).toEqual(query === '&view=requests' ? [document.getElementById(id)] : []);
   });
 });
 
@@ -1273,6 +1306,45 @@ describe('Connection', () => {
 });
 
 describe('links into the page', () => {
+  test('Back returns to the tab left through a status link', async () => {
+    fakeServer({
+      upstreams: [upstreamOf('anthropic_oauth', 'main', { status: rejected })],
+    });
+    const { router } = await renderUpstreams('?selectedId=id-main');
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: /Sign-in rejected, not serving$/,
+      }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ view: 'setup' }),
+    );
+    router.history.back();
+    await waitFor(() =>
+      expect(router.state.location.search).not.toMatchObject({ view: 'setup' }),
+    );
+    expect(router.state.location.search).toMatchObject({
+      selectedId: 'id-main',
+    });
+  });
+
+  test('Tokens or Cost is part of the address', async () => {
+    fakeServer({ upstreams: [upstreamOf('openai_api_key', 'paid')] });
+    const { router } = await renderUpstreams('?selectedId=id-paid&metric=cost');
+    const metric = await screen.findByRole('radiogroup', { name: 'Metric' });
+    expect(
+      within(metric)
+        .getByRole('radio', { name: 'Cost' })
+        .getAttribute('aria-checked'),
+    ).toBe('true');
+    fireEvent.click(within(metric).getByRole('radio', { name: 'Tokens' }));
+    await waitFor(() =>
+      expect(router.state.location.search).not.toMatchObject({
+        metric: 'cost',
+      }),
+    );
+  });
+
   test('?view=setup survives another choice', async () => {
     fakeServer({
       upstreams: [

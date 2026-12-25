@@ -183,7 +183,7 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     await expect(
       page.getByRole('dialog', { name: /Cache keepalive settings/i }),
     ).toBeVisible();
-    const target = { component: 'switch', label: 'OpenAI Responses GPT-5.6+ keepalive' };
+    const target = { component: 'switch', label: 'Renew OpenAI Responses caches' };
     const openaiKeepalive = page.getByRole('switch', { name: target.label });
     await expect(openaiKeepalive).toBeVisible();
     const sdk = uiSdkFor(page);
@@ -367,8 +367,8 @@ for (const width of [390, 1440]) {
     await page.locator('[data-session-id]').first().click();
     await expect(page.getByRole('region', { name: 'Pause 1 timeline' })).toBeVisible();
     await expect(page.getByRole('region', { name: 'Pause 2 timeline' })).toBeVisible();
-    await expect(page.getByText(/^idle from 11-10 23:58:00/)).toBeVisible();
-    await expect(page.getByText(/^Next message at 11-11 00:03:20/)).toBeVisible();
+    await expect(page.getByText(/^idle from yesterday, 23:58:00/)).toBeVisible();
+    await expect(page.getByText(/^Next message today, 00:03:20/)).toBeVisible();
     const drawer = page.getByRole('dialog', { name: 'Cache keepalive sessions' });
     await expect(drawer.getByRole('table')).toHaveCount(0);
     // Playwright role locators don't filter out trees made inert by the SDK.
@@ -385,7 +385,7 @@ for (const width of [390, 1440]) {
     const firstCycle = page.getByRole('region', { name: 'Pause 1 timeline' });
     await firstCycle.getByRole('button', { name: /^Renewal #1,/ }).click();
     await expect(page.getByRole('tooltip')).toContainText('Renewed');
-    await expect(page.getByRole('tooltip')).toContainText('11 Nov 2026, 00:02:30');
+    await expect(page.getByRole('tooltip')).toContainText('Today, 00:02:30');
     await expect(page.getByRole('tooltip')).toContainText('Seen');
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog', { name: 'Cache keepalive sessions' })).toBeVisible();

@@ -6,7 +6,6 @@ import {
   isMissingCredentialError,
 } from '../../../lib/providers';
 import type { Upstream } from '../../../lib/queries';
-import { ValueRow } from '../../kit/ValueRow';
 import { DetailFacts, DetailSection } from '../../ui/DetailPane';
 import { Button } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
@@ -19,8 +18,8 @@ import {
 import { apiKeyRemediationMessage } from '../connect/apiKeyCopy';
 import { credentialHealth } from '../connectionHealth';
 import { Fact } from '../Fact';
-import { FallbackLocationsRow } from '../FallbackLocations';
 import { SwitchToWif } from '../SwitchToWif';
+import { FallbackLocationsRow, VertexLocationRow } from '../VertexTargetRows';
 
 /** How a Vertex AI upstream with a stored Google credential signs in. */
 export function VertexConnection({
@@ -127,18 +126,13 @@ export function VertexConnection({
             }
           />
         </DetailFacts>
-        <ValueRow
-          label="Location"
-          editLabel="Edit project and location"
-          value={vertex?.location ?? 'global'}
+        <VertexLocationRow
+          upstream={upstream}
           // The header names the project.
           note={vertex?.project_id ? undefined : 'no project set'}
-          onEdit={mayReplace || mayEditTarget ? onReplace : undefined}
+          canEdit={mayEditTarget}
         />
-        <FallbackLocationsRow
-          upstream={upstream}
-          onEdit={mayReplace || mayEditTarget ? onReplace : undefined}
-        />
+        <FallbackLocationsRow upstream={upstream} canEdit={mayEditTarget} />
         {endpoint}
         {details}
       </div>

@@ -8,7 +8,7 @@ import {
 } from '@ui-sdk/react/menu';
 import { Ellipsis } from 'lucide-react';
 import { type ReactNode, useCallback, useState } from 'react';
-import { cx } from '../ui/primitives';
+import { cx, Hint } from '../ui/primitives';
 
 export type OverflowMenuItem = {
   id: string;
@@ -44,17 +44,19 @@ export function OverflowMenu({
   if (items.length === 0) return null;
   return (
     <Menu>
-      <MenuTrigger
-        ref={findHome}
-        aria-label={label}
-        className={cx(
-          'inline-flex size-11 shrink-0 items-center justify-center rounded-md bg-raise text-text-muted transition-colors hover:bg-raise-2 hover:text-text data-[open]:bg-raise-2 data-[open]:text-text lg:size-8',
-          'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
-          className,
-        )}
-      >
-        <Ellipsis aria-hidden="true" className="size-4" strokeWidth={1.75} />
-      </MenuTrigger>
+      <Hint label={label} showsName>
+        <MenuTrigger
+          ref={findHome}
+          aria-label={label}
+          className={cx(
+            'inline-flex size-11 shrink-0 items-center justify-center rounded-md bg-raise text-text-muted transition-colors press hover:bg-raise-2 hover:text-text data-[open]:bg-raise-2 data-[open]:text-text lg:size-8',
+            'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+            className,
+          )}
+        >
+          <Ellipsis aria-hidden="true" className="size-4" strokeWidth={1.75} />
+        </MenuTrigger>
+      </Hint>
       <MenuContent
         align="end"
         sideOffset={6}
@@ -77,7 +79,7 @@ export function OverflowMenu({
               onSelect={disabled ? undefined : item.onSelect}
               render={!disabled && item.to ? <Link {...item.to} /> : undefined}
               className={cx(
-                'flex min-h-11 items-start gap-2.5 rounded-sm px-2.5 py-3 text-body no-underline outline-none data-[highlighted]:bg-raise-2 lg:min-h-8 lg:py-1.5',
+                'press flex min-h-11 items-start gap-2.5 rounded-sm px-2.5 py-3 text-body no-underline outline-none data-[highlighted]:bg-raise-2 lg:min-h-8 lg:py-1.5',
                 disabled
                   ? 'cursor-not-allowed text-text-faint'
                   : 'cursor-pointer',

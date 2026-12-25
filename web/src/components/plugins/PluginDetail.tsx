@@ -1,44 +1,71 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { Copy, ScrollText, Trash2 } from 'lucide-react';
-import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
+import { Menu, MenuContent, MenuItem, MenuTrigger } from '@ui-sdk/react/menu';
+import { ChevronDown, Copy, ScrollText, Trash2 } from 'lucide-react';
+import {
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { auditLink } from '../../lib/links';
 import { formatAbsolute } from '../../lib/locale';
 import { useNumbers } from '../../lib/numbers';
-import { PROVIDER_LABELS, type ProviderFamily } from '../../lib/providers';
+import {
+  capabilitiesOf,
+  PROVIDER_LABELS,
+  type ProviderFamily,
+  providerOf,
+} from '../../lib/providers';
 import {
   type PluginEntry,
   type PluginReference,
+  qk,
+  type Upstream,
   useDefaultPluginChain,
   useDeleteDefaultChainEntry,
   useInsertDefaultChainEntry,
   usePatchPlugin,
   usePluginReferences,
+  useUpstreams,
 } from '../../lib/queries';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { CopyField } from '../kit/CopyField';
+import { DirtyGuardDialog, useDirtyGuard } from '../kit/DirtyGuard';
 import { InspectorGroup } from '../kit/Inspector';
 import { OverflowMenu } from '../kit/OverflowMenu';
 import { undoToast } from '../kit/undoToast';
 import { ValueRow } from '../kit/ValueRow';
 import { OpenSearchContext } from '../layout/RouteStates';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
 import {
   Button,
   buttonClassName,
   cx,
   INPUT_CLASS,
-  Notice,
   SECTION_LINK_CLASS,
   Section,
   Skeleton,
 } from '../ui/primitives';
+import { FILTERS_UNDO } from './DefaultPluginChainsEditor';
 import { usePluginDeletePermission } from './PluginCatalog';
 import { PluginDeleteDialog } from './PluginDeleteDialog';
-import { pluginSummary, SLOTS, slotName, supportsSlot } from './slots/model';
+import {
+  isShipped,
+  pluginSummary,
+  SLOTS,
+  slotName,
+  sortReferences,
+  supportsSlot,
+  supportsWarmup,
+} from './slots/model';
 
 /** The uses shown before "Show all". */
 const USES_SHOWN = 8;
@@ -181,7 +208,11 @@ function WhereUsed({
   references: ReturnType<typeof usePluginReferences>;
 }) {
   const [showAll, setShowAll] = useState(false);
-  const all = refs.data?.references;
+  const references = refs.data?.references;
+  const all = useMemo(
+    () => references && sortReferences(references),
+    [references],
+  );
   // The header says when nothing uses it.
   if (all?.length === 0 && !refs.isError) return null;
   let body: ReactNode;
@@ -189,14 +220,11 @@ function WhereUsed({
     body = <PermissionState headingLevel={3} />;
   } else if (!all) {
     body = refs.isError ? (
-      <Notice
-        tone="danger"
-        title="Could not load where it is used"
-        action={
-          <Button loading={refs.isFetching} onClick={() => void refs.refetch()}>
-            Retry
-          </Button>
-        }
+      <LoadFailure
+        what="where it is used"
+        error={refs.error}
+        onRetry={refs.refetch}
+        retrying={refs.isFetching}
       />
     ) : (
       <div aria-hidden="true" className="border-t border-row">
@@ -214,20 +242,13 @@ function WhereUsed({
     body = (
       <>
         {refs.isError ? (
-          <Notice
-            tone="warning"
-            title="Could not refresh this list"
-            action={
-              <Button
-                loading={refs.isFetching}
-                onClick={() => void refs.refetch()}
-              >
-                Retry
-              </Button>
-            }
-          >
-            These are the uses that loaded last.
-          </Notice>
+          <LoadFailure
+            stale
+            what="where it is used"
+            error={refs.error}
+            onRetry={refs.refetch}
+            retrying={refs.isFetching}
+          />
         ) : null}
         <ul className="border-t border-row">
           {(showAll ? all : all.slice(0, USES_SHOWN)).map((reference) => (
@@ -278,6 +299,41 @@ function UseRow({
   );
 }
 
+/** The upstreams whose warm-up requests this plugin can change. */
+function WarmupUpstreams({ upstreams }: { upstreams: Upstream[] }) {
+  return (
+    <Menu>
+      <MenuTrigger className={buttonClassName('secondary')}>
+        Choose an upstream
+        <ChevronDown aria-hidden="true" strokeWidth={1.75} className="size-4" />
+      </MenuTrigger>
+      <MenuContent
+        align="end"
+        sideOffset={6}
+        collisionPadding={8}
+        className="glass-strong z-50 max-h-[min(24rem,var(--available-height))] min-w-52 max-w-[min(20rem,calc(100vw-1rem))] overflow-y-auto rounded-md p-1 outline-none"
+      >
+        {upstreams.map(({ id, name }) => (
+          <MenuItem
+            key={id}
+            value={id}
+            label={name}
+            render={
+              <Link
+                to="/upstreams"
+                search={{ selectedId: id, view: 'setup' }}
+              />
+            }
+            className="flex min-h-11 cursor-pointer items-center rounded-sm px-2.5 py-1.5 text-body text-text no-underline outline-none wrap-anywhere data-[highlighted]:bg-raise-2 lg:min-h-8"
+          >
+            {name}
+          </MenuItem>
+        ))}
+      </MenuContent>
+    </Menu>
+  );
+}
+
 const LINK_BUTTON = cx(buttonClassName('secondary'), 'no-underline');
 
 function UseIt({ plugin }: { plugin: PluginEntry }) {
@@ -287,24 +343,56 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
   const insert = useInsertDefaultChainEntry();
   const remove = useDeleteDefaultChainEntry();
   const openSearch = useContext(OpenSearchContext);
-  if (!isRouter && !isShape) return null;
+  const mayWarmUp = useOrdinaryPermission()('upstreams:update');
+  const upstreams = useUpstreams().data?.upstreams;
   const inDefaults = defaults.data?.entries.some(
     (entry) => entry.wasm_registry_id === plugin.id,
   );
-  const addToDefaults = () =>
+  // The pending state arrives a render late, so a double click would pass it.
+  const adding = useRef(false);
+  const defaultsLink = useRef<HTMLAnchorElement>(null);
+  const [added, setAdded] = useState(false);
+  useEffect(() => {
+    if (!added || !inDefaults) return;
+    setAdded(false);
+    // The link took the place of the pressed button.
+    const active = document.activeElement;
+    if (!active || active === document.body) defaultsLink.current?.focus();
+  }, [added, inDefaults]);
+  if (!isRouter && !isShape) return null;
+  const warmable = !mayWarmUp
+    ? []
+    : (upstreams ?? [])
+        .filter(
+          ({ kind }) =>
+            capabilitiesOf(kind).warmup &&
+            supportsWarmup(plugin, providerOf(kind)),
+        )
+        .sort((a, b) => a.name.localeCompare(b.name));
+  const addToDefaults = () => {
+    if (adding.current) return;
+    adding.current = true;
     insert.mutate(
       { slot: 'router', wasm_registry_id: plugin.id, position: 'last' },
       {
-        onSuccess: (created) =>
+        onSettled: () => {
+          adding.current = false;
+        },
+        onSuccess: (created) => {
+          setAdded(true);
           undoToast({
+            key: FILTERS_UNDO,
             message: `${plugin.name} added`,
             onUndo: () =>
               remove.mutate({ id: created.id, revision: created.revision }),
-          }),
+          });
+        },
       },
     );
+  };
   const openDefaults = (
     <Link
+      ref={defaultsLink}
       to="/plugins"
       search={{ plugin: undefined, action: undefined, tab: 'defaults' }}
       className={LINK_BUTTON}
@@ -340,14 +428,10 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
             )
           }
         />
-        {isShape ? (
+        {warmable.length > 0 ? (
           <UseRow
             title="For warm-up requests"
-            action={
-              <Button onClick={() => openSearch?.('Edit warm-up of ')}>
-                Choose an upstream
-              </Button>
-            }
+            action={<WarmupUpstreams upstreams={warmable} />}
           />
         ) : null}
       </ul>
@@ -357,64 +441,81 @@ function UseIt({ plugin }: { plugin: PluginEntry }) {
 
 function LabelRow({ plugin }: { plugin: PluginEntry }) {
   const patch = usePatchPlugin();
+  const queryClient = useQueryClient();
   const [draft, setDraft] = useState<string | null>(null);
-  const save = () =>
+  const label = draft?.trim() || null;
+  const dirty = draft !== null && label !== (plugin.label ?? null);
+  const close = () => setDraft(null);
+  const guard = useDirtyGuard({
+    dirty,
+    onDiscard: close,
+    searchKeys: ['plugin', 'tab'],
+  });
+  const save = () => {
+    if (!dirty || patch.isPending) return;
     patch.mutate(
-      {
-        id: plugin.id,
-        label: draft?.trim() || null,
-        revision: plugin.revision,
-      },
+      { id: plugin.id, label, revision: plugin.revision },
       {
         onSuccess: () => {
           toast.success('Label saved');
-          setDraft(null);
+          close();
         },
+        // "Try again" needs the revision that is current now.
+        onError: () =>
+          void queryClient.invalidateQueries({ queryKey: qk.pluginRegistry }),
       },
     );
+  };
   return (
-    <ValueRow
-      label="Label"
-      value={plugin.label ?? <span className="text-text-faint">No label</span>}
-      editLabel="Edit label"
-      onEdit={() => setDraft(plugin.label ?? '')}
-      editor={
-        draft === null ? null : (
-          <form
-            aria-busy={patch.isPending || undefined}
-            data-testid="plugin-label-edit-form"
-            className="flex flex-wrap gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              save();
-            }}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && !patch.isPending) setDraft(null);
-            }}
-          >
-            <Input
-              type="text"
-              aria-label="Plugin label"
-              value={draft}
-              disabled={patch.isPending}
-              onChange={(event) => setDraft(event.target.value)}
-              className={cx(INPUT_CLASS, 'min-w-0 flex-1 basis-48')}
-            />
-            <Button
-              type="submit"
-              variant="primary"
-              loading={patch.isPending}
-              disabled={(draft.trim() || null) === (plugin.label ?? null)}
+    <>
+      <ValueRow
+        label="Label"
+        value={
+          plugin.label ?? <span className="text-text-faint">No label</span>
+        }
+        editLabel="Edit label"
+        onEdit={() => setDraft(plugin.label ?? '')}
+        editor={
+          draft === null ? null : (
+            <form
+              aria-busy={patch.isPending || undefined}
+              data-testid="plugin-label-edit-form"
+              className="flex flex-wrap gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                save();
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && !patch.isPending) {
+                  guard.guardClose(close);
+                }
+              }}
             >
-              Save
-            </Button>
-            <Button disabled={patch.isPending} onClick={() => setDraft(null)}>
-              Cancel
-            </Button>
-          </form>
-        )
-      }
-    />
+              <Input
+                type="text"
+                aria-label="Plugin label"
+                value={draft}
+                disabled={patch.isPending}
+                onChange={(event) => setDraft(event.target.value)}
+                className={cx(INPUT_CLASS, 'min-w-0 flex-1 basis-48')}
+              />
+              <Button
+                type="submit"
+                variant="primary"
+                loading={patch.isPending}
+                disabled={!dirty}
+              >
+                Save
+              </Button>
+              <Button disabled={patch.isPending} onClick={close}>
+                Cancel
+              </Button>
+            </form>
+          )
+        }
+      />
+      <DirtyGuardDialog guard={guard} subject={`the label of ${plugin.name}`} />
+    </>
   );
 }
 
@@ -422,7 +523,7 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
   const can = useOrdinaryPermission();
   const { context, bytesHuman, exact } = useNumbers();
   const hooks = Object.entries(plugin.hook_metadata ?? {});
-  const shipped = plugin.is_builtin && plugin.size_bytes === 0;
+  const shipped = isShipped(plugin);
   const added = new Date(plugin.uploaded_at_unix_secs * 1000);
   return (
     <Section title="File and technical details">
@@ -451,7 +552,9 @@ function Technical({ plugin }: { plugin: PluginEntry }) {
           </dl>
         </div>
         <div className="grid gap-4 md:grid-cols-2">
-          <CopyField label="SHA-256" value={plugin.sha256_hex} />
+          {shipped ? null : (
+            <CopyField label="SHA-256" value={plugin.sha256_hex} />
+          )}
           <CopyField label="Plugin ID" value={plugin.id} />
         </div>
         {hooks.length > 0 ? (
@@ -540,12 +643,16 @@ export function PluginDetail({
                 icon: <Copy aria-hidden="true" />,
                 onSelect: () => void copy(plugin.id, 'Plugin ID'),
               },
-              {
-                id: 'copy-sha',
-                label: 'Copy SHA-256',
-                icon: <Copy aria-hidden="true" />,
-                onSelect: () => void copy(plugin.sha256_hex, 'SHA-256'),
-              },
+              ...(isShipped(plugin)
+                ? []
+                : [
+                    {
+                      id: 'copy-sha',
+                      label: 'Copy SHA-256',
+                      icon: <Copy aria-hidden="true" />,
+                      onSelect: () => void copy(plugin.sha256_hex, 'SHA-256'),
+                    },
+                  ]),
               {
                 id: 'audit',
                 label: 'Open in Audit',

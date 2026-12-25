@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type {
   OpenaiOauthCompatOverride,
@@ -13,25 +13,23 @@ import {
 } from '../../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { InspectorGroup } from '../../kit/Inspector';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import { ValueRow } from '../../kit/ValueRow';
 import { ChoiceRows } from '../../plugins/slots/ChainPath';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { NoMatches } from '../../ui/NoMatches';
-import {
-  Button,
-  ConfirmDialog,
-  Drawer,
-  Notice,
-  Section,
-} from '../../ui/primitives';
+import { Button, ConfirmDialog, Drawer, Section } from '../../ui/primitives';
 import { SearchInput } from '../../ui/SearchInput';
 import {
   ConflictNotice,
   changedKeys,
   DraftFooter,
+  handOverFocus,
   isEditConflict,
   mergeDraft,
   SaveFailure,
 } from '../draft';
+import { useSingleWrite } from '../page/accessMutations';
 import {
   COMPAT_GROUPS,
   type CompatField,
@@ -57,6 +55,8 @@ export function OpenaiOauthCompatDrawer({
   onOpenChange: (open: boolean) => void;
 }) {
   const update = useUpdatePrincipalOpenaiOauthCompat();
+  const once = useSingleWrite(principal.id);
+  const searchRef = useRef<HTMLInputElement>(null);
   const principals = usePrincipals(false);
   const config = useConfigEditor();
   const saving = update.isPending;
@@ -108,6 +108,7 @@ export function OpenaiOauthCompatDrawer({
     if (saving) return;
     guard.guardClose(() => onOpenChange(false));
   };
+  useOverlayHistory(open, close);
 
   const setValue = (key: CompatKey, value: string) => {
     if (
@@ -129,6 +130,9 @@ export function OpenaiOauthCompatDrawer({
   const save = () => {
     if (!dirty || locked) return;
     setFailure(null);
+    once(write);
+  };
+  const write = () =>
     update.mutate(
       {
         id: principal.id,
@@ -157,7 +161,6 @@ export function OpenaiOauthCompatDrawer({
         },
       },
     );
-  };
   const keepMine = () => {
     if (!latest) return;
     const merged = mergeDraft<OpenaiOauthCompatOverride>({
@@ -275,7 +278,8 @@ export function OpenaiOauthCompatDrawer({
                 <Button
                   variant="ghost"
                   disabled={locked}
-                  onClick={() => {
+                  onClick={(event) => {
+                    handOverFocus(event.currentTarget);
                     setDraft({});
                     setEditingKey(null);
                   }}
@@ -284,7 +288,7 @@ export function OpenaiOauthCompatDrawer({
                 </Button>
               ) : null
             }
-            onCancel={close}
+            onCancel={() => onOpenChange(false)}
             onSave={save}
           />
         }
@@ -292,6 +296,17 @@ export function OpenaiOauthCompatDrawer({
         <div
           className="flex flex-col gap-6 px-4 py-5"
           data-testid="openai-oauth-compat-drawer"
+          onKeyDown={(event) => {
+            const row =
+              event.target instanceof Element
+                ? event.target.closest('[data-editing]')
+                : null;
+            if (event.key !== 'Escape' || !row) return;
+            // Closes the row first, the drawer second.
+            event.preventDefault();
+            event.stopPropagation();
+            setEditingKey(null);
+          }}
         >
           {conflict ? (
             <ConflictNotice
@@ -308,17 +323,16 @@ export function OpenaiOauthCompatDrawer({
           ) : null}
           {policyMissing ? (
             <div data-testid="openai-oauth-compat-policy-unavailable">
-              <Notice
-                tone="warning"
-                title="Could not load the server defaults"
-                action={<Button onClick={() => config.refetch()}>Retry</Button>}
-              >
-                Read-only until they load.
-              </Notice>
+              <LoadFailure
+                what="the server defaults"
+                error={config.error}
+                onRetry={config.refetch}
+              />
             </div>
           ) : null}
 
           <SearchInput
+            ref={searchRef}
             aria-label="Search compatibility settings"
             value={search}
             onValueChange={setSearch}
@@ -331,8 +345,10 @@ export function OpenaiOauthCompatDrawer({
               headingLevel={3}
               noun="settings"
               query={search}
-              clearLabel="Clear search"
-              onClear={() => setSearch('')}
+              onClear={() => {
+                setSearch('');
+                searchRef.current?.focus();
+              }}
             />
           ) : null}
 

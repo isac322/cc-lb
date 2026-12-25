@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, Plus, Trash2 } from 'lucide-react';
-import { type ReactNode, useId } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import {
   configKeyLabel,
   configSettingText,
@@ -8,7 +8,6 @@ import {
   setConfigValue,
   unsetConfigValue,
 } from '../../lib/configEditorModel';
-import { useLocale } from '../../lib/locale';
 import { ValueRow } from '../kit/ValueRow';
 import { Button, Notice } from '../ui/primitives';
 import { Select } from '../ui/Select';
@@ -18,6 +17,7 @@ import {
   focusField,
   IssueText,
   Risk,
+  RowEscape,
   RowValue,
 } from './SettingRowView';
 import { useSettings } from './SettingsContext';
@@ -32,11 +32,10 @@ import { keepEditedRowInView } from './scrollRoom';
 import {
   ADMIN_PROVIDERS_PATH,
   formatSetting,
-  localError,
-  missingProviderFields,
   overrideForPath,
   overrideSource,
   pathContains,
+  providerErrors,
   scalarInfo,
   schemaAtPath,
   taggedVariants,
@@ -58,16 +57,20 @@ function providerSummary(provider: JsonObject): string {
 
 function LabelledField({
   label,
+  htmlFor,
   help,
   children,
 }: {
   label: string;
+  htmlFor: string;
   help?: string;
   children: ReactNode;
 }) {
   return (
     <div className="flex flex-col gap-1">
-      <span className="text-label text-text-muted">{label}</span>
+      <label htmlFor={htmlFor} className="w-fit text-label text-text-muted">
+        {label}
+      </label>
       {children}
       {help ? (
         <span className="max-w-[65ch] text-caption text-text-faint">
@@ -78,12 +81,14 @@ function LabelledField({
   );
 }
 
+/** Fields typed for one type of a provider, while another one is chosen. */
+type KeptFields = Record<string, JsonObject>;
+
 /** How administrators sign in: an ordered list, each entry one row. */
 export function AdminProviders() {
   const { data, value, issues, canEdit, isOpen, setOpen, onChange } =
     useSettings();
   const { typing, setTyping, leaveField } = useSettings();
-  const { effective: locale } = useLocale();
   const errorId = useId();
   const listSchema = schemaAtPath(data.schema, ADMIN_PROVIDERS_PATH);
   const variants =
@@ -103,29 +108,79 @@ export function AdminProviders() {
     getConfigValue(value, ADMIN_PROVIDERS_PATH) ?? [],
     filed ?? [],
   );
-  const missing = changed ? missingProviderFields(data.schema, value) : [];
+  const errors = changed ? providerErrors(data.schema, value) : [];
+  const rootRef = useRef<HTMLDivElement>(null);
+  const kept = useRef<(KeptFields | undefined)[]>([]);
+  // What each opened row held when it opened; Escape puts it back, and takes
+  // an added one away. The rows are told apart by position only, so this moves
+  // with them.
+  const [opened, setOpened] = useState<(JsonObject | 'added' | undefined)[]>(
+    [],
+  );
+  /** Finds the control that takes focus once the list has changed. */
+  const focusNext = useRef<((root: HTMLElement) => HTMLElement | null) | null>(
+    null,
+  );
+  useEffect(() => {
+    const find = focusNext.current;
+    focusNext.current = null;
+    if (find && rootRef.current) find(rootRef.current)?.focus();
+  });
   const override = overrideForPath(data.overrides, ADMIN_PROVIDERS_PATH);
   const write = (next: readonly JsonObject[]) =>
     onChange(setConfigValue(value, ADMIN_PROVIDERS_PATH, next) as JsonObject);
   const rowPath = (index: number) => `${ADMIN_PROVIDERS_PATH}[${index}]`;
-  const move = (from: number, to: number) => {
-    const next = [...providers];
-    [next[from], next[to]] = [
-      providers[to] as JsonObject,
-      providers[from] as JsonObject,
-    ];
-    const [fromOpen, toOpen] = [isOpen(rowPath(from)), isOpen(rowPath(to))];
-    setOpen(rowPath(from), toOpen);
-    setOpen(rowPath(to), fromOpen);
-    write(next);
+  const open = providers.map((_, index) => canEdit && isOpen(rowPath(index)));
+  if (
+    open.length !== opened.length ||
+    open.some((isOpened, index) => isOpened !== (opened[index] !== undefined))
+  )
+    setOpened(
+      open.map((isOpened, index) =>
+        isOpened ? (opened[index] ?? providers[index]) : undefined,
+      ),
+    );
+  const close = (index: number) => {
+    kept.current[index] = undefined;
+    setTyping(null);
+    setOpen(rowPath(index), false);
   };
+  /** Rearranges the rows with everything that belongs to them. */
+  const arrange = (order: readonly number[]) => {
+    kept.current = order.map((index) => kept.current[index]);
+    setOpened(order.map((index) => opened[index]));
+    for (let row = 0; row < providers.length; row += 1)
+      setOpen(rowPath(row), open[order[row] ?? -1] ?? false);
+    write(order.map((index) => providers[index] as JsonObject));
+  };
+  const move = (from: number, to: number) => {
+    const order = [...providers.keys()];
+    [order[from], order[to]] = [to, from];
+    const direction = to < from ? 'up' : 'down';
+    focusNext.current = (root) => {
+      const row = root.querySelector(`[data-config-path="${rowPath(to)}"]`);
+      return (
+        row?.querySelector<HTMLElement>(
+          `[data-move="${direction}"]:not(:disabled)`,
+        ) ??
+        row?.querySelector<HTMLElement>('[data-move]:not(:disabled)') ??
+        null
+      );
+    };
+    arrange(order);
+  };
+  const addButton = (root: HTMLElement) =>
+    root.querySelector<HTMLElement>('[data-add-provider]');
   const remove = (index: number) => {
-    for (let row = index; row < providers.length; row += 1)
-      setOpen(rowPath(row), isOpen(rowPath(row + 1)));
-    write(providers.filter((_, position) => position !== index));
+    // The row that takes its place, or "Add" after the last one.
+    focusNext.current = (root) =>
+      root.querySelector<HTMLElement>(
+        `[data-config-path="${rowPath(index)}"] button`,
+      ) ?? addButton(root);
+    arrange([...providers.keys()].filter((position) => position !== index));
   };
   return (
-    <div data-config-path={ADMIN_PROVIDERS_PATH} tabIndex={-1}>
+    <div ref={rootRef} data-config-path={ADMIN_PROVIDERS_PATH} tabIndex={-1}>
       {override ? (
         <p className="max-w-[65ch] pb-3 text-body-sm text-text-muted">
           {`cc-lb runs with ${overrideSource(override)}; the list here applies only after you remove that.`}
@@ -169,9 +224,9 @@ export function AdminProviders() {
                   fallback: schema.default ?? undefined,
                   label: text?.name ?? configKeyLabel(key),
                   help: text ? text.help : info.description,
-                  error: missing.includes(fieldPath)
-                    ? 'Enter a value.'
-                    : localError(fieldPath, info, current, locale),
+                  error:
+                    errors.find((error) => error.path === fieldPath)?.message ??
+                    null,
                 };
               })
               .sort(
@@ -192,11 +247,33 @@ export function AdminProviders() {
                   error: issue.severity === 'error',
                 })),
             ];
-            const editing = canEdit && isOpen(path);
+            const editing = open[index] === true;
             return (
-              <div
+              <RowEscape
                 key={index}
                 data-config-path={path}
+                open={editing}
+                subject={name}
+                changed={() =>
+                  opened[index] === 'added'
+                    ? Object.keys(provider).length > 1
+                    : !isSameJson(provider, opened[index])
+                }
+                onRestore={() => {
+                  const before = opened[index];
+                  if (!before || before === 'added') return;
+                  const next = [...providers];
+                  next[index] = before;
+                  write(next);
+                }}
+                onClose={() => {
+                  if (opened[index] !== 'added') {
+                    close(index);
+                    return;
+                  }
+                  setTyping(null);
+                  remove(index);
+                }}
                 onBlur={(event) => {
                   const next = event.relatedTarget;
                   // The form is left by going elsewhere, not by opening one of
@@ -231,9 +308,13 @@ export function AdminProviders() {
                   editor={
                     editing ? (
                       <div className="flex max-w-form flex-col gap-3">
-                        <LabelledField label="Type">
+                        <LabelledField
+                          label="Type"
+                          htmlFor={`${errorId}-${index}-type`}
+                        >
                           <Select
                             className="w-full"
+                            id={`${errorId}-${index}-type`}
                             data-field-path={`${path}.${variant?.property ?? 'kind'}`}
                             aria-label={`${name}, type`}
                             value={variant?.kind ?? ''}
@@ -245,12 +326,22 @@ export function AdminProviders() {
                             }))}
                             onChange={(kind) => {
                               if (kind === variant?.kind) return;
+                              // Going back brings the first type's fields back.
+                              const fieldsOf: KeptFields = {
+                                ...kept.current[index],
+                                ...(variant
+                                  ? { [variant.kind]: provider }
+                                  : {}),
+                              };
+                              kept.current[index] = fieldsOf;
+                              const { id: _, ...known } = fieldsOf[kind] ?? {};
                               const next = [...providers];
                               next[index] = {
                                 [variant?.property ?? 'kind']: kind,
                                 ...(provider.id === undefined
                                   ? {}
                                   : { id: provider.id }),
+                                ...known,
                               };
                               write(next);
                             }}
@@ -259,6 +350,7 @@ export function AdminProviders() {
                         {fields.map((field) => (
                           <LabelledField
                             key={field.key}
+                            htmlFor={`${errorId}-${index}-${field.key}`}
                             label={
                               field.required
                                 ? field.label
@@ -267,6 +359,8 @@ export function AdminProviders() {
                             help={field.help}
                           >
                             <ScalarEditor
+                              id={`${errorId}-${index}-${field.key}`}
+                              emptyIsDefault={!field.required}
                               label={`${name}, ${field.label.toLowerCase()}`}
                               path={field.path}
                               info={field.info}
@@ -327,13 +421,14 @@ export function AdminProviders() {
                                 ? fields.find((field) => field.error)
                                 : undefined;
                               if (broken) focusField(broken.path);
-                              else setOpen(path, false);
+                              else close(index);
                             }}
                           >
                             Done
                           </Button>
                           <Button
                             variant="ghost"
+                            data-move="up"
                             disabled={index === 0}
                             aria-label={`Move ${name} up`}
                             iconLeft={
@@ -348,6 +443,7 @@ export function AdminProviders() {
                           </Button>
                           <Button
                             variant="ghost"
+                            data-move="down"
                             disabled={index === providers.length - 1}
                             aria-label={`Move ${name} down`}
                             iconLeft={
@@ -375,7 +471,7 @@ export function AdminProviders() {
                     </>
                   }
                 />
-              </div>
+              </RowEscape>
             );
           })}
         </div>
@@ -383,10 +479,12 @@ export function AdminProviders() {
       {canEdit ? (
         <div className="flex flex-wrap items-center gap-2 pt-3">
           <Button
+            data-add-provider=""
             iconLeft={<Plus aria-hidden="true" strokeWidth={1.75} />}
             onClick={() => {
               const first = variants[0];
               const path = rowPath(providers.length);
+              setOpened([...opened, 'added']);
               setOpen(path, true);
               setTyping(path);
               requestAnimationFrame(() => {
@@ -404,7 +502,9 @@ export function AdminProviders() {
           {changed ? (
             <Button
               variant="ghost"
-              onClick={() =>
+              onClick={() => {
+                kept.current = [];
+                focusNext.current = addButton;
                 onChange(
                   (filed === undefined
                     ? unsetConfigValue(value, ADMIN_PROVIDERS_PATH)
@@ -413,8 +513,8 @@ export function AdminProviders() {
                         ADMIN_PROVIDERS_PATH,
                         cloneJson(filed),
                       )) as JsonObject,
-                )
-              }
+                );
+              }}
             >
               Undo changes to this list
             </Button>

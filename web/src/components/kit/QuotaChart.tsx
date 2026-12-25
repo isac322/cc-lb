@@ -16,6 +16,7 @@ import {
 } from '../../lib/colors';
 import type { HistorySeries } from '../../lib/hooks/useLimitHistory';
 import { useLocale, useTimezone } from '../../lib/locale';
+import { useNumbers } from '../../lib/numbers';
 import { formatQuotaPercent } from '../../lib/quotaSeverity';
 import { useMediaQuery } from '../layout/useMediaQuery';
 import { cx, Skeleton } from '../ui/primitives';
@@ -59,11 +60,6 @@ const TOOLTIP_WIDTH = 184;
 const HEIGHT = 200;
 const PHONE_HEIGHT = 150;
 const DAY = 86_400;
-const COMPACT = new Intl.NumberFormat('en-US', {
-  notation: 'compact',
-  maximumFractionDigits: 1,
-});
-
 function useTimeFormats() {
   const { effective: locale } = useLocale();
   const { effective: timeZone } = useTimezone();
@@ -556,6 +552,7 @@ export function CreditChart({
   height?: number;
   className?: string;
 }) {
+  const { compact } = useNumbers();
   const max = useMemo(
     () =>
       niceCeiling(
@@ -580,17 +577,17 @@ export function CreditChart({
         width: 1.5,
         filled: false,
         hold: true,
-        format: ({ at, value }) => text.get(at) ?? COMPACT.format(value ?? 0),
+        format: ({ at, value }) => text.get(at) ?? compact(value ?? 0),
       },
     ];
-  }, [credits]);
+  }, [credits, compact]);
   return (
     <TimePlot
       lines={lines}
       range={range}
       max={max}
       marks={[
-        { value: max, label: COMPACT.format(max) },
+        { value: max, label: compact(max) },
         { value: 0, label: '0' },
       ]}
       ariaLabel={ariaLabel}

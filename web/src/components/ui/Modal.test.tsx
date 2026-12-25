@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { checkPattern, settle } from '@ui-sdk/core/testing';
 import { useState } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { Button, ConfirmDialog, Modal } from './primitives';
 
@@ -114,6 +114,66 @@ describe('Modal geometry and slots (D1-D6)', () => {
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(document.activeElement).toBe(opener);
     });
+  });
+
+  it('stays open through the second click of a double click', async () => {
+    function Opener() {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>
+            Add
+          </button>
+          <Modal open={open} onOpenChange={setOpen} title="Add upstream">
+            <input aria-label="Name" />
+          </Modal>
+        </>
+      );
+    }
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1_000);
+    onTestFinished(() => now.mockRestore());
+    const user = createSdkUser();
+    render(<Opener />);
+    await user.click(screen.getByRole('button', { name: 'Add' }));
+    const dialog = await screen.findByRole('dialog');
+    await act(settle);
+    const outside = dialog.parentElement as HTMLElement;
+    now.mockReturnValue(1_250);
+    await user.click(outside);
+    expect(screen.getByRole('dialog')).toBe(dialog);
+
+    now.mockReturnValue(2_000);
+    await user.click(outside);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('a final-focus function that answers true returns to the opener', async () => {
+    function Editor() {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>
+            Review
+          </button>
+          <Modal
+            open={open}
+            onOpenChange={setOpen}
+            title="Review changes"
+            finalFocus={() => true}
+          >
+            Two changes
+          </Modal>
+        </>
+      );
+    }
+    const user = createSdkUser();
+    render(<Editor />);
+    const opener = screen.getByRole('button', { name: 'Review' });
+    await user.click(opener);
+    await screen.findByRole('dialog');
+    await act(settle);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(document.activeElement).toBe(opener));
   });
 
   it('blocks Escape, outside press, and the close control until dismissal unlocks', async () => {

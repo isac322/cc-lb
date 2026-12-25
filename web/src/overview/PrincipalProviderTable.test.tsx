@@ -5,7 +5,7 @@ import {
   screen,
   within,
 } from '@testing-library/react';
-import type { ReactNode } from 'react';
+import { type ComponentProps, type ReactNode, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   DashboardUsageResponse,
@@ -13,7 +13,7 @@ import type {
   UsageBucket,
 } from '../lib/api';
 import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../lib/providers';
-import { PrincipalProviderTable } from './PrincipalProviderTable';
+import { PrincipalProviderTable as Table } from './PrincipalProviderTable';
 import {
   type MergedPrincipalUsage,
   mergePrincipalProviderUsage,
@@ -23,9 +23,27 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children, to }: { children: ReactNode; to: string }) => (
     <a href={to}>{children}</a>
   ),
-  useNavigate: () => vi.fn(),
+  useRouter: () => ({
+    navigate: vi.fn(),
+    buildLocation: ({ to }: { to: string }) => ({ publicHref: to }),
+    history: { createHref: (href: string) => href },
+  }),
 }));
 afterEach(cleanup);
+
+/** The table with the order that its section keeps in the address. */
+function PrincipalProviderTable(
+  props: Omit<ComponentProps<typeof Table>, 'ascending' | 'onSort'>,
+) {
+  const [ascending, setAscending] = useState(false);
+  return (
+    <Table
+      {...props}
+      ascending={ascending}
+      onSort={() => setAscending(!ascending)}
+    />
+  );
+}
 
 function row(
   name: string,
@@ -70,7 +88,6 @@ function show(rows: MergedPrincipalUsage[]) {
       rows={rows}
       providers={['anthropic']}
       loading={false}
-      error={false}
     />,
   );
 }
@@ -98,7 +115,6 @@ describe('PrincipalProviderTable pricing truth', () => {
           ]}
           providers={['anthropic', 'openai']}
           loading={false}
-          error={false}
         />,
       );
       const principal = screen.getByTestId('multi-provider-principal-row');
@@ -224,7 +240,6 @@ describe('PrincipalProviderTable with every provider', () => {
           rows={[{ ...base, providers: { [last]: base.providers.anthropic } }]}
           providers={providers}
           loading={false}
-          error={false}
         />,
       );
       const label = PROVIDER_LABELS[last];
@@ -272,7 +287,6 @@ describe('PrincipalProviderTable with every provider', () => {
           rows={[row('Ada', 'priced', 2_500_000)]}
           providers={['anthropic']}
           loading={false}
-          error={false}
           filter="zzzz"
           onClearFilter={clear}
         />,

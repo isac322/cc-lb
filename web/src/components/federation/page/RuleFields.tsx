@@ -7,11 +7,14 @@ import { Plus, X } from 'lucide-react';
 import {
   type FocusEvent,
   type ReactNode,
+  useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import type { FederationJitNameSource } from '../../../lib/api';
+import { type LocaleContext, useNumbers } from '../../../lib/numbers';
 import { useUpstreams } from '../../../lib/queries';
 import { DefaultPluginChainsSummary } from '../../plugins/DefaultPluginChainsEditor';
 import { LimitsEditor } from '../../principals/LimitsEditor';
@@ -73,6 +76,11 @@ const CONDITIONS: Record<
     placeholder: 'example.com',
   },
 };
+/** Examples for the claims that the presets start with. */
+const CLAIM_PLACEHOLDERS: Record<string, string> = {
+  tid: '00000000-0000-0000-0000-000000000000',
+  repository: 'owner/repository',
+};
 const CONDITION_FIELDS = Object.keys(CONDITIONS) as ConditionField[];
 
 const NAME_SOURCES: readonly {
@@ -122,6 +130,7 @@ function ConditionRow({
   onBlur: (event: FocusEvent) => void;
 }) {
   const kind = CONDITIONS[row.field];
+  const valueRef = useRef<HTMLInputElement>(null);
   const noteId = useId();
   const list = isListField(row.field);
   const invalid = error ? true : undefined;
@@ -169,6 +178,8 @@ function ConditionRow({
               />
             ) : null}
             <Input
+              ref={valueRef}
+              data-condition-value=""
               data-agent-secret=""
               aria-label={
                 row.field === 'exact_claim' ? 'Claim value' : kind.label
@@ -184,7 +195,9 @@ function ConditionRow({
                 row.field.startsWith('email') ? INPUT_CLASS : MONO_INPUT_CLASS
               }
               placeholder={
-                list && row.values.length > 0 ? 'Add another' : kind.placeholder
+                list && row.values.length > 0
+                  ? 'Add another'
+                  : (CLAIM_PLACEHOLDERS[row.claim.trim()] ?? kind.placeholder)
               }
               value={row.value}
               onBlur={onBlur}
@@ -223,12 +236,13 @@ function ConditionRow({
                     label={`Remove ${row.field === 'groups_any' ? 'group' : 'audience'} ${value}`}
                     className="lg:h-7 lg:w-7"
                     disabled={disabled}
-                    onClick={() =>
+                    onClick={() => {
                       onChange({
                         ...row,
                         values: row.values.filter((item) => item !== value),
-                      })
-                    }
+                      });
+                      valueRef.current?.focus();
+                    }}
                   >
                     <X strokeWidth={1.75} />
                   </IconButton>
@@ -268,7 +282,13 @@ function UpstreamPicker({
   disabled: boolean;
 }) {
   const query = useUpstreams();
-  const upstreams = query.data?.upstreams ?? [];
+  const upstreams = useMemo(
+    () =>
+      [...(query.data?.upstreams ?? [])].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true }),
+      ),
+    [query.data],
+  );
   const unknown = value.filter(
     (id) => !upstreams.some((upstream) => upstream.id === id),
   );
@@ -303,7 +323,7 @@ function UpstreamPicker({
         <span className="text-body-sm text-text-muted">No upstreams yet.</span>
       ) : null}
       {upstreams.length + unknown.length > 0 ? (
-        <ul className="grid max-h-56 grid-cols-1 gap-x-4 overflow-y-auto rounded-sm @sm:grid-cols-2">
+        <ul className="grid grid-cols-1 gap-x-4 @sm:grid-cols-2">
           {[
             ...upstreams.map(({ id, name }) => ({ id, name, known: true })),
             ...unknown.map((id) => ({ id, name: id, known: false })),
@@ -336,17 +356,19 @@ function UpstreamPicker({
   );
 }
 
-function defaultsSummary(draft: RuleDraft): string {
-  const token = `Token lasts ${durationWords(ttlSecs(draft))}`;
+function defaultsSummary(draft: RuleDraft, context: LocaleContext): string {
+  const token = `Token lasts ${durationWords(ttlSecs(draft), context)}`;
   if (draft.mode === 'explicit_principal') return token;
   const models = splitList(draft.models);
   return [
     token,
     models.length > 0 ? `models ${models.join(', ')}` : 'any model',
     draft.upstreams.length > 0
-      ? countOf(draft.upstreams.length, 'upstream')
+      ? countOf(draft.upstreams.length, 'upstream', context)
       : 'any upstream',
-    draft.limits.length > 0 ? countOf(draft.limits.length, 'cap') : 'no caps',
+    draft.limits.length > 0
+      ? countOf(draft.limits.length, 'cap', context)
+      : 'no caps',
   ].join(', ');
 }
 
@@ -371,6 +393,7 @@ export interface RuleFieldsProps {
 
 const PRINCIPAL_KINDS: Record<string, string> = {
   human: 'Person',
+  machine: 'Service',
   service: 'Service',
   break_glass: 'Admin client',
 };
@@ -388,6 +411,21 @@ export function RuleFields({
   twin,
   showEnabled = false,
 }: RuleFieldsProps) {
+  const { context } = useNumbers();
+  // Focus follows the rows: to a new one, or to what took a removed one's place.
+  const rowsRef = useRef<HTMLUListElement>(null);
+  const addRef = useRef<HTMLButtonElement>(null);
+  const focusRow = useRef<number | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when a row came or went.
+  useEffect(() => {
+    if (focusRow.current === null) return;
+    const values = rowsRef.current?.querySelectorAll<HTMLElement>(
+      '[data-condition-value]',
+    );
+    const index = Math.min(focusRow.current, (values?.length ?? 0) - 1);
+    focusRow.current = null;
+    (values?.[index] ?? addRef.current)?.focus();
+  }, [draft.conditions.length]);
   const ttlError = shown.show('ttl', errors.ttl);
   const limitsError = shown.show('limits', errors.limits);
   const [defaultsOpen, setDefaultsOpen] = useState(false);
@@ -416,7 +454,7 @@ export function RuleFields({
     <div className="@container flex flex-col gap-8">
       <Group title="Who">
         {draft.conditions.length > 0 ? (
-          <ul className="flex flex-col gap-2">
+          <ul ref={rowsRef} className="flex flex-col gap-2">
             {draft.conditions.map((row, index) => (
               <ConditionRow
                 key={row.id}
@@ -430,13 +468,14 @@ export function RuleFields({
                 )}
                 onBlur={(event) => shown.touch(`condition-${row.id}`, event)}
                 onChange={setRow}
-                onRemove={() =>
+                onRemove={() => {
+                  focusRow.current = index;
                   onChange({
                     conditions: draft.conditions.filter(
                       ({ id }) => id !== row.id,
                     ),
-                  })
-                }
+                  });
+                }}
               />
             ))}
           </ul>
@@ -451,12 +490,14 @@ export function RuleFields({
           </Notice>
         ) : null}
         <Button
+          ref={addRef}
           variant="ghost"
           className="-ml-3 self-start"
           iconLeft={<Plus strokeWidth={1.75} />}
           disabled={disabled}
           onClick={() => {
             if (!spare) return;
+            focusRow.current = draft.conditions.length;
             onChange({
               conditions: [...draft.conditions, newCondition(spare)],
             });
@@ -599,7 +640,7 @@ export function RuleFields({
 
       <Disclosure
         title="With"
-        summary={defaultsSummary(draft)}
+        summary={defaultsSummary(draft, context)}
         open={defaultsOpen || Boolean(ttlError || limitsError)}
         onOpenChange={setDefaultsOpen}
       >
@@ -612,8 +653,8 @@ export function RuleFields({
           <div className="grid grid-cols-[minmax(0,6rem)_minmax(0,8rem)] gap-2">
             <Input
               id="fed-rule-ttl"
-              type="number"
-              min={1}
+              // Not a number input: the mouse wheel changes those.
+              inputMode="numeric"
               aria-label="Token lifetime"
               aria-invalid={ttlError ? true : undefined}
               aria-describedby="fed-rule-ttl-note"

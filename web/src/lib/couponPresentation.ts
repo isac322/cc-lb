@@ -56,14 +56,6 @@ export function openAIResetLabel(resetType: string): string {
     : 'Limit reset';
 }
 
-export function couponProductLabel(grant: LimitResetGrant): string {
-  if (grant.openai_credit)
-    return openAIResetLabel(grant.openai_credit.reset_type);
-  if (isFableRebateGrant(grant)) return 'Fable reset';
-  if (grant.type === 'weekly') return 'Weekly limit reset';
-  return 'Limit reset';
-}
-
 /** Adapt presentation only. Native provider inventory and claim IDs stay intact. */
 export function couponInventory(
   data: LimitResetsResponse | undefined,
@@ -163,11 +155,14 @@ export function couponScopeLabel(
     : 'Scope not reported';
 }
 
-function couponTypeLabel(grant: LimitResetGrant): string {
-  if (grant.openai_credit)
-    return grant.openai_credit.reset_type === 'codex_rate_limits'
-      ? 'Codex limits'
-      : 'Limit reset';
+export function openAITypeLabel(resetType: string): string {
+  return resetType === 'codex_rate_limits' ? 'Codex limits' : 'Limit reset';
+}
+
+export function couponTypeLabel(grant: LimitResetGrant): string {
+  if (grant.openai_credit) {
+    return openAITypeLabel(grant.openai_credit.reset_type);
+  }
   if (isFableRebateGrant(grant)) return 'Fable reset';
   if (grant.type === 'weekly') return 'Weekly limit';
   return grant.clears.length > 0 ? couponScopeLabel(grant) : 'Limit reset';

@@ -143,10 +143,6 @@
   --color-series-latency-wait: var(--color-series-latency-wait);
 }
 
-/* A window tall enough for a console page: its rows scroll in a pane and the
-   page stands still. On a lower one the page scrolls as a whole. */
-@custom-variant tall (@media (height >= 40rem));
-
 /* `dark:` follows the app theme (data-theme on <html>), not only the OS. */
 @custom-variant dark {
   &:where([data-theme="dark"], [data-theme="dark"] *) {
@@ -576,6 +572,16 @@
   border-color: var(--color-border-disabled) !important;
   border-style: dashed !important;
 }
+/* A pressed control: one step of its own ink over whatever fill it has. */
+@utility press {
+  &:active:not(:disabled, [aria-disabled="true"]) {
+    background-image: linear-gradient(
+      color-mix(in srgb, currentColor 14%, transparent),
+      color-mix(in srgb, currentColor 14%, transparent)
+    );
+  }
+}
+
 /* Sticky table header (`thead`): opaque so rows scrolling underneath never
    show through; 12px/500 `text-faint`, sentence case, 1px line. */
 @utility table-header {
@@ -850,6 +856,35 @@ html [data-sonner-toaster][data-sonner-theme] {
   box-shadow: var(--shadow-overlay);
   font-family: var(--font-sans);
   font-size: 14px;
+}
+/* The close button of a plain toast is the one `undoToast` has: on the right,
+   32px, and 44px for touch. */
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button] {
+  position: static;
+  order: 9;
+  flex-shrink: 0;
+  width: 2rem;
+  height: 2rem;
+  margin: -0.5rem -0.5rem -0.5rem auto;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  transform: none;
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button]:hover {
+  background: var(--color-overlay-5);
+  color: var(--color-text);
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button] svg {
+  width: 1rem;
+  height: 1rem;
+}
+@media (width < 64rem) {
+  html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button] {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
 }
 
 /* ── Recharts overrides ──

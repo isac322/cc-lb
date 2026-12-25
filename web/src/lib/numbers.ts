@@ -66,6 +66,15 @@ export function exact(
   return isAmount(value) ? numberFormat(locale, 0, 20).format(value) : NONE;
 }
 
+/** Up to `digits` decimals: `3.3`, `0.25`. */
+export function decimal(
+  value: Maybe,
+  digits: number,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+): string {
+  return isAmount(value) ? numberFormat(locale, 0, digits).format(value) : NONE;
+}
+
 /** Micro-dollars as a total: `$261.07`, `<$0.01`. */
 export function cost(
   micros: Maybe,
@@ -188,6 +197,22 @@ export function latency(
     : `${Math.floor(secs / 60)}m`;
 }
 
+/**
+ * One step of a request in whole milliseconds: `1,234 ms`. Setup steps are
+ * measured finer: `0.125 ms`, `<0.001 ms`.
+ */
+export function millis(
+  ms: Maybe,
+  context: LocaleContext = DEFAULT_CONTEXT,
+  { fine = false }: { fine?: boolean } = {},
+): string {
+  if (!isAmount(ms)) return NONE;
+  if (fine && ms > 0 && ms < 0.001) {
+    return `<${decimal(0.001, 3, context)} ms`;
+  }
+  return `${decimal(ms, fine && ms < 1 ? 3 : 0, context)} ms`;
+}
+
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
 
 /** Binary multiples: `512 B`, `1.5 KB`, `32 MB`. */
@@ -266,6 +291,17 @@ export function dayLabel(
   return formatDate(unixSecs, sameYear ? 'day' : 'dayYear', context);
 }
 
+/** `Nov 1` in UTC: billing months and grants begin and end at UTC midnight. */
+export function utcDay(
+  unixSecs: Maybe,
+  { locale }: LocaleContext = DEFAULT_CONTEXT,
+  { year = false }: { year?: boolean } = {},
+): string {
+  if (!isAmount(unixSecs)) return NONE;
+  const context = { locale, timeZone: 'UTC' };
+  return formatDate(unixSecs, year ? 'dayYear' : 'day', context);
+}
+
 /** Shortest unambiguous moment: `14:20`, `Fri 14:20`, `Dec 12, 14:20`. */
 export function momentLabel(
   unixSecs: Maybe,
@@ -294,6 +330,12 @@ export function useNumbers() {
       exact: (value: Maybe) => exact(value, context),
       cost: (micros: Maybe) => cost(micros, context),
       requestCost: (micros: Maybe) => requestCost(micros, context),
+      decimal: (value: Maybe, digits: number) =>
+        decimal(value, digits, context),
+      millis: (ms: Maybe, options?: { fine?: boolean }) =>
+        millis(ms, context, options),
+      utcDay: (unixSecs: Maybe, options?: { year?: boolean }) =>
+        utcDay(unixSecs, context, options),
       latency: (ms: Maybe) => latency(ms, context),
       bytesHuman: (bytes: Maybe) => bytesHuman(bytes, context),
       clockTime: (unixSecs: Maybe, options?: { seconds?: boolean }) =>

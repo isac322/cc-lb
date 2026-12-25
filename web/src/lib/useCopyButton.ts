@@ -28,7 +28,8 @@ export function useCopyButton(resetMs = 1500) {
     async (value: string, noun?: string): Promise<boolean> => {
       const ok = await copyText(value);
       if (ok) {
-        toast.success(noun ? `${noun} copied` : 'Copied');
+        // One message, however often the button is pressed.
+        toast.success(noun ? `${noun} copied` : 'Copied', { id: 'copied' });
         setCopied(true);
         if (timeoutRef.current) clearTimeout(timeoutRef.current);
         timeoutRef.current = setTimeout(() => setCopied(false), resetMs);

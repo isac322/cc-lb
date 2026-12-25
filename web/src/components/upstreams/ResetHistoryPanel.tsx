@@ -7,6 +7,7 @@ import {
   useLimitResetHistory,
 } from '../../lib/limitResets';
 import type { ProviderFamily } from '../../lib/providers';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
 import { Button, cx, EmptyState, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
@@ -101,24 +102,16 @@ export function ResetHistoryPanel({
           ))}
         </div>
       ) : historyQ.isError ? (
-        <Notice
-          tone="danger"
-          title="Could not load past limit resets"
-          action={
-            <Button
-              loading={historyQ.isFetching}
-              onClick={() => void historyQ.refetch()}
-            >
-              Retry
-            </Button>
-          }
-        >
-          {historyQ.error instanceof ApiError && historyQ.error.status === 404
-            ? 'This server does not record resets.'
-            : historyQ.error instanceof Error
-              ? historyQ.error.message
-              : 'The request failed.'}
-        </Notice>
+        historyQ.error instanceof ApiError && historyQ.error.status === 404 ? (
+          <Notice title="This server does not record resets" />
+        ) : (
+          <LoadFailure
+            what="past limit resets"
+            error={historyQ.error}
+            retrying={historyQ.isFetching}
+            onRetry={() => void historyQ.refetch()}
+          />
+        )
       ) : data?.items.length === 0 ? (
         <EmptyState title="No reset recorded" />
       ) : data ? (

@@ -41,6 +41,7 @@ import {
   type HTMLAttributes,
   type InputHTMLAttributes,
   isValidElement,
+  type ReactElement,
   type ReactNode,
   type Ref,
   type RefObject,
@@ -53,6 +54,9 @@ import {
 } from 'react';
 
 import { useShellTitle } from '../layout/shellTitle';
+import { isMouseClick } from './rowLink';
+import { useStrayPress } from './strayPress';
+import { useOverflows } from './useOverflows';
 
 // ─── classnames helper ───────────────────────────────────────────────────────
 export function cx(...parts: Array<string | false | null | undefined>): string {
@@ -114,6 +118,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   fullWidth?: boolean;
   iconLeft?: ReactNode;
   iconRight?: ReactNode;
+  /** Busy: keeps its look and its focus, and ignores presses. */
   loading?: boolean;
 }
 const BTN_VARIANTS: Record<ButtonVariant, string> = {
@@ -140,7 +145,7 @@ export function buttonClassName(
 ): string {
   return cx(
     // The transparent border turns into a visible edge in forced colors.
-    'inline-flex items-center justify-center rounded-sm border font-medium whitespace-nowrap transition-colors select-none [&_svg]:shrink-0',
+    'inline-flex items-center justify-center rounded-sm border font-medium whitespace-nowrap transition-colors select-none press [&_svg]:shrink-0',
     // Below `lg` every button is a 44px touch target.
     'max-lg:min-h-11 max-lg:min-w-11',
     // A label wraps only when it is wider than its container (large text).
@@ -184,8 +189,11 @@ export function Button({
       )}
       {...rest}
       disabled={loading || disabled}
+      focusableWhenDisabled={loading}
       aria-busy={loading ? true : ariaBusy}
-      render={onClick ? <button onClick={onClick} /> : undefined}
+      render={
+        onClick ? <button onClick={loading ? undefined : onClick} /> : undefined
+      }
     >
       {loading ? <Spinner className="w-3 h-3" /> : iconLeft}
       {children}
@@ -195,33 +203,58 @@ export function Button({
 }
 
 /**
- * Icon-only button. `label` is required and becomes the accessible name.
- * Below `lg` the hit area is 44×44 for touch; from `lg` up it is 32×32. The
- * glyph is 16px regardless of the icon's own size classes.
+ * Icon-only button. `label` is required: it is the accessible name and the
+ * tooltip. Below `lg` the hit area is 44×44 for touch; from `lg` up it is
+ * 32×32. The glyph is 16px regardless of the icon's own size classes.
  */
 export function IconButton({
+  tooltipSide,
+  'aria-describedby': describedBy,
+  ...props
+}: ButtonProps & {
+  label: string;
+  tooltipSide?: 'top' | 'right' | 'bottom' | 'left';
+}) {
+  return (
+    <Hint label={props.label} side={tooltipSide} showsName>
+      <IconButtonFace {...props} describedBy={describedBy} />
+    </Hint>
+  );
+}
+
+function IconButtonFace({
   className,
   children,
   label,
+  describedBy,
   type,
+  loading = false,
+  disabled,
   onClick,
   ...rest
-}: Omit<ButtonProps, 'loading'> & { label: string }) {
+}: ButtonProps & { label: string; describedBy: string | undefined }) {
   return (
     <SdkButton
+      {...rest}
       type={type}
       aria-label={label}
+      // The tooltip repeats the name, so it does not describe the button.
+      aria-describedby={describedBy}
       className={cx(
-        'inline-flex shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors [&_svg]:size-4 [&_svg]:shrink-0',
+        'inline-flex shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors press [&_svg]:size-4 [&_svg]:shrink-0',
         'h-11 w-11 lg:h-8 lg:w-8 hover:bg-overlay-5 hover:text-text',
-        'disabled:control-disabled',
+        'disabled:control-disabled aria-busy:cursor-progress',
         'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
         className,
       )}
-      {...rest}
-      render={onClick ? <button onClick={onClick} /> : undefined}
+      disabled={loading || disabled}
+      focusableWhenDisabled={loading}
+      aria-busy={loading || undefined}
+      render={
+        onClick ? <button onClick={loading ? undefined : onClick} /> : undefined
+      }
     >
-      {children}
+      {loading ? <Spinner className="size-4" /> : children}
     </SdkButton>
   );
 }
@@ -412,12 +445,22 @@ export type DialogFinalFocusOption =
   | ((interaction: DialogInteraction) => void);
 
 function useDialogBindings(
+  open: boolean,
   target: DialogFinalFocusOption | undefined,
   onOpenChange: (open: boolean, details: DialogOpenChangeDetails) => void,
   preventDismiss = false,
 ) {
   const latestTarget = useRef(target);
   const interaction = useRef<DialogInteraction>('');
+  const isStrayPress = useStrayPress(open);
+  // Read while rendering: by the time the content mounts, the SDK has moved
+  // focus into it.
+  const wasOpen = useRef(false);
+  const openerRef = useRef<Element | null>(null);
+  if (open && !wasOpen.current && typeof document !== 'undefined') {
+    openerRef.current = document.activeElement;
+  }
+  wasOpen.current = open;
   useLayoutEffect(() => {
     latestTarget.current = target;
   }, [target]);
@@ -428,7 +471,7 @@ function useDialogBindings(
   const ref = useCallback((content: HTMLDivElement | null) => {
     if (!content) return;
     const doc = content.ownerDocument;
-    const opener = doc.activeElement;
+    const opener = openerRef.current;
     interaction.current = '';
     return () => {
       const active = doc.activeElement;
@@ -462,7 +505,7 @@ function useDialogBindings(
       container: typeof document === 'undefined' ? undefined : document.body,
       dismissible: !preventDismiss,
       onOpenChange(nextOpen: boolean, details: DialogOpenChangeDetails) {
-        if (!nextOpen && preventDismiss) {
+        if (!nextOpen && (preventDismiss || isStrayPress(details))) {
           details.cancel();
           return;
         }
@@ -486,20 +529,24 @@ function useDialogBindings(
 
 const MODAL_BACKDROP_CLASS =
   'fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0';
+// Toasts rise above whatever carries `data-toast-clear` (kit/toastClearance).
 const MODAL_FOOTER_CLASS =
   'px-5 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]';
 const OVERLAY_CLOSE_CLASS =
-  'inline-flex h-11 w-11 -mr-2 shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:-mr-1.5 lg:h-8 lg:w-8';
+  'inline-flex h-11 w-11 -mr-2 shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors press hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:-mr-1.5 lg:h-8 lg:w-8';
 
 const EMPTY_FIELD_SELECTOR =
   'input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"], [type="search"]):placeholder-shown, input:not([type="hidden"], [type="checkbox"], [type="radio"], [type="file"], [type="search"], [placeholder])[value=""], textarea:placeholder-shown';
+
+/** `title` for an editor of something that exists, whose empty fields are optional. */
+type OpeningFocus = 'field' | 'title';
 
 /**
  * Where focus lands when a dialog or drawer opens: a field the content focused
  * itself, else the first empty field, else the title (read-only content). A
  * search box filters the content and is not a field to fill in.
  */
-function useOpeningFocus() {
+function useOpeningFocus(opening: OpeningFocus) {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const initialFocus = useCallback(() => {
     const title = titleRef.current;
@@ -509,13 +556,14 @@ function useOpeningFocus() {
     if (active instanceof HTMLElement && content.contains(active)) {
       if (active !== content) return active;
     }
+    if (opening === 'title') return title;
     for (const field of content.querySelectorAll<HTMLElement>(
       EMPTY_FIELD_SELECTOR,
     )) {
       if (!field.matches(':disabled, [readonly]')) return field;
     }
     return title;
-  }, []);
+  }, [opening]);
   return { titleRef, initialFocus };
 }
 
@@ -532,27 +580,7 @@ function ScrollBody({
 }) {
   const ownRef = useRef<HTMLDivElement>(null);
   const bodyRef = ref ?? ownRef;
-  const [overflows, setOverflows] = useState(false);
-  useLayoutEffect(() => {
-    const body = bodyRef.current;
-    if (!body || typeof ResizeObserver === 'undefined') return;
-    const measure = () =>
-      setOverflows(body.scrollHeight > body.clientHeight + 1);
-    const sizes = new ResizeObserver(measure);
-    const observe = () => {
-      sizes.disconnect();
-      sizes.observe(body);
-      for (const child of body.children) sizes.observe(child);
-      measure();
-    };
-    const content = new MutationObserver(observe);
-    content.observe(body, { childList: true });
-    observe();
-    return () => {
-      sizes.disconnect();
-      content.disconnect();
-    };
-  }, [bodyRef]);
+  const overflows = useOverflows(bodyRef, 'y');
   return (
     <div
       ref={bodyRef}
@@ -597,6 +625,7 @@ export function Modal({
   scrollResetKey,
   preventDismiss = false,
   finalFocus,
+  opening = 'field',
 }: {
   open: boolean;
   onOpenChange: (open: boolean, eventDetails: DialogOpenChangeDetails) => void;
@@ -610,10 +639,16 @@ export function Modal({
   preventDismiss?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
   finalFocus?: DialogFinalFocusOption;
+  opening?: OpeningFocus;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
-  const dialog = useDialogBindings(finalFocus, onOpenChange, preventDismiss);
-  const { titleRef, initialFocus } = useOpeningFocus();
+  const dialog = useDialogBindings(
+    open,
+    finalFocus,
+    onOpenChange,
+    preventDismiss,
+  );
+  const { titleRef, initialFocus } = useOpeningFocus(opening);
   useEffect(() => {
     if (!open || scrollResetKey === undefined) return;
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
@@ -701,7 +736,11 @@ export function Modal({
             </ScrollBody>
           )}
           {footer ? (
-            <div data-slot="dialog-footer" className={MODAL_FOOTER_CLASS}>
+            <div
+              data-slot="dialog-footer"
+              data-toast-clear=""
+              className={MODAL_FOOTER_CLASS}
+            >
               {footer}
             </div>
           ) : null}
@@ -757,6 +796,7 @@ export function ConfirmDialog({
 }) {
   const actionFocusRef = useRef<HTMLButtonElement>(null);
   const dialog = useDialogBindings(
+    open,
     finalFocus,
     (nextOpen) => onOpenChange(nextOpen),
     pending,
@@ -797,7 +837,11 @@ export function ConfirmDialog({
             ) : null}
             {children ? <div className="mt-3">{children}</div> : null}
           </ScrollBody>
-          <div data-slot="dialog-footer" className={MODAL_FOOTER_CLASS}>
+          <div
+            data-slot="dialog-footer"
+            data-toast-clear=""
+            className={MODAL_FOOTER_CLASS}
+          >
             {footerStart ? (
               <div className="max-md:w-full md:mr-auto">{footerStart}</div>
             ) : null}
@@ -830,14 +874,76 @@ export function ConfirmDialog({
   );
 }
 
-export function Hint({
+/** How long the pointer rests on a trigger before its hint opens. */
+const HINT_DELAY_MS = 200;
+const HINT_CLASS =
+  'z-50 max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2.5 py-1.5 text-body-sm rounded-sm glass-strong text-text';
+
+/**
+ * The hint of plain text. Text is no control, so it is no tooltip trigger
+ * either: it has no accessible name, no focus and no press of its own, and a
+ * click on it belongs to whatever holds it.
+ */
+function TextHint({
   label,
+  side,
   children,
-  side = 'top',
-  stopClickPropagation = true,
-  openOnFocus = true,
-  openOnActivate = false,
 }: {
+  label: ReactNode;
+  side: 'top' | 'right' | 'bottom' | 'left';
+  children: ReactElement<HTMLAttributes<HTMLElement>>;
+}) {
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const later = (next: HTMLElement | null, delay: number) => {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setAnchor(next), delay);
+  };
+  useEffect(() => () => clearTimeout(timer.current), []);
+  // Long enough for the pointer to cross the gap to the hint.
+  const leave = () => later(null, 100);
+  return (
+    <>
+      {cloneElement(children, {
+        onPointerEnter: (event) => {
+          if (event.pointerType !== 'touch') {
+            later(event.currentTarget, HINT_DELAY_MS);
+          }
+        },
+        onPointerLeave: leave,
+        // A press opens what holds the text; the hint must not lie over it.
+        onPointerDown: () => {
+          clearTimeout(timer.current);
+          setAnchor(null);
+        },
+      })}
+      {anchor && label ? (
+        <Tooltip
+          open
+          container={document.body}
+          type="description"
+          onOpenChange={(next) => {
+            if (!next) setAnchor(null);
+          }}
+        >
+          <TooltipContent
+            anchor={anchor}
+            side={side}
+            sideOffset={4}
+            collisionPadding={5}
+            className={HINT_CLASS}
+            onPointerEnter={() => clearTimeout(timer.current)}
+            onPointerLeave={leave}
+          >
+            {label}
+          </TooltipContent>
+        </Tooltip>
+      ) : null}
+    </>
+  );
+}
+
+interface HintProps {
   label: ReactNode;
   children: ReactNode;
   side?: 'top' | 'right' | 'bottom' | 'left';
@@ -850,7 +956,47 @@ export function Hint({
    * alone cannot be the tap path. Action buttons leave this off.
    */
   openOnActivate?: boolean;
-}) {
+  /**
+   * The label only shows the trigger's own name, so pressing the trigger
+   * puts it away.
+   */
+  showsName?: boolean;
+  /** A mouse click means something else here and puts the hint away. */
+  ignoreMouseClick?: boolean;
+}
+
+export function Hint(props: HintProps) {
+  const { children, label, side = 'top' } = props;
+  const element = isValidElement<HTMLAttributes<HTMLElement>>(children)
+    ? children
+    : null;
+  if (!element || element.type === Fragment) {
+    return (
+      <TextHint label={label} side={side}>
+        <span>{children}</span>
+      </TextHint>
+    );
+  }
+  if (element.type === 'span') {
+    return (
+      <TextHint label={label} side={side}>
+        {element}
+      </TextHint>
+    );
+  }
+  return <ControlHint {...props}>{element}</ControlHint>;
+}
+
+function ControlHint({
+  label,
+  children,
+  side = 'top',
+  stopClickPropagation = true,
+  openOnFocus = true,
+  openOnActivate = false,
+  showsName = false,
+  ignoreMouseClick = false,
+}: HintProps & { children: ReactElement<HTMLAttributes<HTMLElement>> }) {
   const [open, setOpen] = useState(false);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
@@ -859,7 +1005,6 @@ export function Hint({
   const touchPointer = useRef(false);
   const describesAction = openOnFocus && !openOnActivate;
   const enabled = Boolean(label);
-  const hoverDelay = 200;
 
   const cancelPendingHover = useCallback(() => {
     clearTimeout(hoverTimer.current);
@@ -877,17 +1022,8 @@ export function Hint({
     hoverTimer.current = setTimeout(() => {
       hoverTimer.current = undefined;
       setOpen(true);
-    }, hoverDelay);
+    }, HINT_DELAY_MS);
   }
-
-  const trigger =
-    isValidElement<Pick<HTMLAttributes<HTMLElement>, 'aria-describedby'>>(
-      children,
-    ) && children.type !== Fragment ? (
-      children
-    ) : (
-      <span>{children}</span>
-    );
 
   // Keep the same trigger mounted when focus opens its hint mid-press.
   return (
@@ -895,7 +1031,7 @@ export function Hint({
       open={enabled && open}
       container={typeof document === 'undefined' ? undefined : document.body}
       disabled={!enabled}
-      delay={hoverDelay}
+      delay={HINT_DELAY_MS}
       closeOnPress={false}
       type="description"
       onOpenChange={(next, details) => {
@@ -915,7 +1051,7 @@ export function Hint({
       }}
     >
       <TooltipTrigger
-        render={trigger}
+        render={children}
         onPointerEnter={(event) => {
           touchPointer.current = event.pointerType === 'touch';
           if (!touchPointer.current) scheduleHover(false);
@@ -946,6 +1082,11 @@ export function Hint({
         onClick={
           enabled
             ? (event) => {
+                if (showsName || (ignoreMouseClick && isMouseClick(event))) {
+                  cancelPendingHover();
+                  setOpen(false);
+                  return;
+                }
                 if (stopClickPropagation) event.stopPropagation();
                 if (!openOnFocus || openOnActivate) {
                   cancelPendingHover();
@@ -962,7 +1103,7 @@ export function Hint({
           sideOffset={4}
           collisionPadding={5}
           className={cx(
-            'z-50 max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2.5 py-1.5 text-body-sm rounded-sm glass-strong text-text',
+            HINT_CLASS,
             // On touch the button under the hint keeps its taps.
             describesAction && 'pointer-coarse:pointer-events-none',
           )}
@@ -1336,11 +1477,11 @@ export function ToggleSwitch({
   const rowClassName = cx(
     compact
       ? cx(
-          'flex min-h-11 min-w-0 cursor-pointer items-center gap-2',
+          'group/switch flex min-h-11 min-w-0 cursor-pointer items-center gap-2',
           small ? 'lg:min-h-6' : 'lg:min-h-8',
         )
       : cx(
-          'flex min-h-11 min-w-0 cursor-pointer justify-between gap-4 py-2.5',
+          'group/switch flex min-h-11 min-w-0 cursor-pointer justify-between gap-4 py-2.5',
           description ? 'items-start' : 'items-center',
         ),
     rest.disabled ? 'cursor-not-allowed' : undefined,
@@ -1357,7 +1498,7 @@ export function ToggleSwitch({
       {checkbox}
       <span
         className={cx(
-          'switch-track absolute left-0 rounded-full border border-subtle-strong bg-progress-track transition-colors peer-checked:border-accent peer-checked:bg-accent peer-disabled:border-dashed peer-disabled:border-border-disabled peer-disabled:bg-transparent peer-checked:peer-disabled:border-border-disabled peer-checked:peer-disabled:bg-progress-track peer-focus-visible:outline-2 peer-focus-visible:outline-accent peer-focus-visible:outline-offset-2',
+          'switch-track absolute left-0 rounded-full border border-subtle-strong bg-progress-track transition-[background-color,border-color,box-shadow] group-hover/switch:shadow-[0_0_0_3px_var(--color-overlay-5)] peer-disabled:shadow-none peer-checked:border-accent peer-checked:bg-accent peer-disabled:border-dashed peer-disabled:border-border-disabled peer-disabled:bg-transparent peer-checked:peer-disabled:border-border-disabled peer-checked:peer-disabled:bg-progress-track peer-focus-visible:outline-2 peer-focus-visible:outline-accent peer-focus-visible:outline-offset-2',
           small ? 'top-0.5 h-4 w-7' : 'top-0 h-5 w-9',
         )}
       />
@@ -1513,7 +1654,7 @@ export function SegmentedControl<T extends string | number>({
           key={option.value}
           value={String(option.value)}
           className={cx(
-            'segment inline-flex max-w-full shrink-0 items-center justify-center whitespace-nowrap rounded-xs font-medium transition-colors max-sm:whitespace-normal',
+            'segment press inline-flex max-w-full shrink-0 items-center justify-center whitespace-nowrap rounded-xs font-medium transition-colors max-sm:whitespace-normal',
             'focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
             SEGMENT_SIZES[size],
             option.value === value
@@ -1551,6 +1692,7 @@ export function Drawer({
   footer,
   bodyScroll = true,
   finalFocus,
+  opening = 'field',
 }: {
   open: boolean;
   onOpenChange: (open: boolean, eventDetails: DialogOpenChangeDetails) => void;
@@ -1562,12 +1704,13 @@ export function Drawer({
   bodyScroll?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
   finalFocus?: DialogFinalFocusOption;
+  opening?: OpeningFocus;
 } & (
   | { side?: 'right'; width: keyof typeof DRAWER_WIDTHS }
   | { side: 'bottom'; width?: undefined }
 )) {
-  const dialog = useDialogBindings(finalFocus, onOpenChange);
-  const { titleRef, initialFocus } = useOpeningFocus();
+  const dialog = useDialogBindings(open, finalFocus, onOpenChange);
+  const { titleRef, initialFocus } = useOpeningFocus(opening);
   return (
     <Dialog open={open} {...dialog.root}>
       <DialogBackdrop className="fixed inset-0 z-40 bg-drawer-backdrop transition-opacity duration-200 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
@@ -1612,7 +1755,10 @@ export function Drawer({
           <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
         )}
         {footer ? (
-          <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
+          <div
+            data-toast-clear=""
+            className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2"
+          >
             {footer}
           </div>
         ) : null}

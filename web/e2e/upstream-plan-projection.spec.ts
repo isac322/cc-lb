@@ -223,7 +223,7 @@ for (const viewport of [
     if (mobile) {
       await page.getByRole('button', { name: 'Open command palette' }).click();
     } else {
-      await page.keyboard.press('Control+k');
+      await page.keyboard.press('ControlOrMeta+k');
     }
     const palette = page.getByRole('dialog', { name: 'Command palette' });
     const openPalette = {

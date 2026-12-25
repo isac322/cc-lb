@@ -177,8 +177,28 @@ describe('CacheKeepaliveSessionsDrawer', () => {
     });
     renderRouted(drawer());
     expect(screen.getByText('database is busy')).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry sessions' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('moves no session while the pointer is in the list', () => {
+    const [a, b] = cacheKeepaliveApiRows.map((row) => ({
+      ...row,
+      group_key: cacheKeepaliveApiRows[0].group_key,
+    }));
+    const order = () =>
+      [...document.querySelectorAll<HTMLElement>('[data-session-id]')].map(
+        (item) => item.dataset.sessionId,
+      );
+    mockSessions([{ rows: [a, b] }]);
+    const view = renderRouted(drawer());
+    const list = screen.getByRole('group', { name: 'Sessions' });
+    fireEvent.pointerEnter(list.parentElement as HTMLElement);
+    mockSessions([{ rows: [b, a] }]);
+    view.rerender(drawer());
+    expect(order()).toEqual([a.id, b.id]);
+    fireEvent.pointerLeave(list.parentElement as HTMLElement);
+    expect(order()).toEqual([b.id, a.id]);
   });
 
   it('keeps the sessions on screen when a refresh fails', () => {
@@ -246,7 +266,7 @@ describe('CacheKeepaliveSessionsDrawer', () => {
     const row = within(sessionRow('one'));
     expect(row.getByText(label)).toBeDefined();
     expect(row.getByText('0 renewals')).toBeDefined();
-    expect(row.getByText('+$0.12')).toBeDefined();
+    expect(row.getByText('+$0.1200')).toBeDefined();
   });
 
   it('keeps rows of every cache type the server lists', () => {
@@ -408,7 +428,7 @@ describe('CacheKeepaliveSessionsDrawer', () => {
   });
 
   it.each([
-    [-0.03, '-$0.03'],
+    [-0.03, '-$0.0300'],
     [null, '—'],
   ])('counts deleted sessions with their money (net %s)', (net, shown) => {
     mockSessions([
@@ -428,7 +448,7 @@ describe('CacheKeepaliveSessionsDrawer', () => {
     );
     expect(deleted.getByText('2 deleted sessions')).toBeDefined();
     expect(deleted.getByText(shown)).toBeDefined();
-    expect(deleted.getByText('5 renewals, $0.03 spent')).toBeDefined();
+    expect(deleted.getByText('5 renewals, $0.0300 spent')).toBeDefined();
   });
 
   it('hands its fresh summary to the page, for the range it shows', () => {

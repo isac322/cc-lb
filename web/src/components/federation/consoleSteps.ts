@@ -24,6 +24,15 @@ export function accountHost(raw: string | undefined): string {
   );
 }
 
+/** The Entra tenant ID in an account or in an issuer URL, if it is there. */
+export function entraTenantId(raw: string): string | null {
+  const account = accountHost(raw);
+  if (UUID_PATTERN.test(account)) return account;
+  const [, tenant = ''] =
+    /^https:\/\/login\.microsoftonline\.com\/([^/]+)/i.exec(raw.trim()) ?? [];
+  return UUID_PATTERN.test(tenant) ? tenant.toLowerCase() : null;
+}
+
 /** The issuer URL that follows from the account, or null when it does not. */
 export function accountIssuerUrl(
   preset: AdminIdpPreset,

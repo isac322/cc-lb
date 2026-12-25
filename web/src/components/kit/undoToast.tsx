@@ -105,20 +105,41 @@ function UndoToast({
   );
 }
 
+/** The toast now showing for each `key`. */
+const showing = new Map<string, string | number>();
+let serial = 0;
+
 /**
  * Announces a change that can be put back exactly. `onUndo` applies the same
  * mutation with the previous value. Stays 10 seconds of un-hovered,
  * un-focused time; Alt+T moves focus to it. Returns the toast id.
+ *
+ * `key` names the object and the setting (`upstream:<id>:enabled`). A new
+ * toast replaces the older one with the same key, whose Undo would put back a
+ * value that is no longer the last one.
  */
 export function undoToast({
+  key,
   message,
   onUndo,
 }: {
+  key: string;
   message: string;
   onUndo: () => void;
 }): string | number {
+  const older = showing.get(key);
+  if (older !== undefined) toast.dismiss(older);
+  serial += 1;
+  const id = `undo-${serial}`;
+  showing.set(key, id);
   return toast.custom(
-    (id) => <UndoToast id={id} message={message} onUndo={onUndo} />,
-    { duration: Number.POSITIVE_INFINITY },
+    () => <UndoToast id={id} message={message} onUndo={onUndo} />,
+    {
+      id,
+      duration: Number.POSITIVE_INFINITY,
+      onDismiss: () => {
+        if (showing.get(key) === id) showing.delete(key);
+      },
+    },
   );
 }

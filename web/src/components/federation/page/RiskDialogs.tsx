@@ -1,32 +1,27 @@
 import type { ReactNode } from 'react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type {
   FederationExternalIdentity,
-  FederationIssuer,
-  FederationRule,
   FederationSigningKey,
 } from '../../../lib/api';
+import { useNumbers } from '../../../lib/numbers';
 import {
   useDeleteFederationIssuer,
   useDeleteFederationRule,
   useRetireFederationSigningKey,
   useRotateFederationSigningKey,
   useUnlinkFederationIdentity,
-  useUpdateFederationIssuer,
-  useUpdateFederationRule,
 } from '../../../lib/queries';
 import { ImpactDialog } from '../../kit/ImpactDialog';
-import { undoToast } from '../../kit/undoToast';
 import { MAX_TTL_SECS } from './drafts';
-import { classifySaveError, errorText } from './errors';
-import {
-  countOf,
-  durationWords,
-  matchesEveryone,
-  signInAgo,
-} from './ruleWords';
+import { classifySaveError } from './errors';
+import { durationWords, signInAgo, usageSentence } from './ruleWords';
 import type { FederationData } from './useFederationData';
+import { useSwitches } from './useSwitches';
+
+/** Takes focus when a rule is deleted. */
+export const ADD_RULE_ID = 'federation-add-rule';
 
 export type RiskyAction =
   | { kind: 'switch-issuer'; id: string }
@@ -49,24 +44,6 @@ interface Impact {
   goneMessage?: string;
 }
 
-/** "3 people or workloads signed in this way, the last 8 min ago." */
-function usageSentence(
-  identities: readonly FederationExternalIdentity[] | null,
-  capped: boolean,
-  nowUnixSecs: number,
-): string {
-  if (!identities) return 'Who signed in this way could not be loaded.';
-  if (identities.length === 0) {
-    return capped
-      ? 'No sign-in through it is among the 200 latest identities.'
-      : 'Nobody is linked through it yet.';
-  }
-  const last = Math.max(...identities.map((item) => item.last_seen_unix_secs));
-  const count = identities.length.toLocaleString();
-  const noun = identities.length === 1 && !capped ? 'identity' : 'identities';
-  return `${capped ? 'At least ' : ''}${count} linked ${noun} signed in through it, the last ${signInAgo(last, nowUnixSecs)}.`;
-}
-
 export function RiskDialogs({
   action,
   open,
@@ -84,9 +61,9 @@ export function RiskDialogs({
   onIssuerDeleted: () => void;
   data: FederationData;
 }) {
-  const updateIssuer = useUpdateFederationIssuer();
+  const { context } = useNumbers();
+  const { switchIssuer, switchRule } = useSwitches(data);
   const deleteIssuer = useDeleteFederationIssuer();
-  const updateRule = useUpdateFederationRule();
   const deleteRule = useDeleteFederationRule();
   const unlink = useUnlinkFederationIdentity();
   const rotate = useRotateFederationSigningKey();
@@ -97,50 +74,7 @@ export function RiskDialogs({
   const issuers = data.issuersQuery.data?.issuers ?? [];
   const rules = data.rulesQuery.data?.rules ?? [];
   const tokensNote = (secs: number) =>
-    `Tokens already handed out keep working until they expire, within ${durationWords(secs)}.`;
-
-  const switchIssuer = async (issuer: FederationIssuer, enabled: boolean) => {
-    const saved = await updateIssuer.mutateAsync({
-      id: issuer.id,
-      revision: issuer.revision,
-      body: { enabled },
-    });
-    undoToast({
-      message: `${enabled ? 'Turned on' : 'Turned off'} ${issuer.name}`,
-      onUndo: () => {
-        updateIssuer
-          .mutateAsync({
-            id: issuer.id,
-            revision: saved.revision,
-            body: { enabled: !enabled },
-          })
-          .catch((cause: unknown) =>
-            toast.error(errorText(cause, `Could not undo ${issuer.name}.`)),
-          );
-      },
-    });
-  };
-  const switchRule = async (rule: FederationRule, enabled: boolean) => {
-    const saved = await updateRule.mutateAsync({
-      id: rule.id,
-      revision: rule.revision,
-      body: { enabled },
-    });
-    undoToast({
-      message: `${enabled ? 'Turned on' : 'Turned off'} rule ${rule.name}`,
-      onUndo: () => {
-        updateRule
-          .mutateAsync({
-            id: rule.id,
-            revision: saved.revision,
-            body: { enabled: !enabled },
-          })
-          .catch((cause: unknown) =>
-            toast.error(errorText(cause, `Could not undo ${rule.name}.`)),
-          );
-      },
-    });
-  };
+    `Tokens already handed out keep working until they expire, within ${durationWords(secs, context)}.`;
 
   const impactOf = (request: RiskyAction): Impact | null => {
     switch (request.kind) {
@@ -149,7 +83,6 @@ export function RiskDialogs({
         const issuer = issuers.find(({ id }) => id === request.id);
         if (!issuer) return null;
         const own = data.rulesByIssuer?.get(issuer.id) ?? [];
-        const active = own.filter((rule) => rule.enabled);
         const linked = data.identitiesByIssuer
           ? (data.identitiesByIssuer.get(issuer.id) ?? [])
           : null;
@@ -157,6 +90,7 @@ export function RiskDialogs({
           linked,
           data.identitiesCapped,
           data.nowUnixSecs,
+          context,
         );
         const longest = Math.max(0, ...own.map((rule) => rule.token_ttl_secs));
         const tokens = tokensNote(longest || MAX_TTL_SECS);
@@ -170,6 +104,7 @@ export function RiskDialogs({
                 ? ['Linked identities move to “Unmatched identities”.']
                 : []),
             ],
+            lost: ['Its settings. To get them back, add it again.'],
             alternative: issuer.enabled
               ? {
                   label: 'Turn off instead',
@@ -185,45 +120,30 @@ export function RiskDialogs({
                 id: issuer.id,
                 revision: issuer.revision,
               });
-              toast.success(`Deleted ${issuer.name}`);
+              toast.success(`${issuer.name} deleted`);
               onIssuerDeleted();
             },
           };
         }
-        return issuer.enabled
-          ? {
-              title: `Turn off ${issuer.name}?`,
-              stops: [
-                used,
-                ...(issuer.proxy_header
-                  ? [
-                      `Requests signed in by the ${issuer.proxy_header} header are refused at once.`,
-                    ]
-                  : []),
-                tokens,
-              ],
-              confirmLabel: `Turn off ${issuer.name}`,
-              run: () => switchIssuer(issuer, false),
-            }
-          : {
-              title: `Turn on ${issuer.name}?`,
-              stops: [
-                active.length > 0
-                  ? `Everyone who matches its ${countOf(active.length, 'active rule')} can sign in: ${active.map((rule) => rule.name).join(', ')}.`
-                  : data.rulesByIssuer
-                    ? 'It has no active rule, so nobody can sign in until you turn one on.'
-                    : 'Everyone who matches one of its active rules can sign in.',
-              ],
-              tone: 'neutral',
-              confirmLabel: `Turn on ${issuer.name}`,
-              run: () => switchIssuer(issuer, true),
-            };
+        return {
+          title: `Turn off ${issuer.name}?`,
+          stops: [
+            used,
+            ...(issuer.proxy_header
+              ? [
+                  `Requests signed in by the ${issuer.proxy_header} header are refused at once.`,
+                ]
+              : []),
+            tokens,
+          ],
+          confirmLabel: `Turn off ${issuer.name}`,
+          run: () => switchIssuer(issuer, false),
+        };
       }
       case 'switch-rule':
       case 'delete-rule': {
         const rule = rules.find(({ id }) => id === request.id);
         if (!rule) return null;
-        const issuer = issuers.find(({ id }) => id === rule.issuer_id);
         const linked =
           data.identitiesQuery.data?.identities.filter(
             ({ rule_id }) => rule_id === rule.id,
@@ -232,6 +152,7 @@ export function RiskDialogs({
           linked,
           data.identitiesCapped,
           data.nowUnixSecs,
+          context,
         );
         const stops = [
           `People and workloads that match only this rule can no longer sign in. ${used}`,
@@ -246,10 +167,10 @@ export function RiskDialogs({
                 ? ['Principals it created stay, with their keys and usage.']
                 : []),
             ],
+            lost: ['The rule. To get it back, add it again.'],
             alternative: rule.enabled
               ? {
                   label: 'Turn off instead',
-
                   onSelect: () =>
                     onSwitchTo({ kind: 'switch-rule', id: rule.id }),
                 }
@@ -261,35 +182,16 @@ export function RiskDialogs({
                 id: rule.id,
                 revision: rule.revision,
               });
-              toast.success(`Deleted rule ${rule.name}`);
+              toast.success(`Rule ${rule.name} deleted`);
             },
           };
         }
-        return rule.enabled
-          ? {
-              title: `Turn off rule ${rule.name}?`,
-              stops: stops,
-              confirmLabel: `Turn off ${rule.name}`,
-              run: () => switchRule(rule, false),
-            }
-          : {
-              title: `Turn on rule ${rule.name}?`,
-              stops: [
-                ...(matchesEveryone(rule.match_claims)
-                  ? [
-                      `It has no condition, so everyone ${issuer?.name ?? 'the identity provider'} signs in is let in.`,
-                    ]
-                  : []),
-                ...(issuer && !issuer.enabled
-                  ? [
-                      `${issuer.name} is off, so this changes nothing until you turn it on.`,
-                    ]
-                  : []),
-              ],
-              tone: 'neutral',
-              confirmLabel: `Turn on ${rule.name}`,
-              run: () => switchRule(rule, true),
-            };
+        return {
+          title: `Turn off rule ${rule.name}?`,
+          stops,
+          confirmLabel: `Turn off ${rule.name}`,
+          run: () => switchRule(rule, false),
+        };
       }
       case 'unlink': {
         const { identity } = request;
@@ -300,14 +202,14 @@ export function RiskDialogs({
         return {
           title: `Unlink ${who}?`,
           stops: [
-            `Last sign-in ${signInAgo(identity.last_seen_unix_secs, data.nowUnixSecs)}.`,
+            `Last sign-in ${signInAgo(identity.last_seen_unix_secs, data.nowUnixSecs, context)}.`,
             `If it signs in again and a rule matches, it may get a new principal instead of ${name}.`,
             tokensNote(MAX_TTL_SECS),
           ],
           confirmLabel: `Unlink ${who}`,
           run: async () => {
             await unlink.mutateAsync(identity.id);
-            toast.success(`Unlinked ${who}`);
+            toast.success(`${who} unlinked`);
           },
         };
       }
@@ -324,7 +226,7 @@ export function RiskDialogs({
           confirmLabel: active ? 'Rotate signing key' : 'Create signing key',
           run: async () => {
             const { signing_key } = await rotate.mutateAsync();
-            toast.success(`New signing key ${signing_key.kid}`);
+            toast.success(`Signing key ${signing_key.kid} added`);
           },
         };
       }
@@ -350,7 +252,7 @@ export function RiskDialogs({
           confirmLabel: 'Retire key',
           run: async () => {
             await retire.mutateAsync(key.kid);
-            toast.success(`Retired signing key ${key.kid}`);
+            toast.success(`Signing key ${key.kid} retired`);
           },
         };
       }
@@ -362,7 +264,11 @@ export function RiskDialogs({
     setError(null);
     onClose();
   };
+  // The pending state arrives a render late; a double click is faster.
+  const running = useRef(false);
   const confirm = async (current: Impact) => {
+    if (running.current) return;
+    running.current = true;
     setPending(true);
     setError(null);
     try {
@@ -393,6 +299,7 @@ export function RiskDialogs({
         'It changed elsewhere while this was open. The latest version is loaded. Check it, then confirm again.',
       );
     } finally {
+      running.current = false;
       setPending(false);
     }
   };
@@ -409,6 +316,23 @@ export function RiskDialogs({
       tone={impact.tone}
       pending={pending}
       error={error}
+      // The menu that opened it is deleted with its rule or identity.
+      finalFocus={() => {
+        if (action?.kind === 'delete-rule') {
+          return rules.some(({ id }) => id === action.id)
+            ? true
+            : document.getElementById(ADD_RULE_ID);
+        }
+        if (action?.kind === 'unlink') {
+          const { id } = action.identity;
+          return data.identitiesQuery.data?.identities.some(
+            (identity) => identity.id === id,
+          )
+            ? true
+            : document.querySelector<HTMLElement>('[data-detail-title]');
+        }
+        return true;
+      }}
       onCancel={close}
       onConfirm={() => void confirm(impact)}
     />

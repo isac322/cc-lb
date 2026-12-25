@@ -13,6 +13,7 @@ import {
   useRouterTerminalStrategy,
 } from '../../../lib/queries';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import {
   AddFilterMenu,
   ChainAdd,
@@ -23,7 +24,9 @@ import {
   ShapeChoice,
 } from '../../plugins/slots/ChainPath';
 import { supportsSlot } from '../../plugins/slots/model';
+import { useSteadyMoves } from '../../plugins/slots/useSteadyMoves';
 import { HelpIcon } from '../../ui/HelpIcon';
+import { LoadFailure } from '../../ui/LoadFailure';
 import {
   Button,
   Drawer,
@@ -32,6 +35,7 @@ import {
   Skeleton,
 } from '../../ui/primitives';
 import { ConflictNotice, DraftFooter, SaveFailure } from '../draft';
+import { useSingleWrite } from '../page/accessMutations';
 import {
   byOrder,
   changesOf,
@@ -61,11 +65,14 @@ export function RoutingDrawer({
   principal,
   preference,
   open,
+  startAt = 'picks',
   onOpenChange,
 }: {
   principal: Principal;
   preference: RouterPreference;
   open: boolean;
+  /** The part that was asked for; it is in view and has focus on opening. */
+  startAt?: 'picks' | 'changes';
   onOpenChange: (open: boolean) => void;
 }) {
   const can = useOrdinaryPermission();
@@ -78,6 +85,7 @@ export function RoutingDrawer({
   const registry = usePluginRegistry();
   const plugins = registry.data?.entries ?? NO_PLUGINS;
   const save = useSaveRouting();
+  const once = useSingleWrite(principal.id);
   const saving = save.isPending;
   const writing = usePrincipalWritePending(principal.id) > 0;
   const busy = saving || writing;
@@ -92,6 +100,8 @@ export function RoutingDrawer({
   const [detailId, setDetailId] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const stepId = useRef(0);
+  const changesRef = useRef<HTMLDivElement>(null);
+  const steadyMoves = useSteadyMoves();
 
   const denied = [router, shape].some((query) =>
     isPermissionDenied(query.error),
@@ -100,11 +110,11 @@ export function RoutingDrawer({
     terminal.data !== undefined &&
     !registry.isLoading &&
     (denied || (router.data !== undefined && shape.data !== undefined));
-  const failed =
-    !settled &&
-    [router, shape, terminal].some(
-      (query) => query.isError && !isPermissionDenied(query.error),
-    );
+  const failed = settled
+    ? undefined
+    : [router, shape, terminal].find(
+        (query) => query.isError && !isPermissionDenied(query.error),
+      );
 
   // One opening is one draft: later refetches must not replace it.
   useEffect(() => {
@@ -124,6 +134,17 @@ export function RoutingDrawer({
     setFailure(null);
   }, [open, editing, settled, denied, router.data, shape.data, terminal.data]);
 
+  const ready = editing !== null;
+  useEffect(() => {
+    if (!ready || startAt !== 'changes') return;
+    const part = changesRef.current;
+    part?.scrollIntoView?.({ block: 'center' });
+    (
+      part?.querySelector<HTMLElement>('[role="radio"][tabindex="0"]') ??
+      part?.querySelector<HTMLElement>('[role="radio"]')
+    )?.focus({ preventScroll: true });
+  }, [ready, startAt]);
+
   const changes = editing ? changesOf(editing.base, editing.draft) : null;
   const dirty = Boolean(
     open && changes && (changes.steps || changes.strategy || changes.shape),
@@ -133,6 +154,8 @@ export function RoutingDrawer({
     if (saving) return;
     guard.guardClose(() => onOpenChange(false));
   };
+  useOverlayHistory(open, close);
+  useOverlayHistory(open && detailId !== null, () => setDetailId(null));
   const patch = (next: Partial<RoutingDraft>) =>
     setEditing(
       (current) =>
@@ -149,6 +172,9 @@ export function RoutingDrawer({
   const submit = () => {
     if (!editing || busy || latest) return;
     setFailure(null);
+    once(() => write(editing));
+  };
+  const write = (editing: Editing) =>
     save.mutate(
       { id: principal.id, ...editing },
       {
@@ -196,7 +222,6 @@ export function RoutingDrawer({
         },
       },
     );
-  };
 
   const keepMine = () => {
     if (!editing || !latest || !changes) return;
@@ -320,7 +345,7 @@ export function RoutingDrawer({
             dirty={dirty}
             saving={saving}
             disabled={locked}
-            onCancel={close}
+            onCancel={() => onOpenChange(false)}
             onSave={submit}
           />
         }
@@ -331,23 +356,15 @@ export function RoutingDrawer({
           data-testid="principal-policy-drawer"
         >
           {failed ? (
-            <Notice
-              tone="danger"
-              title="Could not load routing"
-              action={
-                <Button
-                  onClick={() => {
-                    for (const query of [router, shape, terminal]) {
-                      if (query.isError) void query.refetch();
-                    }
-                  }}
-                >
-                  Retry
-                </Button>
-              }
-            >
-              Requests keep using the saved routing.
-            </Notice>
+            <LoadFailure
+              what="routing"
+              error={failed.error}
+              onRetry={() => {
+                for (const query of [router, shape, terminal]) {
+                  if (query.isError) void query.refetch();
+                }
+              }}
+            />
           ) : !editing || !draft ? (
             <div aria-busy="true" className="flex flex-col gap-6">
               <span className="sr-only" role="status">
@@ -390,109 +407,126 @@ export function RoutingDrawer({
                 <p className="text-body-sm text-text-muted">{chainReason}</p>
               ) : null}
 
-              <ChainPath ariaLabel={`Path of a request from ${principal.name}`}>
-                <ChainNode label="Request arrives">
-                  {denied
-                    ? 'You need permission to see the filters and request changes.'
-                    : null}
-                </ChainNode>
-                {draft.steps.map((step, index) => {
-                  const plugin = pluginOf(step.pluginId);
-                  return (
-                    <ChainStep
-                      key={step.key}
-                      plugin={plugin}
-                      name={plugin?.name ?? step.pluginId}
-                      position={index + 1}
-                      total={draft.steps.length}
-                      busy={locked}
-                      disabledReason={chainReason}
-                      onMove={(direction) => moveStep(index, direction)}
-                      onRemove={() => removeStep(index)}
-                      onOpen={() => setDetailId(step.pluginId)}
-                      help={
-                        isSubscriptionsFirst(plugin) ? preferenceHelp : null
-                      }
-                    />
-                  );
-                })}
-                {canChain && !denied ? (
-                  <ChainAdd>
-                    <div className="flex flex-wrap items-center">
-                      <AddFilterMenu
-                        plugins={plugins.filter((plugin) =>
-                          supportsSlot(plugin, 'router'),
-                        )}
-                        usedIds={
-                          new Set(draft.steps.map((step) => step.pluginId))
-                        }
-                        onAdd={(plugin) => addStep(plugin)}
-                        busy={locked}
-                      />
-                      {suggestPreference ? (
-                        <span className="inline-flex items-center">
-                          <Button
-                            variant="ghost"
-                            disabled={locked}
-                            onClick={() => addStep(subscriptionsFirst, true)}
-                          >
-                            {preferenceText.action}
-                          </Button>
-                          {preferenceHelp}
-                        </span>
-                      ) : null}
-                    </div>
-                  </ChainAdd>
-                ) : null}
-                <ChainNode
-                  label="If several upstreams are left, pick"
-                  last={denied}
+              <div onClickCapture={steadyMoves}>
+                <ChainPath
+                  ariaLabel={`Path of a request from ${principal.name}`}
                 >
-                  <div className="pt-1">
-                    <ChoiceRows
-                      ariaLabel="If several upstreams are left, pick"
-                      options={
-                        STRATEGY_OPTIONS.some(
-                          (option) => option.value === draft.strategy,
-                        )
-                          ? STRATEGY_OPTIONS
-                          : [
-                              ...STRATEGY_OPTIONS,
-                              { value: draft.strategy, name: draft.strategy },
-                            ]
-                      }
-                      value={draft.strategy}
-                      onChange={(strategy) => patch({ strategy })}
-                      disabled={!canStrategy || locked}
-                    />
-                    {canStrategy ? null : (
-                      <p className="mt-1 text-body-sm">
-                        You need permission to change principals.
-                      </p>
-                    )}
-                  </div>
-                </ChainNode>
-                {denied ? null : (
-                  <ChainNode label="Before it is sent, change the request" last>
-                    {(editing.base.shape?.length ?? 0) > 1 ? (
-                      <p className="mt-1 text-body-sm text-warn-text">
-                        {editing.base.shape?.length} plugins are set, only one
-                        can be. Choosing another clears them.
-                      </p>
-                    ) : null}
-                    <div className="pt-1">
-                      <ShapeChoice
-                        plugins={plugins.filter((plugin) =>
-                          supportsSlot(plugin, 'shape'),
-                        )}
-                        value={draft.shape}
-                        onChange={(next) => patch({ shape: next })}
-                        disabled={!canChain || locked}
+                  <ChainNode label="Request arrives">
+                    {denied
+                      ? 'You need permission to see the filters and request changes.'
+                      : null}
+                  </ChainNode>
+                  {draft.steps.map((step, index) => {
+                    const plugin = pluginOf(step.pluginId);
+                    return (
+                      <ChainStep
+                        key={step.key}
+                        plugin={plugin}
+                        name={plugin?.name ?? step.pluginId}
+                        position={index + 1}
+                        total={draft.steps.length}
+                        busy={locked}
+                        disabledReason={chainReason}
+                        onMove={(direction) => moveStep(index, direction)}
+                        onRemove={() => removeStep(index)}
+                        onOpen={() => setDetailId(step.pluginId)}
+                        help={
+                          isSubscriptionsFirst(plugin) ? preferenceHelp : null
+                        }
                       />
+                    );
+                  })}
+                  {canChain && !denied ? (
+                    <ChainAdd>
+                      <div className="flex flex-wrap items-center">
+                        <AddFilterMenu
+                          plugins={plugins.filter((plugin) =>
+                            supportsSlot(plugin, 'router'),
+                          )}
+                          usedIds={
+                            new Set(draft.steps.map((step) => step.pluginId))
+                          }
+                          onAdd={(plugin) => addStep(plugin)}
+                          busy={locked}
+                        />
+                        {suggestPreference ? (
+                          <span className="inline-flex items-center">
+                            <Button
+                              variant="ghost"
+                              disabled={locked}
+                              onClick={() => {
+                                addStep(subscriptionsFirst, true);
+                                // The button goes away; focus the step it added.
+                                requestAnimationFrame(() =>
+                                  bodyRef.current
+                                    ?.querySelector<HTMLElement>(
+                                      `[data-plugin-id="${CSS.escape(subscriptionsFirst.id)}"]`,
+                                    )
+                                    ?.focus(),
+                                );
+                              }}
+                            >
+                              {preferenceText.action}
+                            </Button>
+                            {preferenceHelp}
+                          </span>
+                        ) : null}
+                      </div>
+                    </ChainAdd>
+                  ) : null}
+                  <ChainNode
+                    label="If several upstreams are left, pick"
+                    last={denied}
+                  >
+                    <div className="pt-1">
+                      <ChoiceRows
+                        ariaLabel="If several upstreams are left, pick"
+                        options={
+                          STRATEGY_OPTIONS.some(
+                            (option) => option.value === draft.strategy,
+                          )
+                            ? STRATEGY_OPTIONS
+                            : [
+                                ...STRATEGY_OPTIONS,
+                                { value: draft.strategy, name: draft.strategy },
+                              ]
+                        }
+                        value={draft.strategy}
+                        onChange={(strategy) => patch({ strategy })}
+                        disabled={!canStrategy || locked}
+                      />
+                      {canStrategy ? null : (
+                        <p className="mt-1 text-body-sm">
+                          You need permission to change principals.
+                        </p>
+                      )}
                     </div>
                   </ChainNode>
-                )}
-              </ChainPath>
+                  {denied ? null : (
+                    <ChainNode
+                      label="Before it is sent, change the request"
+                      last
+                    >
+                      {(editing.base.shape?.length ?? 0) > 1 ? (
+                        <p className="mt-1 text-body-sm text-warn-text">
+                          {editing.base.shape?.length} plugins are set, only one
+                          can be. Choosing another clears them.
+                        </p>
+                      ) : null}
+                      <div ref={changesRef} className="pt-1">
+                        <ShapeChoice
+                          plugins={plugins.filter((plugin) =>
+                            supportsSlot(plugin, 'shape'),
+                          )}
+                          value={draft.shape}
+                          onChange={(next) => patch({ shape: next })}
+                          disabled={!canChain || locked}
+                        />
+                      </div>
+                    </ChainNode>
+                  )}
+                </ChainPath>
+              </div>
 
               {lostSettings.length > 0 ? (
                 <Notice

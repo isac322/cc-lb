@@ -1,10 +1,5 @@
 import { type ReactNode, useId } from 'react';
-import {
-  fmtBytes,
-  fmtMs,
-  fmtSetupMs,
-  resolveRequestProtocol,
-} from '../../../lib/format';
+import { resolveRequestProtocol } from '../../../lib/format';
 import { share, useNumbers } from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { MetricCell } from '../MetricCell';
@@ -53,6 +48,7 @@ function Section({
   description?: string;
 }) {
   const descriptionId = useId();
+  const numbers = useNumbers();
   const visibleItems = items.filter(
     (item) => item.value != null && (item.value > 0 || item.showZero === true),
   );
@@ -86,7 +82,7 @@ function Section({
           {pill}
         </span>
         <span className="tabular-nums text-text w-16 text-right">
-          {fmtMs(total)}
+          {numbers.millis(total)}
         </span>
         <span className="tabular-nums text-text-faint w-9 text-right">
           {pctOf(total, duration)}
@@ -111,7 +107,9 @@ function Section({
                 {item.label}
               </span>
               <span className="tabular-nums text-text-muted w-16 text-right">
-                {item.setupTiming ? fmtSetupMs(item.value) : fmtMs(item.value)}
+                {numbers.millis(item.value, {
+                  fine: item.setupTiming === true,
+                })}
               </span>
               <span className="tabular-nums text-text-faint w-9 text-right">
                 {pctOf(item.value, duration)}
@@ -212,12 +210,12 @@ export function LatencyCell({
   );
   const responsibilityStages = attribution.responsibilities
     .filter((group) => group.observed && group.valueMs > 0)
-    .map((group) => `${group.label} ${fmtMs(group.valueMs)}`);
+    .map((group) => `${group.label} ${numbers.millis(group.valueMs)}`);
   const sparklineLabel = `Latency by responsibility: ${responsibilityStages.join(', ')}`;
   const triggerStages = [
     ...responsibilityStages,
     ...(e.request_body_bytes != null && !isRenewal
-      ? [`Ingress body ${fmtBytes(e.request_body_bytes)}`]
+      ? [`Ingress body ${numbers.bytesHuman(e.request_body_bytes)}`]
       : []),
   ];
   const triggerLabel = `Took ${took}, show breakdown`;
@@ -418,7 +416,7 @@ export function LatencyCell({
       />
       {e.request_body_bytes != null && !isRenewal ? (
         <div className="text-caption text-text-faint mb-2">
-          Ingress body: {fmtBytes(e.request_body_bytes)}
+          Ingress body: {numbers.bytesHuman(e.request_body_bytes)}
         </div>
       ) : null}
 
@@ -440,7 +438,7 @@ export function LatencyCell({
         <span className="h-2 w-2 shrink-0" />
         <span className="text-text-muted flex-1">Total</span>
         <span className="tabular-nums text-text w-16 text-right">
-          {fmtMs(duration)}
+          {numbers.millis(duration)}
         </span>
         <span className="tabular-nums text-text-faint w-9 text-right">
           {duration > 0 ? '100%' : '—'}

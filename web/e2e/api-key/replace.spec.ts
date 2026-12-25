@@ -243,7 +243,7 @@ test('UI-D-34: Replace on a dead custom endpoint', async ({
   await expect(dialog.getByRole('alert')).toHaveText(
     "Couldn't reach your endpoint. Try again to check the key.",
   );
-  await dialog.getByRole('button', { name: 'Save without checking' }).click();
+  await dialog.getByRole('button', { name: 'Continue without checking' }).click();
   await dialog.getByRole('button', { name: 'Save key' }).click();
   await expect(dialog).toBeHidden();
   // Amended (CRT-08 wins): a skipped check makes zero outbound calls, so the

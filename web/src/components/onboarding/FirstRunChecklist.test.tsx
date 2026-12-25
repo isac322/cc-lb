@@ -5,7 +5,7 @@ import {
   overviewServer,
   renderOverview,
 } from '../../lib/test-utils/overviewPage';
-import { upstreamOf } from '../../lib/test-utils/upstreamsPage';
+import { Answer, upstreamOf } from '../../lib/test-utils/upstreamsPage';
 
 const claude = upstreamOf('anthropic_api_key', 'claude-key');
 const alice = { p1: 'Alice' };
@@ -130,6 +130,18 @@ describe('FirstRunChecklist', () => {
     await renderOverview();
     const step = await nextStep('3 of 4 done');
     expect(step.getByRole('link', { name: 'Add upstream' })).toBeDefined();
+  });
+
+  it('says that a list could not be read instead of asking for the step again', async () => {
+    const server = overviewServer({
+      replies: { principals: new Answer(500, { error: 'internal' }) },
+    });
+    await renderOverview();
+    expect(await screen.findByText('Could not load principals')).toBeDefined();
+    expect(screen.queryByTestId('first-run')).toBeNull();
+    server.replies.principals = { principals: [] };
+    screen.getByRole('button', { name: 'Retry' }).click();
+    await nextStep('0 of 4 done');
   });
 
   it('offers no action to a role that may not take it', async () => {

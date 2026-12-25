@@ -61,6 +61,7 @@ function fromServer(data: ConfigEditorResponse): SettingsDraft {
   return {
     base,
     value: base,
+    file: data.file_config,
     revision: data.revision,
     onServer: data.draft !== null,
     savedAtUnixSecs: data.saved_at_unix_secs,
@@ -92,6 +93,16 @@ export function replaceSecret(path: SecretPath, secret: string | null) {
     publish({
       ...draft,
       replacements: { ...draft.replacements, [path]: secret },
+      report: null,
+    });
+}
+
+/** Puts typed secrets back as they were; the ones not named stay. */
+export function restoreSecrets(replacements: Partial<Replacements>) {
+  if (draft)
+    publish({
+      ...draft,
+      replacements: { ...draft.replacements, ...replacements },
       report: null,
     });
 }
@@ -143,32 +154,46 @@ export function reportReceived(
 }
 
 /**
- * Back to the config file. Returns a function that restores the edits, or says
- * no when the session they belonged to is over.
+ * Back to the config file, or to the newer version someone else saved. Returns
+ * a function that restores the edits below everything edited since, or says no
+ * when the session they belonged to is over.
  */
 export function discardEdits(data: ConfigEditorResponse): () => boolean {
   const previous = draft;
   const owner = draftOwner();
-  if (draft)
-    publish({
-      ...draft,
-      value: cloneJson(data.file_config),
-      replacements: NO_REPLACEMENTS,
-      report: null,
-    });
+  if (!previous) return () => false;
+  const behind = isBehind(previous, data);
+  const cleared = behind
+    ? fromServer(data)
+    : {
+        ...previous,
+        value: cloneJson(data.file_config),
+        replacements: NO_REPLACEMENTS,
+        report: null,
+      };
+  publish(cleared);
   return () => {
-    if (!draft || !previous || owner !== draftOwner()) return false;
+    if (!draft || owner !== draftOwner()) return false;
+    const restored = behind
+      ? rebase(data.schema, previous.base, previous.value, cleared.value).value
+      : previous.value;
+    const typed = Object.fromEntries(
+      SECRET_PATHS.map((path) => [
+        path,
+        draft?.replacements[path] ?? previous.replacements[path],
+      ]),
+    ) as Replacements;
     publish({
       ...draft,
-      value: previous.value,
-      replacements: previous.replacements,
+      value: rebase(data.schema, cleared.value, draft.value, restored).value,
+      replacements: typed,
       report: null,
     });
     return true;
   };
 }
 
-/** Drops everything and starts from the server's version. */
+/** Starts from the server's version. */
 export function restartFrom(data: ConfigEditorResponse) {
   publish(fromServer(data));
 }

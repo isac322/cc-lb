@@ -2,8 +2,10 @@ import { Check, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 import {
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,6 +13,7 @@ import {
 import { useMediaQuery } from '../layout/useMediaQuery';
 import { Button, cx, IconButton, Modal, Spinner } from '../ui/primitives';
 import { PHONE_QUERY } from './useElementWidth';
+import { useSheetHistory } from './useSheetHistory';
 
 export interface FilterOption {
   value: string;
@@ -23,8 +26,10 @@ export interface FilterField {
   /** Stable id, usually the URL search param. */
   id: string;
   label: string;
-  /** What to type or choose, shown beside the field in the list. */
+  /** What the field covers, shown beside it in the list. */
   description?: string;
+  /** What to type, shown in the empty input; `description` by default. */
+  placeholder?: string;
   options?: readonly FilterOption[];
   /** Loads options for the typed text. Reject to show the error with Retry. */
   loadOptions?: (
@@ -38,6 +43,8 @@ export interface FilterField {
    * field first. With `free`, it also validates typed text.
    */
   parse?: (text: string) => FilterOption | null;
+  /** A value opens something instead of filtering, so the sheet closes first. */
+  opens?: boolean;
   /** What applies without a value, when that is not "Any": a default. */
   anyLabel?: string;
   /** Keep several values of this field; one value replaces the last by default. */
@@ -65,13 +72,20 @@ export interface FilterBarProps {
 const MAX_VALUES = 50;
 const MAX_VALUES_PER_FIELD = 4;
 
+/** A shorter piece of an ID would match people and upstreams by accident. */
+const MIN_ID_PREFIX = 6;
+
 function matches(option: FilterOption, query: string): boolean {
   const needle = query.toLowerCase();
+  const value = option.value.toLowerCase();
   return (
     option.label.toLowerCase().includes(needle) ||
-    option.value.toLowerCase().includes(needle)
+    value === needle ||
+    (needle.length >= MIN_ID_PREFIX && value.startsWith(needle))
   );
 }
+
+const hintOf = (field: FilterField) => field.placeholder ?? field.description;
 
 type AsyncOptions = {
   options: readonly FilterOption[];
@@ -170,6 +184,44 @@ function withValue(
   ].sort((a, b) => (order.get(a.field) ?? 0) - (order.get(b.field) ?? 0));
 }
 
+/** Room for the search icon, the input and `Clear all` beside the chips. */
+const INPUT_ROOM_PX = 280;
+
+/**
+ * Whether the chips need the whole row: they do not fit on one line beside the
+ * controls. Measured on widths that do not depend on the answer.
+ */
+function useOwnRow(
+  rootRef: RefObject<HTMLElement | null>,
+  value: readonly FilterValue[],
+): boolean {
+  const [ownRow, setOwnRow] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: other chips have other widths.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const bar = root?.parentElement;
+    if (!root || !bar || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const chips = [...root.querySelectorAll<HTMLElement>('[data-chip]')];
+      const trailing = [...bar.children].filter((child) => child !== root);
+      const width = (elements: Element[]) =>
+        elements.reduce(
+          (sum, element) => sum + element.getBoundingClientRect().width + 12,
+          0,
+        );
+      setOwnRow(
+        chips.length > 0 &&
+          width(chips) + INPUT_ROOM_PX > bar.clientWidth - width(trailing),
+      );
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [rootRef, value.map((entry) => entry.label).join('\n')]);
+  return ownRow;
+}
+
 type Suggestion =
   | { kind: 'field'; key: string; field: FilterField }
   | {
@@ -193,11 +245,13 @@ function InlineFilterBar({
   const [text, setText] = useState('');
   const [fieldId, setFieldId] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(0);
+  /** Null until someone moves through the list. */
+  const [active, setActive] = useState<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const listId = useId();
+  const ownRow = useOwnRow(rootRef, value);
   const field = fields.find((entry) => entry.id === fieldId);
   const query = text.trim();
   const loaded = useFieldOptions(field, query);
@@ -232,12 +286,17 @@ function InlineFilterBar({
       }));
     }
     const lower = query.toLowerCase();
+    const parsed = fields.flatMap((entry) => {
+      const option = entry.parse?.(query);
+      if (!option) return [];
+      const known = entry.options?.some(({ value }) => value === option.value);
+      return [{ known, suggestion: readValue(entry, option, true) }];
+    });
     return [
-      // Pasted IDs first, then named values, then fields, then free text.
-      ...fields.flatMap((entry) => {
-        const parsed = entry.parse?.(query);
-        return parsed ? [readValue(entry, parsed, true)] : [];
-      }),
+      // Pasted IDs first, those seen on the page before the others, then named
+      // values, then fields, then free text.
+      ...parsed.filter(({ known }) => known).map((item) => item.suggestion),
+      ...parsed.filter(({ known }) => !known).map((item) => item.suggestion),
       ...fields.flatMap((entry) =>
         (entry.options ?? [])
           .filter(
@@ -262,7 +321,21 @@ function InlineFilterBar({
     ];
   }, [field, fields, loaded.options, query]);
 
-  const activeIndex = Math.min(active, suggestions.length - 1);
+  // Opened on a chip, the list starts at the value that applies.
+  const applied = suggestions.findIndex(
+    (entry) =>
+      field &&
+      query === '' &&
+      entry.kind === 'value' &&
+      value.some(
+        (chip) =>
+          chip.field === entry.field.id && chip.value === entry.option.value,
+      ),
+  );
+  const activeIndex = Math.min(
+    active ?? Math.max(0, applied),
+    suggestions.length - 1,
+  );
   const optionId = (index: number) => `${listId}-${index}`;
 
   useEffect(() => {
@@ -275,7 +348,7 @@ function InlineFilterBar({
   const edit = (next: string | null) => {
     setFieldId(next);
     setText('');
-    setActive(0);
+    setActive(null);
     setOpen(true);
     inputRef.current?.focus();
   };
@@ -287,7 +360,7 @@ function InlineFilterBar({
     onChange(withValue(fields, value, suggestion.field, suggestion.option));
     setFieldId(null);
     setText('');
-    setActive(0);
+    setActive(null);
     setOpen(false);
     inputRef.current?.focus();
   };
@@ -327,7 +400,7 @@ function InlineFilterBar({
         if (fieldId !== null || text !== '') {
           setFieldId(null);
           setText('');
-          setActive(0);
+          setActive(null);
         } else {
           setOpen(false);
         }
@@ -336,7 +409,7 @@ function InlineFilterBar({
         if (text !== '') return;
         if (fieldId !== null) {
           setFieldId(null);
-          setActive(0);
+          setActive(null);
           return;
         }
         const last = value.at(-1);
@@ -357,13 +430,16 @@ function InlineFilterBar({
   return (
     <div
       ref={rootRef}
-      className="relative min-w-0 flex-1 basis-80"
+      className={cx(
+        'relative min-w-0 flex-1',
+        ownRow ? 'basis-full' : 'basis-80',
+      )}
       onBlur={(event) => {
         if (event.currentTarget.contains(event.relatedTarget)) return;
+        // What was typed stays, to go on with it.
         setOpen(false);
-        setFieldId(null);
-        setText('');
-        setActive(0);
+        if (text === '') setFieldId(null);
+        setActive(null);
       }}
     >
       <div
@@ -385,6 +461,7 @@ function InlineFilterBar({
           return (
             <span
               key={`${entry.field}:${entry.value}`}
+              data-chip=""
               className="inline-flex max-w-full items-stretch rounded-sm bg-raise-2 text-body-sm text-text"
             >
               <button
@@ -433,7 +510,7 @@ function InlineFilterBar({
           className="h-7 min-w-32 flex-1 bg-transparent px-1 text-body text-text outline-none placeholder:text-text-faint"
           placeholder={
             field
-              ? field.description
+              ? hintOf(field)
               : value.length > 0
                 ? 'Add a filter'
                 : placeholder
@@ -443,7 +520,7 @@ function InlineFilterBar({
           onClick={() => setOpen(true)}
           onChange={(event) => {
             setText(event.currentTarget.value);
-            setActive(0);
+            setActive(null);
             setOpen(true);
           }}
           onKeyDown={onKeyDown}
@@ -474,7 +551,7 @@ function InlineFilterBar({
           ref={listRef}
           id={listId}
           role="listbox"
-          aria-label={field ? `${field.label} values` : 'Filters'}
+          aria-label={field ? `${field.label} values` : 'Filter'}
           // The list itself scrolls: arrow keys in the input bring each option
           // into view, so it needs no Tab stop of its own.
           className="max-h-[min(19rem,45dvh)] overflow-y-auto"
@@ -571,7 +648,7 @@ function InlineFilterBar({
         {suggestions.length === 0 && !loaded.loading && !loaded.failed ? (
           <p className="px-2.5 py-2 text-body-sm text-text-muted">
             {field && query === '' && (field.free || field.parse)
-              ? (field.description ?? `Type a ${field.label.toLowerCase()}`)
+              ? (hintOf(field) ?? `Type a ${field.label.toLowerCase()}`)
               : `Nothing matches “${query}”.`}
           </p>
         ) : null}
@@ -643,7 +720,7 @@ function SheetFieldValues({
           <input
             type="text"
             aria-label={`${field.label} value`}
-            placeholder={field.description ?? 'Search'}
+            placeholder={hintOf(field) ?? 'Search'}
             autoComplete="off"
             autoCapitalize="none"
             spellCheck={false}
@@ -709,6 +786,7 @@ function FilterSheet({
   const bodyRef = useRef<HTMLDivElement>(null);
   const lastField = useRef<string | null>(null);
   const field = fields.find((entry) => entry.id === fieldId);
+  useSheetHistory(open, () => setOpen(false));
 
   // Moving between the field list and one field keeps focus in the sheet.
   useEffect(() => {
@@ -729,22 +807,31 @@ function FilterSheet({
     }
   }, [open, fieldId]);
 
+  // One filter is named; a count alone would not say what is left out.
+  const only = value.length === 1 ? value[0] : undefined;
+  const onlyLabel =
+    only &&
+    `${fields.find((entry) => entry.id === only.field)?.label}: ${only.label}`;
   return (
     <>
       <Button
         className="min-h-11"
         aria-haspopup="dialog"
+        aria-label={only ? `Filter, ${onlyLabel}` : undefined}
         onClick={() => {
           setFieldId(null);
           setOpen(true);
         }}
       >
-        {value.length > 0 ? `Filters (${value.length})` : 'Filters'}
+        <span className="block max-w-40 truncate">
+          {onlyLabel ??
+            (value.length > 0 ? `Filter (${value.length})` : 'Filter')}
+        </span>
       </Button>
       <Modal
         open={open}
         onOpenChange={(next) => setOpen(next)}
-        title="Filters"
+        title="Filter"
         layout="wizard"
         scrollResetKey={fieldId ?? ''}
         footer={
@@ -783,6 +870,7 @@ function FilterSheet({
                 field={field}
                 value={value}
                 onPick={(option) => {
+                  if (field.opens) setOpen(false);
                   onChange(withValue(fields, value, field, option));
                   if (!field.multiple) setFieldId(null);
                 }}
@@ -844,7 +932,12 @@ function FilterSheet({
 export function FilterBar({ trailing, className, ...bar }: FilterBarProps) {
   const phone = useMediaQuery(PHONE_QUERY);
   return (
-    <div className={cx('flex flex-wrap items-center gap-3', className)}>
+    <div
+      className={cx(
+        'flex flex-wrap items-center gap-3 max-sm:gap-1.5',
+        className,
+      )}
+    >
       {phone ? (
         <FilterSheet
           fields={bar.fields}

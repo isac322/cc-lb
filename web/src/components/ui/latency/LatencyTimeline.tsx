@@ -14,14 +14,15 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  fmtBytes,
-  fmtMs,
-  fmtN,
-  fmtSetupMs,
   type RequestProtocol,
   resolveRequestProtocol,
 } from '../../../lib/format';
-import { share } from '../../../lib/numbers';
+import {
+  bytesHuman as bytes,
+  type Numbers,
+  share,
+  useNumbers,
+} from '../../../lib/numbers';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
 import { cx, Skeleton } from '../primitives';
 import {
@@ -141,11 +142,14 @@ function stageShade(group: StageGroup, index: number): string {
   return `light-dark(oklch(${day} ${chroma} ${h}), oklch(${night} ${chroma} ${h}))`;
 }
 
-function formatStageMs(stage: Stage): string {
-  return stage.setupTiming ? fmtSetupMs(stage.ms) : fmtMs(stage.ms);
+function formatStageMs(stage: Stage, numbers: Numbers): string {
+  return numbers.millis(stage.ms, { fine: stage.setupTiming === true });
 }
 
-export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
+export function buildStageDetails(
+  e: RequestEventWithPhase,
+  bytesHuman: Numbers['bytesHuman'] = bytes,
+): StageDetail[] {
   const raw: Stage[] = [];
   const push = (
     key: string,
@@ -181,7 +185,7 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
     push('auth', 'Auth', 'internal_pre', e.auth_ms);
     const requestBodyDetail =
       e.request_body_bytes != null
-        ? `Ingress body: ${fmtBytes(e.request_body_bytes)}`
+        ? `Ingress body: ${bytesHuman(e.request_body_bytes)}`
         : undefined;
     pushRecorded(
       'request_body_read',
@@ -634,6 +638,7 @@ function ResponsibilityOverview({
   attribution: LatencyAttribution;
   event: RequestEventWithPhase;
 }) {
+  const numbers = useNumbers();
   const groups = attribution.isFinalRenewal
     ? attribution.responsibilities
     : attribution.responsibilities.filter(
@@ -691,7 +696,7 @@ function ResponsibilityOverview({
               reused ? `, ${reused.toLowerCase()}` : ''
             }, ${
               group.observed
-                ? `${fmtMs(group.valueMs)}, ${pct(group.valueMs, attribution.totalMs)} of total`
+                ? `${numbers.millis(group.valueMs)}, ${pct(group.valueMs, attribution.totalMs)} of total`
                 : 'not recorded, no timing recorded'
             }`,
             'data-ms': group.observed ? group.valueMs : undefined,
@@ -717,7 +722,7 @@ function ResponsibilityOverview({
                   ) : null}
                 </span>
                 <span className="shrink-0 tabular-nums text-text-muted">
-                  {group.observed ? fmtMs(group.valueMs) : '—'}
+                  {group.observed ? numbers.millis(group.valueMs) : '—'}
                 </span>
                 <span className="w-8 shrink-0 text-right tabular-nums text-text-faint">
                   {group.observed
@@ -728,7 +733,7 @@ function ResponsibilityOverview({
             ),
           };
           const rowClass =
-            'flex min-w-0 items-center gap-2 rounded-sm px-1.5 py-1 max-md:min-h-10 text-left text-caption';
+            'flex min-w-0 items-center gap-2 rounded-sm px-1.5 py-1 max-lg:min-h-11 text-left text-caption';
           if (!note) {
             return (
               <div key={group.key} role="group" {...row} className={rowClass} />
@@ -772,6 +777,7 @@ function StageInfo({
   total: number;
   groupLabel: string;
 }) {
+  const numbers = useNumbers();
   const overviewTotal = overview.reduce((a, s) => a + s.ms, 0);
   const description = STAGE_DESCRIPTIONS[stage.key];
   const multi = overview.length > 1 && overviewTotal > 0;
@@ -801,7 +807,7 @@ function StageInfo({
                     backgroundColor: s.fill,
                     minWidth: '3px',
                   }}
-                  title={`${s.label} · ${formatStageMs(s)}`}
+                  title={`${s.label} · ${formatStageMs(s, numbers)}`}
                 />
               );
             })}
@@ -826,7 +832,7 @@ function StageInfo({
                   />
                   <span className="flex-1 truncate">{s.label}</span>
                   <span className="tabular-nums shrink-0 w-12 text-right">
-                    {formatStageMs(s)}
+                    {formatStageMs(s, numbers)}
                   </span>
                   <span
                     className={cx(
@@ -852,7 +858,7 @@ function StageInfo({
             <span className="text-text font-medium">{stage.label}</span>
           </div>
           <div className="flex items-center gap-2 tabular-nums text-text-muted">
-            <span>{formatStageMs(stage)}</span>
+            <span>{formatStageMs(stage, numbers)}</span>
             <span className="text-text-faint">·</span>
             <span>{pct(stage.ms, total)} of timeline</span>
           </div>
@@ -871,6 +877,7 @@ function StageInfo({
 }
 
 function UnaccountedInfo({ ms, total }: { ms: number; total: number }) {
+  const numbers = useNumbers();
   return (
     <div className="flex flex-col gap-0.5 min-w-[220px]">
       <div className="flex items-center gap-1.5">
@@ -881,7 +888,7 @@ function UnaccountedInfo({ ms, total }: { ms: number; total: number }) {
         <span className="text-text">Unaccounted</span>
       </div>
       <div className="flex items-center gap-2 tabular-nums text-text-muted">
-        <span>{fmtMs(ms)}</span>
+        <span>{numbers.millis(ms)}</span>
         <span className="text-text-faint">·</span>
         <span>{pct(ms, total)} of request</span>
       </div>
@@ -905,6 +912,7 @@ function MarkerInfo({
   marker: SseMarker;
   protocol?: RequestProtocol | null;
 }) {
+  const numbers = useNumbers();
   return (
     <div className="flex flex-col gap-1 min-w-[220px]">
       <div className="flex items-center gap-1.5">
@@ -919,11 +927,11 @@ function MarkerInfo({
         <span className="text-text font-medium">{marker.label}</span>
       </div>
       <div className="flex items-center gap-2 tabular-nums text-text-muted">
-        <span>{fmtMs(marker.absMs)}</span>
+        <span>{numbers.millis(marker.absMs)}</span>
         <span className="text-text-faint">from request start</span>
       </div>
       <div className="flex items-center gap-2 tabular-nums text-text-faint">
-        <span>+{fmtMs(marker.relayMs)}</span>
+        <span>+{numbers.millis(marker.relayMs)}</span>
         <span>
           {protocol === 'websocket' ? 'from first frame' : 'from relay start'}
         </span>
@@ -951,6 +959,7 @@ function SegmentButton({
   overview: StageDetail[];
   groupLabel: string;
 }) {
+  const numbers = useNumbers();
   const isActive = active.isActive(stage.key);
   const isSticky = active.isSticky(stage.key);
 
@@ -978,7 +987,7 @@ function SegmentButton({
         tabIndex={-1}
         {...active.bind(stage.key)}
         data-testid={`latency-segment-${stage.key}`}
-        aria-label={`${stage.label} ${formatStageMs(stage)}${stage.detail ? `, ${stage.detail}` : ''}`}
+        aria-label={`${stage.label} ${formatStageMs(stage, numbers)}${stage.detail ? `, ${stage.detail}` : ''}`}
         className={cx(
           'absolute top-0 h-full cursor-pointer -outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent',
           isSticky
@@ -1004,6 +1013,7 @@ function UnaccountedRow({
   total: number;
   active: ActiveKeyApi;
 }) {
+  const numbers = useNumbers();
   const isActive = active.isActive('unaccounted');
   return (
     <div>
@@ -1014,7 +1024,7 @@ function UnaccountedRow({
           Unaccounted
         </span>
         <span className="text-text-muted tabular-nums">
-          {fmtMs(ms)} · {pct(ms, total)}
+          {numbers.millis(ms)} · {pct(ms, total)}
         </span>
       </div>
       <div className="relative h-3 w-full overflow-hidden rounded-xs bg-progress-track">
@@ -1034,7 +1044,7 @@ function UnaccountedRow({
               left: `${(startMs / total) * 100}%`,
               width: `${(ms / total) * 100}%`,
             }}
-            aria-label={`Unaccounted ${fmtMs(ms)}`}
+            aria-label={`Unaccounted ${numbers.millis(ms)}`}
           />
         </InfoPopover>
       </div>
@@ -1057,6 +1067,7 @@ function MarkerDot({
   dotTop: number;
   protocol?: RequestProtocol | null;
 }) {
+  const numbers = useNumbers();
   const leftPct = clampPct((marker.absMs / total) * 100);
   const isActive = active.isActive(marker.key);
   const isSticky = active.isSticky(marker.key);
@@ -1080,7 +1091,7 @@ function MarkerDot({
           // The list below holds the same facts at a reachable size.
           tabIndex={-1}
           {...active.bind(marker.key)}
-          aria-label={`${marker.label} ${fmtMs(marker.absMs)}`}
+          aria-label={`${marker.label} ${numbers.millis(marker.absMs)}`}
           className={cx(
             'absolute -translate-x-1/2 -translate-y-1/2 h-5 w-5 flex items-center justify-center outline-none cursor-pointer transition-transform',
             isActive ? 'scale-[1.4] z-10' : 'hover:scale-125',
@@ -1254,6 +1265,7 @@ function SseLane({
 }
 
 function StreamCounters({ event }: { event: RequestEventWithPhase }) {
+  const numbers = useNumbers();
   const protocol = resolveRequestProtocol(event);
   const isWebsocket = protocol === 'websocket';
   return (
@@ -1280,7 +1292,7 @@ function StreamCounters({ event }: { event: RequestEventWithPhase }) {
         label="avg gap"
         value={
           event._phase === 'final' && event.inter_token_avg_ms != null
-            ? fmtMs(event.inter_token_avg_ms)
+            ? numbers.millis(event.inter_token_avg_ms)
             : undefined
         }
       />
@@ -1295,12 +1307,13 @@ function CounterPill({
   label: string;
   value: number | string | null | undefined;
 }) {
+  const numbers = useNumbers();
   if (value == null || value === '') return null;
   return (
     <span>
       <span className="text-text-faint">{label}: </span>
       <span className="text-text tabular-nums">
-        {typeof value === 'number' ? fmtN(value) : value}
+        {typeof value === 'number' ? numbers.exact(value) : value}
       </span>
     </span>
   );
@@ -1316,7 +1329,7 @@ function CollapsibleSummary({
   return (
     <summary
       className={cx(
-        'text-label cursor-pointer select-none flex items-center gap-2 px-1.5 py-1 max-md:min-h-10 rounded-sm transition [&::-webkit-details-marker]:hidden list-none',
+        'text-label cursor-pointer select-none flex items-center gap-2 px-1.5 py-1 max-lg:min-h-11 rounded-sm transition [&::-webkit-details-marker]:hidden list-none',
         suggested ? 'bg-overlay-5 text-text' : 'text-text-muted',
       )}
     >
@@ -1415,6 +1428,7 @@ function SseDetailsList({
   active: ActiveKeyApi;
   protocol?: RequestProtocol | null;
 }) {
+  const numbers = useNumbers();
   const [open, setOpen] = useState(false);
   const activeKey = active.activeKey;
   const isMarkerActive =
@@ -1442,7 +1456,7 @@ function SseDetailsList({
               type="button"
               {...active.bind(m.key)}
               className={cx(
-                'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-md:min-h-10 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+                'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-lg:min-h-11 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
                 isSticky
                   ? 'bg-selected text-text'
                   : isActive
@@ -1460,10 +1474,10 @@ function SseDetailsList({
               </span>
               <span className="flex-1 truncate">{m.label}</span>
               <span className="tabular-nums shrink-0 w-16 text-right">
-                {fmtMs(m.absMs)}
+                {numbers.millis(m.absMs)}
               </span>
               <span className="tabular-nums shrink-0 w-20 text-right text-text-faint">
-                +{fmtMs(m.relayMs)}
+                +{numbers.millis(m.relayMs)}
               </span>
             </button>
           );
@@ -1505,6 +1519,7 @@ function DetailRow({
   description?: string;
   setupTiming?: boolean;
 }) {
+  const numbers = useNumbers();
   const isActive = active.isActive(stateKey);
   const isSticky = active.isSticky(stateKey);
   const Trigger = description ? 'button' : SdkButton;
@@ -1513,7 +1528,7 @@ function DetailRow({
       type="button"
       {...active.bind(stateKey)}
       className={cx(
-        'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-md:min-h-10 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+        'flex items-center gap-2 text-caption w-full px-1.5 py-1 max-lg:min-h-11 rounded-sm transition-colors text-left cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
         isSticky
           ? 'bg-selected text-text'
           : isActive
@@ -1528,7 +1543,7 @@ function DetailRow({
         <span className="text-text-faint shrink-0">· {detail}</span>
       ) : null}
       <span className="tabular-nums shrink-0 w-16 text-right">
-        {setupTiming ? fmtSetupMs(ms) : fmtMs(ms)}
+        {numbers.millis(ms, { fine: setupTiming === true })}
       </span>
       <span className="tabular-nums shrink-0 w-8 text-right text-text-faint">
         {pct(ms, total)}
@@ -1548,7 +1563,7 @@ function DetailRow({
             ) : null}
           </div>
           <div className="flex items-center gap-2 tabular-nums text-text-muted">
-            <span>{setupTiming ? fmtSetupMs(ms) : fmtMs(ms)}</span>
+            <span>{numbers.millis(ms, { fine: setupTiming === true })}</span>
             <span className="text-text-faint">·</span>
             <span>{pct(ms, total)} of timeline</span>
           </div>
@@ -1596,9 +1611,13 @@ export function LatencyTimeline({
   isPartial?: boolean;
   isLoading?: boolean;
 }) {
+  const numbers = useNumbers();
   const attribution = useMemo(() => computeLatencyAttribution(event), [event]);
   const total = attribution.totalMs;
-  const stages = useMemo(() => buildStageDetails(event), [event]);
+  const stages = useMemo(
+    () => buildStageDetails(event, numbers.bytesHuman),
+    [event, numbers],
+  );
   const groups = computeStageGroups(event);
   const markers = useMemo(() => buildSseMarkers(event), [event]);
   const isFinalRenewal =
@@ -1745,7 +1764,7 @@ export function LatencyTimeline({
                         {groupLabel}
                       </span>
                       <span className="text-text-muted tabular-nums">
-                        {fmtMs(groupTotal)} · {pct(groupTotal, total)}
+                        {numbers.millis(groupTotal)} · {pct(groupTotal, total)}
                       </span>
                     </div>
                     <div className="relative h-3 w-full overflow-hidden rounded-xs bg-progress-track">

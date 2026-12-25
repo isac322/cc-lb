@@ -1,9 +1,10 @@
-import { useNavigate } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
 import { ChevronLeft, Eraser } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { failureText } from '../../lib/errors';
 import {
   useDefaultPluginChain,
   useGcPlugins,
@@ -14,9 +15,10 @@ import { ImpactDialog } from '../kit/ImpactDialog';
 import { OverflowMenu } from '../kit/OverflowMenu';
 import { PAGE_TITLE_ID } from '../layout/pageTitle';
 import { useShellTitle } from '../layout/shellTitle';
+import { LoadFailure } from '../ui/LoadFailure';
 import { DocumentFrame } from '../ui/PageFrame';
 import { PermissionState } from '../ui/PermissionState';
-import { Button, EmptyState, Notice, Skeleton } from '../ui/primitives';
+import { Button, EmptyState, Skeleton } from '../ui/primitives';
 import { DefaultPluginChainsEditor } from './DefaultPluginChainsEditor';
 import { PluginCatalog } from './PluginCatalog';
 import { PluginDetail } from './PluginDetail';
@@ -75,7 +77,9 @@ function CleanUpDialog({
       lost={['To get one back, upload it again.']}
       confirmLabel="Clean up old uploads"
       pending={gc.isPending}
-      error={gc.error?.message}
+      error={
+        gc.error && failureText('The old uploads were not deleted', gc.error)
+      }
       onCancel={close}
       onConfirm={() => {
         if (gc.isPending) return;
@@ -159,10 +163,10 @@ export function PluginsPage() {
       <DocumentFrame
         title="Plugins"
         back={
-          <button
-            type="button"
-            aria-label="Back to plugins"
-            onClick={() => select(undefined)}
+          <Link
+            to="/plugins"
+            search={{ plugin: undefined, action: undefined, tab }}
+            resetScroll={false}
             className="-mt-2 -mb-3 -ml-1 flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8"
           >
             <ChevronLeft
@@ -170,8 +174,8 @@ export function PluginsPage() {
               className="size-4"
               strokeWidth={1.75}
             />
-            All plugins
-          </button>
+            {tab === 'defaults' ? 'Defaults for new principals' : 'All plugins'}
+          </Link>
         }
       >
         {selected ? (
@@ -189,20 +193,12 @@ export function PluginsPage() {
             }
           />
         ) : registry.isError ? (
-          <Notice
-            tone="danger"
-            title="Could not load the plugin library"
-            action={
-              <Button
-                loading={registry.isFetching}
-                onClick={() => void registry.refetch()}
-              >
-                Retry
-              </Button>
-            }
-          >
-            Check the admin connection and try again.
-          </Notice>
+          <LoadFailure
+            what="the plugin library"
+            error={registry.error}
+            onRetry={registry.refetch}
+            retrying={registry.isFetching}
+          />
         ) : (
           <DetailSkeleton />
         )}

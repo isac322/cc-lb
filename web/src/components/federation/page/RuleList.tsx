@@ -1,13 +1,15 @@
-import { ChevronDown, Copy, Trash2 } from 'lucide-react';
+import { ChevronDown, Copy, Power, Trash2 } from 'lucide-react';
 import { type ReactNode, useId, useState } from 'react';
 import type { FederationRule } from '../../../lib/api';
 import { structuredRuleClaims } from '../../../lib/federationRuleSummary';
+import { useNumbers } from '../../../lib/numbers';
 import { useUpstreamNameMap } from '../../../lib/queries';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { OverflowMenu } from '../../kit/OverflowMenu';
+import { capSentence } from '../../principals/page/model';
 import { Button, cx, ToggleSwitch } from '../../ui/primitives';
 import { CopyValue } from './parts';
-import { capWords, matchesEveryone, RuleSentence } from './ruleWords';
+import { RuleSentence, ruleNotes } from './ruleWords';
 import type { FederationData } from './useFederationData';
 
 /** What each stored condition is called, with the claim it reads. */
@@ -33,6 +35,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 
 function RuleDetails({ id, rule }: { id: string; rule: FederationRule }) {
   const upstreamNames = useUpstreamNameMap();
+  const numbers = useNumbers();
   const claims = structuredRuleClaims(rule);
   // The sentence above already says the rest; it shortens long values.
   const facts = claims.filter(
@@ -82,7 +85,7 @@ function RuleDetails({ id, rule }: { id: string; rule: FederationRule }) {
           </Fact>
           {caps.length > 1 ? (
             <Fact label="Caps">
-              {caps.map((cap) => capWords(cap)).join(', ')}
+              {caps.map((cap) => capSentence(cap, numbers)).join(', ')}
             </Fact>
           ) : null}
         </>
@@ -91,7 +94,7 @@ function RuleDetails({ id, rule }: { id: string; rule: FederationRule }) {
         <CopyValue value={rule.id} label="rule ID" />
       </Fact>
       <Fact label="Revision">
-        {rule.revision}
+        {numbers.exact(rule.revision)}
         {rule.seeded_by_config ? ', first created from cc-lb.toml' : ''}
       </Fact>
     </dl>
@@ -117,24 +120,12 @@ function RuleRow({
   const detailsId = useId();
   const nameId = useId();
   const { copy } = useCopyButton();
-  const warnings = [
-    matchesEveryone(rule.match_claims) ? 'Lets in every valid token' : null,
-    rule.match_claims.allow_unverified_email
-      ? 'Accepts unverified email'
-      : null,
-  ].filter(Boolean);
-  const caps = rule.jit_template?.default_limits ?? [];
-  const limits = [
-    ...(rule.jit_template?.allowed_models.length ? ['limited models'] : []),
-    ...(rule.jit_template?.allowed_upstreams.length
-      ? ['limited upstreams']
-      : []),
-    ...(caps.length === 1 && caps[0]
-      ? [`capped at ${capWords(caps[0])}`]
-      : caps.length > 1
-        ? [`${caps.length} caps`]
-        : []),
-  ].join(', ');
+  const noEdit = canEdit ? undefined : 'Your role cannot change rules';
+  const { limits, warnings } = ruleNotes(
+    rule.match_claims,
+    rule.jit_template,
+    useNumbers(),
+  );
   return (
     <li className="border-b border-border-row py-3 first:border-t">
       <div className="flex flex-wrap items-start gap-x-6 gap-y-1">
@@ -159,9 +150,9 @@ function RuleRow({
               {rule.name}
             </span>
             {limits ? `, ${limits}` : null}
-            {warnings.length > 0 ? (
+            {warnings ? (
               <span className="font-medium text-warn-text">
-                {`. ${warnings.join('. ')}`}
+                {`. ${warnings}`}
               </span>
             ) : null}
           </p>
@@ -209,16 +200,22 @@ function RuleRow({
                 id: 'copy',
                 label: 'Copy rule ID',
                 icon: <Copy />,
+                description: rule.id,
                 onSelect: () => void copy(rule.id, 'Rule ID'),
+              },
+              {
+                id: 'power',
+                label: rule.enabled ? 'Turn off' : 'Turn on',
+                icon: <Power />,
+                disabledReason: noEdit,
+                onSelect: onSwitch,
               },
               {
                 id: 'delete',
                 label: 'Delete rule',
                 icon: <Trash2 />,
                 tone: 'danger',
-                disabledReason: canEdit
-                  ? undefined
-                  : 'Your role cannot change rules',
+                disabledReason: noEdit,
                 onSelect: onDelete,
               },
             ]}

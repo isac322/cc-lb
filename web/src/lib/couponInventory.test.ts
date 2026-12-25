@@ -137,7 +137,7 @@ describe('couponInventoryForUpstream', () => {
     expect(inventory('gemini', [], 'gemini_oauth').supported).toBe(false);
   });
 
-  it('formats the confirmed 7d_overage_included scope as Weekly (Fable) and includes Weekly (Fable portion) for Fable grants', () => {
+  it('names a Fable grant as the reset dialog does', () => {
     const result = inventory('first', [
       observation('first', [
         grant({
@@ -147,9 +147,28 @@ describe('couponInventoryForUpstream', () => {
         }),
       ]),
     ]);
-    expect(result.groups[0]?.scope).toBe(
-      'Weekly limit, Fable share, Weekly limit, Fable only',
-    );
+    expect(result.groups).toEqual([{ label: 'Fable reset', resets: 3 }]);
+  });
+
+  it('adds up resets of one kind, in the words of the reset dialog', () => {
+    expect(
+      inventory(
+        'codex',
+        [openai(2, [credit(), credit({ id: 'second' })])],
+        'openai_oauth',
+      ).groups,
+    ).toEqual([{ label: 'Codex limits', resets: 2 }]);
+    expect(
+      inventory('first', [
+        observation('first', [
+          grant({ type: null, clears: ['5h'], resets_left: 2 }),
+          grant({ id: 'weekly', type: 'weekly', resets_left: 1 }),
+        ]),
+      ]).groups,
+    ).toEqual([
+      { label: '5-hour limit', resets: 2 },
+      { label: 'Weekly limit', resets: 1 },
+    ]);
   });
 
   it('uses OpenAI native summary counts when credit details are partial', () => {

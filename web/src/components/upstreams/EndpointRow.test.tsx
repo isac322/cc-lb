@@ -1,11 +1,13 @@
 import type { UseMutationResult } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   cleanup,
   fireEvent,
-  render,
+  render as renderBare,
   screen,
   waitFor,
 } from '@testing-library/react';
+import type { ReactElement } from 'react';
 import { Toaster, toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { ApiError, type UpstreamDestinationRequest } from '../../lib/api';
@@ -20,6 +22,15 @@ import {
 } from '../../lib/test-utils/hook-results';
 import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { EndpointRow } from './EndpointRow';
+
+const render = (ui: ReactElement) =>
+  renderBare(ui, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={new QueryClient()}>
+        {children}
+      </QueryClientProvider>
+    ),
+  });
 
 vi.mock('@tanstack/react-router', () => import('../../lib/test-utils/router'));
 
@@ -320,7 +331,7 @@ describe('EndpointRow custom', () => {
     view.rerender(<EndpointRow upstream={upstream} />);
 
     const saving = screen.getByRole('button', { name: 'Save endpoint' });
-    expect(saving.hasAttribute('disabled')).toBe(true);
+    expect(saving.getAttribute('aria-disabled')).toBe('true');
     expect(
       screen.getByRole('button', { name: 'Cancel' }).hasAttribute('disabled'),
     ).toBe(true);
@@ -452,7 +463,7 @@ describe('EndpointRow custom', () => {
     expect(mutate.mock.calls[0][0].body).toEqual({ clear_base_url: true });
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'Undo: Using the default endpoint',
+        name: 'Undo: API Key Primary uses the default endpoint',
       }),
     );
     expect(mutateAsync).toHaveBeenCalledWith({
@@ -469,12 +480,17 @@ describe('EndpointRow custom', () => {
 });
 
 describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
-  test('Save PUTs with the revision, toasts, and returns focus to Change', () => {
-    const success = vi.spyOn(toast, 'success');
+  test('Save PUTs with the revision, returns focus to Change, and offers Undo', async () => {
     mutate.mockImplementationOnce(
       succeedWith({ ...upstream, base_url: 'http://127.0.0.1:9080' }),
     );
-    render(<EndpointRow upstream={{ ...upstream, base_url: null }} />);
+    mutateAsync.mockResolvedValueOnce(upstream);
+    render(
+      <>
+        <EndpointRow upstream={{ ...upstream, base_url: null }} />
+        <Toaster />
+      </>,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     const field = screen.getByLabelText('Base URL') as HTMLInputElement;
@@ -492,9 +508,16 @@ describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
       },
       expect.anything(),
     );
-    expect(success).toHaveBeenCalledWith('Custom endpoint saved');
     expect(document.activeElement).toBe(
       screen.getByRole('button', { name: 'Change endpoint' }),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'Undo: API Key Primary uses a custom endpoint',
+      }),
+    );
+    expect(mutateAsync).toHaveBeenCalledWith(
+      expect.objectContaining({ body: { clear_base_url: true } }),
     );
   });
 });

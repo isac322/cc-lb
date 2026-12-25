@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { reportFailure } from '../../../lib/errors';
 import { useNumbers } from '../../../lib/numbers';
 import {
   type Principal,
@@ -12,9 +13,10 @@ import {
 import type { TimePreset } from '../../../lib/timePresets';
 import { undoToast } from '../../kit/undoToast';
 import { DetailSection } from '../../ui/DetailPane';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, Notice, Skeleton, ToggleSwitch } from '../../ui/primitives';
-import { isEditConflict } from '../draft';
+import { Button, Skeleton, ToggleSwitch } from '../../ui/primitives';
+import { useRefreshOnConflict, useSingleWrite } from '../page/accessMutations';
 import { CacheKeepaliveSessionsDrawer } from './CacheKeepaliveSessionsDrawer';
 import { CacheKeepaliveSettingsDrawer } from './CacheKeepaliveSettingsDrawer';
 import { savedDetail, savedHeadline } from './money';
@@ -32,6 +34,8 @@ export function CacheKeepaliveCard({
   const canRead = can('cache_keepalive:read');
   const canEdit = can('cache_keepalive:update');
   const update = useUpdatePrincipalCacheKeepalive();
+  const once = useSingleWrite(principal.id);
+  const refresh = useRefreshOnConflict();
   // Sibling writes bump the revision this switch would submit.
   const locked = usePrincipalWritePending(principal.id) > 0;
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -61,16 +65,15 @@ export function CacheKeepaliveCard({
           // Undo writes against the revision this write produced, so it is
           // refused if someone else wrote since.
           undoToast({
+            key: `principal:${principal.id}:keepalive`,
             message,
             onUndo: () => apply(!enabled, updated, false),
           });
         },
-        onError: (error) =>
-          toast.error(
-            isEditConflict(error)
-              ? `${principal.name} was changed somewhere else. Reload and try again.`
-              : `Cache keepalive was not changed: ${error.message}`,
-          ),
+        onError: (error) => {
+          refresh(error);
+          reportFailure('Cache keepalive was not changed', error);
+        },
       },
     );
 
@@ -102,7 +105,9 @@ export function CacheKeepaliveCard({
               data-testid="cache-keepalive-switch"
               disabled={!canEdit || locked}
               onChange={() => {
-                if (canEdit && !locked) apply(!enabled, principal, true);
+                if (canEdit && !locked) {
+                  once(() => apply(!enabled, principal, true));
+                }
               }}
             />
           </span>
@@ -133,17 +138,11 @@ export function CacheKeepaliveCard({
           </div>
         ) : !summary ? (
           summaryQ.isError ? (
-            <Notice
-              tone="danger"
-              title="Could not load the keepalive summary"
-              action={
-                <Button onClick={() => summaryQ.refetch()}>
-                  Retry summary
-                </Button>
-              }
-            >
-              Renewals keep running.
-            </Notice>
+            <LoadFailure
+              what="the keepalive summary"
+              error={summaryQ.error}
+              onRetry={summaryQ.refetch}
+            />
           ) : (
             <p className="text-body text-text-muted">
               No sessions recorded in {range}.
@@ -152,16 +151,12 @@ export function CacheKeepaliveCard({
         ) : (
           <div className="flex flex-col gap-3">
             {summaryQ.isError ? (
-              <Notice
-                tone="danger"
-                variant="banner"
-                title="Refresh failed."
-                action={
-                  <Button onClick={() => summaryQ.refetch()}>Retry</Button>
-                }
-              >
-                Last figures read.
-              </Notice>
+              <LoadFailure
+                stale
+                what="the keepalive summary"
+                error={summaryQ.error}
+                onRetry={summaryQ.refetch}
+              />
             ) : null}
             <div className="flex flex-col gap-x-8 gap-y-3 @2xl:flex-row">
               <div className="min-w-0 flex-1">

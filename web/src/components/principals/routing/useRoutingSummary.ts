@@ -17,6 +17,8 @@ export interface RoutingSummary {
   picks: string;
   /** Whether requests are changed before they are sent. */
   changes: string;
+  /** Why it could not be read. */
+  error?: unknown;
   retry: () => void;
 }
 
@@ -38,11 +40,12 @@ export function useRoutingSummary(
     return { state: 'denied', picks: '', changes: '', retry };
   }
   if (!router.data || !shape.data || !strategy.data) {
-    const failed = queries.some((query) => query.isError);
+    const failed = queries.find((query) => query.isError);
     return {
       state: failed ? 'error' : 'loading',
       picks: '',
       changes: '',
+      error: failed?.error,
       retry,
     };
   }

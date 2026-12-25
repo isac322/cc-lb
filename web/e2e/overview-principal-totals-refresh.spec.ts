@@ -42,14 +42,15 @@ test('new totals arrive under an open cost breakdown, which stays open', async (
   await page.goto('/providers/anthropic');
   const cost = page.getByRole('button', { name: /^Shared columns principal cost/ });
   await expect(cost).toContainText('$1.50');
-  await cost.click();
-  await expect(page.getByText('$1.500000').or(page.getByText('$1.5000')).first()).toBeVisible();
+  // A click opens the principal, so the breakdown opens from the keyboard.
+  await cost.press('Enter');
+  const breakdown = page.getByRole('tooltip');
+  await expect(breakdown).toContainText(/Total\s*\$1\.50$/);
 
   dollars = 2;
   await page.clock.runFor(60_000);
   await expect(cost).toContainText('$2.00');
-  await expect(page.getByText('Total', { exact: true })).toBeVisible();
-  await expect(page.getByText('$2.0000').first()).toBeVisible();
+  await expect(breakdown).toContainText(/Total\s*\$2\.00$/);
 });
 
 test('a failed read says so and the next one brings the figures', async ({ page }) => {

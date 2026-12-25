@@ -263,7 +263,7 @@ test.describe('key step', () => {
     ).toHaveCount(0);
   });
 
-  test('UI-D-14: count_tokens 403 → Save anyway → Key not verified', async ({
+  test('UI-D-14: count_tokens 403 → Continue without checking → Key not verified', async ({
     page,
     fake,
     toasts,
@@ -274,10 +274,10 @@ test.describe('key step', () => {
     await useCustomEndpoint(dialog, fake.url);
     await pasteInto(keyField(dialog), key);
     await expect(dialog.getByRole('alert')).toHaveText(
-      'The key is valid, but your endpoint does not let it count tokens. Save anyway to add it unverified.',
+      'The key is valid, but your endpoint does not let it count tokens. Continue without checking to add it unverified.',
     );
     await expect(primaryButtons(dialog)).toHaveText(['Check key']);
-    await dialog.getByRole('button', { name: 'Save anyway' }).click();
+    await dialog.getByRole('button', { name: 'Continue without checking' }).click();
     await expect(
       dialog.getByRole('heading', { name: 'Key not verified' }),
     ).toBeVisible();
@@ -292,7 +292,7 @@ test.describe('key step', () => {
     expect(await toasts.errorCount()).toBe(0);
   });
 
-  test('UI-D-15: an unreachable endpoint → Try again → Save without checking', async ({
+  test('UI-D-15: an unreachable endpoint → Try again → Continue without checking', async ({
     page,
     toasts,
   }) => {
@@ -309,7 +309,7 @@ test.describe('key step', () => {
     await dialog.getByRole('button', { name: 'Try again' }).click();
     await expect.poll(() => preflights.length).toBe(2);
     await expect(alert).toBeVisible();
-    await dialog.getByRole('button', { name: 'Save without checking' }).click();
+    await dialog.getByRole('button', { name: 'Continue without checking' }).click();
     await expect(
       dialog.getByRole('heading', { name: 'Key not verified' }),
     ).toBeVisible();
@@ -741,11 +741,8 @@ test.describe('workspace step and Finish', () => {
     await expect(primaryButtons(dialog)).toHaveText([
       'I have the key',
     ]);
-    await expect(
-      dialog.getByRole('button', { name: 'Paste a key instead' }),
-    ).toBeVisible();
     // Entering from a rejection and continuing clears the rejected key.
-    await dialog.getByRole('button', { name: 'Paste a key instead' }).click();
+    await dialog.getByRole('button', { name: 'I have the key' }).click();
     await pasteInto(keyField(dialog), 'sk-ant-admin01-rejectedThenGuide0');
     await dialog.getByRole('button', { name: 'How to create a key' }).click();
     await dialog
@@ -1012,7 +1009,7 @@ test.describe('accessibility, toasts, layout', () => {
     await fits();
     await dialog.getByRole('button', { name: "Don't have a key?" }).click();
     await fits();
-    await dialog.getByRole('button', { name: 'Paste a key instead' }).click();
+    await dialog.getByRole('button', { name: 'I have the key' }).click();
     await useCustomEndpoint(
       dialog,
       'https://a-very-long-proxy-hostname.internal.example.com/some/deep/path',

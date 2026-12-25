@@ -1,4 +1,4 @@
-import { Button, Notice } from '../../ui/primitives';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { useQuotaLatest } from './useQuotaLatest';
 
 /** Says that limits could not be read; nothing while the reads work. */
@@ -11,24 +11,18 @@ export function LimitsNotice({
   /** Asks again for what else the page shows of limits. */
   onRetry?: () => void;
 }) {
-  const { failed, isFetching, retry } = useQuotaLatest();
+  const { failed, error, isFetching, retry } = useQuotaLatest();
   if (!failed) return null;
   return (
-    <Notice
-      title={stale ? 'Could not refresh limits' : 'Could not load limits'}
-      action={
-        <Button
-          loading={isFetching}
-          onClick={() => {
-            retry();
-            onRetry?.();
-          }}
-        >
-          Retry
-        </Button>
-      }
-    >
-      {stale ? 'Last readings that loaded.' : null}
-    </Notice>
+    <LoadFailure
+      what="limits"
+      error={error}
+      stale={stale}
+      retrying={isFetching}
+      onRetry={() => {
+        retry();
+        onRetry?.();
+      }}
+    />
   );
 }

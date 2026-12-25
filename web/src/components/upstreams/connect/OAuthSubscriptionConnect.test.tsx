@@ -168,6 +168,7 @@ function reconnectOutcome(
     fallbackReason: null,
     grantedExpiresInSecs: null,
     account: accountIdentity(),
+    accountError: null,
     draft: null,
     verdict: 'same',
     previousAccount: accountIdentity(),
@@ -236,6 +237,7 @@ describe('provider subscription OAuth flows', () => {
       completeError: null,
       clearCompleteError: vi.fn(),
       outcome: null,
+      retryAccount: vi.fn(async () => {}),
     };
     render(<DeviceCodePanel session={session} />);
     expect(
@@ -505,7 +507,7 @@ describe('provider subscription OAuth flows', () => {
     const dialog = within(rendered.dialog());
     expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
     expect(
-      dialog.getByRole('button', { name: 'Get a new link' }),
+      dialog.getByRole('button', { name: 'Get a new code' }),
     ).toBeDefined();
   });
 
@@ -668,7 +670,7 @@ describe('provider subscription OAuth flows', () => {
     });
     expect(
       within(dialog).getByText(
-        'This code is from a different or older sign-in. Use the link above again and copy the new code.',
+        'This code is from a different or older sign-in. Open the sign-in page again and copy the new code.',
       ),
     ).toBeDefined();
     expect(completeCalls).toBe(0);
@@ -726,7 +728,7 @@ describe('provider subscription OAuth flows', () => {
       expect(polls).toBe(2);
       expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
       await act(async () => {
-        fireEvent.click(dialog.getByRole('button', { name: 'Get a new link' }));
+        fireEvent.click(dialog.getByRole('button', { name: 'Get a new code' }));
       });
       expect(starts).toBe(2);
       expect(polls).toBe(3);
@@ -762,11 +764,14 @@ describe('provider subscription OAuth flows', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(
-      within(rendered.dialog()).getByText('Sign-in link expired'),
-    ).toBeDefined();
+    // One end state: no dead code, and nothing still waiting.
+    const ended = within(rendered.dialog());
+    expect(ended.getByText('This code expired.')).toBeDefined();
+    expect(ended.queryByText('ABCD-EFGH')).toBeNull();
+    expect(ended.queryByText('Waiting for sign-in…')).toBeNull();
+    expect(ended.queryByText('Sign-in link expired')).toBeNull();
     fireEvent.click(
-      within(rendered.dialog()).getByRole('button', { name: 'Get a new link' }),
+      within(rendered.dialog()).getByRole('button', { name: 'Get a new code' }),
     );
     await act(async () => {
       await Promise.resolve();
@@ -989,7 +994,7 @@ test('Anthropic metadata refresh conflict offers another sign-in', async () => {
     await within(dialog).findByText('Reconnect to refresh account metadata.'),
   ).toBeDefined();
   expect(
-    within(dialog).getByRole('button', { name: 'Sign in again' }),
+    within(dialog).getByRole('button', { name: 'Get a new link' }),
   ).toBeDefined();
   expect(within(dialog).queryByRole('button', { name: 'Done' })).toBeNull();
 });
@@ -1267,6 +1272,7 @@ describe('provider-aware reconnect result copy', () => {
       render(
         <IdentityVerdictNotice
           outcome={reconnectOutcome(provider, { verdict: 'same' })}
+          onRetry={() => {}}
         />,
       );
 
@@ -1275,20 +1281,22 @@ describe('provider-aware reconnect result copy', () => {
   );
 
   test.each(['anthropic', 'openai', 'gemini'] as const)(
-    'keeps %s unknown when identity data is missing',
+    'says that the %s account could not be read, and reads it again',
     (provider) => {
+      const onRetry = vi.fn();
       render(
         <IdentityVerdictNotice
           outcome={reconnectOutcome(provider, {
             account: null,
             verdict: 'unknown',
           })}
+          onRetry={onRetry}
         />,
       );
 
-      expect(
-        screen.getByText('Account details are still loading.'),
-      ).toBeDefined();
+      expect(screen.getByText('Could not load the account')).toBeDefined();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(onRetry).toHaveBeenCalledTimes(1);
       expect(
         screen.queryByText(/Claude account|ChatGPT account|Google account/),
       ).toBeNull();

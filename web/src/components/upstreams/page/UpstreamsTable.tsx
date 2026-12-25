@@ -1,5 +1,6 @@
+import type { LinkProps } from '@tanstack/react-router';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import { useNumbers } from '../../../lib/numbers';
 import {
   isOAuthUpstreamKind,
@@ -11,6 +12,7 @@ import { useElementWidth } from '../../kit/useElementWidth';
 import { LaneKey } from '../../ui/Lane';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { cx, Section, Skeleton } from '../../ui/primitives';
+import { hasSelectedText, useLinkHref, wantsNewTab } from '../../ui/rowLink';
 import {
   EmptyValue,
   Table,
@@ -18,6 +20,7 @@ import {
   TableHead,
   TableHeadCell,
   TableRow,
+  TableRowLink,
 } from '../../ui/Table';
 import { UpstreamType } from '../../ui/UpstreamType';
 import { WindowSwatch } from '../../ui/WindowSwatch';
@@ -38,56 +41,173 @@ interface Sorting {
   descending: boolean;
 }
 
-function SortHead({
+/** The column sort of the address: `7d` upwards, `-7d` downwards. */
+function parseSorting(value: string | undefined): Sorting | null {
+  if (!value) return null;
+  const descending = value.startsWith('-');
+  return { column: descending ? value.slice(1) : value, descending };
+}
+
+/** Whether one of the tables has the column an address sorts by. */
+export function hasSortColumn(
+  states: readonly UpstreamState[],
+  value: string | undefined,
+): boolean {
+  const column = parseSorting(value)?.column;
+  if (column === undefined) return false;
+  if (column === 'name') return true;
+  return states.some(({ upstream, limits }) =>
+    isOAuthUpstreamKind(upstream.kind)
+      ? limits.some((limit) => limit.window === column)
+      : column === 'tokens' || column === 'cost',
+  );
+}
+
+/** What every table here shares: one sort and one way to open an upstream. */
+interface TableContext {
+  width: number;
+  sorting: Sorting | null;
+  onSort: (column: string | undefined) => void;
+  linkTo: (id: string) => LinkProps;
+  /** `from`: the row that takes focus back, when it is not the opened one. */
+  onOpen: (id: string, from?: string) => void;
+}
+
+function SortButton({
   column,
   sorting,
   onSort,
   numeric = false,
+  announce = false,
   children,
-}: {
+}: Pick<TableContext, 'sorting' | 'onSort'> & {
   column: string;
-  sorting: Sorting | null;
-  onSort: (sorting: Sorting) => void;
   numeric?: boolean;
+  /** Says the direction itself, where no table head does. */
+  announce?: boolean;
   children: ReactNode;
 }) {
   const active = sorting?.column === column ? sorting : null;
-  const Arrow = active?.descending ? ArrowDown : ArrowUp;
+  // Figures open with the highest first, names with A.
+  const opensDescending = column !== 'name';
+  // The arrow of an unsorted column is the one its next press gives.
+  const descending = active ? active.descending : opensDescending;
+  const Arrow = descending ? ArrowDown : ArrowUp;
+  return (
+    <button
+      type="button"
+      className={cx(
+        'group inline-flex min-h-11 items-center gap-1 rounded-sm text-left hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
+        // The arrow goes first so the words end where the figures end.
+        numeric && 'flex-row-reverse',
+        announce && active && 'text-text',
+      )}
+      onClick={() => {
+        // Both directions, then back to the order of the page.
+        if (active && active.descending !== opensDescending) onSort(undefined);
+        else {
+          const down = active ? !active.descending : opensDescending;
+          onSort(down ? `-${column}` : column);
+        }
+      }}
+    >
+      {children}
+      {announce && active ? (
+        <span className="sr-only">
+          , sorted {descending ? 'descending' : 'ascending'}
+        </span>
+      ) : null}
+      <Arrow
+        aria-hidden="true"
+        strokeWidth={1.75}
+        className={cx(
+          'size-3 shrink-0',
+          !active &&
+            (announce
+              ? 'opacity-60'
+              : 'opacity-0 group-hover:opacity-60 group-focus-visible:opacity-60'),
+        )}
+      />
+    </button>
+  );
+}
+
+function SortHead({
+  numeric = false,
+  ...button
+}: Omit<Parameters<typeof SortButton>[0], 'announce'>) {
+  const { column, sorting } = button;
   return (
     <TableHeadCell
       numeric={numeric}
       className="align-bottom"
       aria-sort={
-        active ? (active.descending ? 'descending' : 'ascending') : 'none'
+        sorting?.column === column
+          ? sorting.descending
+            ? 'descending'
+            : 'ascending'
+          : 'none'
       }
     >
-      <button
-        type="button"
-        className={cx(
-          'group inline-flex min-h-11 items-center gap-1 rounded-sm text-left hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-6',
-          // The arrow goes first so the words end where the figures end.
-          numeric && 'flex-row-reverse',
-        )}
-        onClick={() =>
-          onSort({
-            column,
-            // Figures open with the highest first, names with A.
-            descending: active ? !active.descending : column !== 'name',
-          })
-        }
-      >
-        {children}
-        <Arrow
-          aria-hidden="true"
-          strokeWidth={1.75}
-          className={cx(
-            'size-3 shrink-0',
-            !active &&
-              'opacity-0 group-hover:opacity-60 group-focus-visible:opacity-60',
-          )}
-        />
-      </button>
+      <SortButton numeric={numeric} {...button} />
     </TableHeadCell>
+  );
+}
+
+/** The column heads of a table that is stacked. */
+function SortBar({
+  columns,
+  sorting,
+  onSort,
+}: Pick<TableContext, 'sorting' | 'onSort'> & {
+  columns: readonly (readonly [column: string, label: string])[];
+}) {
+  return (
+    <fieldset className="flex min-w-0 flex-wrap items-center gap-x-4 text-body-sm text-text-muted">
+      <legend className="sr-only">Sort by</legend>
+      {columns.map(([column, label]) => (
+        <SortButton
+          key={column}
+          announce
+          column={column}
+          sorting={sorting}
+          onSort={onSort}
+        >
+          {label}
+        </SortButton>
+      ))}
+    </fieldset>
+  );
+}
+
+/** Another upstream, inside the row of `from`. */
+function PeerLink({
+  id,
+  from,
+  label,
+  linkTo,
+  onOpen,
+  children,
+}: Pick<TableContext, 'linkTo' | 'onOpen'> & {
+  id: string;
+  from: string;
+  label: string;
+  children: ReactNode;
+}) {
+  const linkHref = useLinkHref();
+  return (
+    <a
+      href={linkHref(linkTo(id))}
+      aria-label={label}
+      className="touch-target relative z-10 inline-block min-h-6 rounded-xs text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+      onClick={(event) => {
+        if (wantsNewTab(event)) return;
+        event.preventDefault();
+        onOpen(id, from);
+      }}
+    >
+      {children}
+    </a>
   );
 }
 
@@ -111,7 +231,13 @@ function sortStates(
   });
 }
 
-function NameCell({ state }: { state: UpstreamState }) {
+function NameCell({
+  state,
+  name = <TableRowLink>{state.upstream.name}</TableRowLink>,
+}: {
+  state: UpstreamState;
+  name?: ReactNode;
+}) {
   return (
     <span className="flex min-w-0 items-start gap-2.5">
       <span
@@ -130,7 +256,7 @@ function NameCell({ state }: { state: UpstreamState }) {
             state.off ? 'text-text-faint' : 'text-text',
           )}
         >
-          {state.upstream.name}
+          {name}
         </span>
         <UpstreamType upstream={state.upstream} />
         {state.off ? (
@@ -166,24 +292,37 @@ function limitColumns(states: readonly UpstreamState[]) {
 
 function StackedRow({
   state,
+  linkTo,
   onOpen,
   children,
-}: {
+}: Pick<TableContext, 'linkTo' | 'onOpen'> & {
   state: UpstreamState;
-  onOpen: (id: string) => void;
   children: ReactNode;
 }) {
+  const linkHref = useLinkHref();
+  const { id, name } = state.upstream;
   return (
-    <li className="border-b border-row">
-      <button
-        type="button"
-        data-upstream-row={state.upstream.id}
-        className="flex w-full flex-col gap-3 rounded-xs py-3 text-left text-body hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-        onClick={() => onOpen(state.upstream.id)}
-      >
-        <NameCell state={state} />
-        {children}
-      </button>
+    <li className="relative flex flex-col gap-3 rounded-xs border-b border-row py-3 text-body hover:bg-hover-bg">
+      <NameCell
+        state={state}
+        name={
+          // The name is the link and covers the row; links inside stand above.
+          <a
+            href={linkHref(linkTo(id))}
+            data-upstream-row={id}
+            draggable={false}
+            className="outline-none after:absolute after:inset-0 after:rounded-xs focus-visible:after:outline-2 focus-visible:after:outline-accent focus-visible:after:outline-offset-2"
+            onClick={(event) => {
+              if (wantsNewTab(event)) return;
+              event.preventDefault();
+              if (!hasSelectedText(event.currentTarget)) onOpen(id);
+            }}
+          >
+            {name}
+          </a>
+        }
+      />
+      {children}
     </li>
   );
 }
@@ -195,18 +334,18 @@ function SubscriptionTable({
   pending,
   legend,
   extrasOf,
+  sorting,
+  onSort,
+  linkTo,
   onOpen,
-}: {
+}: TableContext & {
   title: string;
   states: readonly UpstreamState[];
-  width: number;
   pending: boolean;
   /** Carries the key of the lanes, once per page. */
   legend: boolean;
   extrasOf: (state: UpstreamState) => ReactNode;
-  onOpen: (id: string) => void;
 }) {
-  const [sorting, setSorting] = useState<Sorting | null>(null);
   const columns = limitColumns(states);
   const extras = new Map(
     states.map((state) => [state.upstream.id, extrasOf(state)]),
@@ -231,7 +370,7 @@ function SubscriptionTable({
         >
           <TableHead sticky={false}>
             <tr>
-              <SortHead column="name" sorting={sorting} onSort={setSorting}>
+              <SortHead column="name" sorting={sorting} onSort={onSort}>
                 Upstream
               </SortHead>
               {columns.map(([column, label]) => (
@@ -239,7 +378,7 @@ function SubscriptionTable({
                   key={column}
                   column={column}
                   sorting={sorting}
-                  onSort={setSorting}
+                  onSort={onSort}
                 >
                   <WindowSwatch window={column} />
                   {label}
@@ -259,6 +398,7 @@ function SubscriptionTable({
               <TableRow
                 key={state.upstream.id}
                 data-upstream-row={state.upstream.id}
+                link={linkTo(state.upstream.id)}
                 onOpen={() => onOpen(state.upstream.id)}
               >
                 <TableCell className="py-3 align-top">
@@ -288,34 +428,51 @@ function SubscriptionTable({
           </tbody>
         </Table>
       ) : (
-        <ul className="flex flex-col">
-          {sorted.map((state) => {
-            const extra = extras.get(state.upstream.id);
-            return (
-              <StackedRow key={state.upstream.id} state={state} onOpen={onOpen}>
-                <span
-                  className={cx(
-                    'grid gap-x-6 gap-y-3 pl-6.5',
-                    width >= 560 && 'grid-cols-2',
-                  )}
+        <>
+          {states.length > 1 ? (
+            <SortBar
+              columns={[['name', 'Upstream'], ...columns]}
+              sorting={sorting}
+              onSort={onSort}
+            />
+          ) : null}
+          <ul className="flex flex-col">
+            {sorted.map((state) => {
+              const extra = extras.get(state.upstream.id);
+              return (
+                <StackedRow
+                  key={state.upstream.id}
+                  state={state}
+                  linkTo={linkTo}
+                  onOpen={onOpen}
                 >
-                  {state.limits.map((limit) => (
-                    <span key={limit.window} className="block min-w-0">
-                      <span className="flex items-center gap-1.5 text-text-muted">
-                        <WindowSwatch window={limit.window} />
-                        {shortName(limit.window, limit.name)}
+                  <span
+                    className={cx(
+                      'grid gap-x-6 gap-y-3 pl-6.5',
+                      width >= 560 && 'grid-cols-2',
+                    )}
+                  >
+                    {state.limits.map((limit) => (
+                      <span key={limit.window} className="block min-w-0">
+                        <span className="flex items-center gap-1.5 text-text-muted">
+                          <WindowSwatch window={limit.window} />
+                          {shortName(limit.window, limit.name)}
+                        </span>
+                        <LimitCell
+                          limits={state.limits}
+                          window={limit.window}
+                        />
                       </span>
-                      <LimitCell limits={state.limits} window={limit.window} />
-                    </span>
-                  ))}
-                  {extra ? (
-                    <span className="block text-text-muted">{extra}</span>
-                  ) : null}
-                </span>
-              </StackedRow>
-            );
-          })}
-        </ul>
+                    ))}
+                    {extra ? (
+                      <span className="block text-text-muted">{extra}</span>
+                    ) : null}
+                  </span>
+                </StackedRow>
+              );
+            })}
+          </ul>
+        </>
       )}
     </Section>
   );
@@ -325,16 +482,16 @@ function KeyTable({
   states,
   width,
   usage,
+  sorting,
+  onSort,
+  linkTo,
   onOpen,
-}: {
+}: TableContext & {
   states: readonly UpstreamState[];
-  width: number;
   usage: ReadonlyMap<string, Usage7d> | undefined;
-  onOpen: (id: string) => void;
 }) {
   const { cost, compact, exact } = useNumbers();
   const hasPayers = states.some((state) => payers(state).length > 0);
-  const [sorting, setSorting] = useState<Sorting | null>(null);
   const spent = (id: string) =>
     usage === undefined
       ? null
@@ -342,7 +499,12 @@ function KeyTable({
   const sorted = sortStates(states, sorting, ({ upstream }, column) => {
     const used = spent(upstream.id);
     if (!used) return null;
-    return column === 'cost' ? used.cost_usd_micros : used.tokens;
+    // A column of another table leaves these rows in the order of the page.
+    return column === 'cost'
+      ? used.cost_usd_micros
+      : column === 'tokens'
+        ? used.tokens
+        : null;
   });
   return (
     <Section title="API keys and workload identities">
@@ -350,7 +512,7 @@ function KeyTable({
         <Table aria-label="API keys and workload identities">
           <TableHead sticky={false}>
             <tr>
-              <SortHead column="name" sorting={sorting} onSort={setSorting}>
+              <SortHead column="name" sorting={sorting} onSort={onSort}>
                 Upstream
               </SortHead>
               {hasPayers ? (
@@ -364,16 +526,11 @@ function KeyTable({
                 numeric
                 column="tokens"
                 sorting={sorting}
-                onSort={setSorting}
+                onSort={onSort}
               >
                 Tokens, 7 days
               </SortHead>
-              <SortHead
-                numeric
-                column="cost"
-                sorting={sorting}
-                onSort={setSorting}
-              >
+              <SortHead numeric column="cost" sorting={sorting} onSort={onSort}>
                 Cost at list price, 7 days
               </SortHead>
             </tr>
@@ -385,6 +542,7 @@ function KeyTable({
                 <TableRow
                   key={state.upstream.id}
                   data-upstream-row={state.upstream.id}
+                  link={linkTo(state.upstream.id)}
                   onOpen={() => onOpen(state.upstream.id)}
                 >
                   <TableCell className="py-3 align-top">
@@ -395,14 +553,15 @@ function KeyTable({
                       {payers(state).length > 0 ? (
                         payers(state).map((link) => (
                           <div key={link.peer_id}>
-                            <button
-                              type="button"
-                              aria-label={`Credits from ${link.peer_name}, open it`}
-                              className="touch-target block min-h-6 rounded-xs text-left text-accent-text wrap-anywhere hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                              onClick={() => onOpen(link.peer_id)}
+                            <PeerLink
+                              id={link.peer_id}
+                              from={state.upstream.id}
+                              label={`Credits from ${link.peer_name}, open it`}
+                              linkTo={linkTo}
+                              onOpen={onOpen}
                             >
                               {link.peer_name}
-                            </button>
+                            </PeerLink>
                             <UpstreamType upstream={link.peer_id} />
                           </div>
                         ))
@@ -427,28 +586,55 @@ function KeyTable({
           </tbody>
         </Table>
       ) : (
-        <ul className="flex flex-col">
-          {sorted.map((state) => {
-            const used = spent(state.upstream.id);
-            return (
-              <StackedRow key={state.upstream.id} state={state} onOpen={onOpen}>
-                <span className="flex flex-col gap-0.5 pl-6.5 text-text-muted tabular-nums">
-                  {used ? (
-                    <span>
-                      {cost(used.cost_usd_micros)} at list price,{' '}
-                      {compact(used.tokens)} tokens in 7 days
-                    </span>
-                  ) : null}
-                  {payers(state).map((link) => (
-                    <span key={link.peer_id} className="wrap-anywhere">
-                      Credits from {link.peer_name}
-                    </span>
-                  ))}
-                </span>
-              </StackedRow>
-            );
-          })}
-        </ul>
+        <>
+          {states.length > 1 ? (
+            <SortBar
+              columns={[
+                ['name', 'Upstream'],
+                ['tokens', 'Tokens'],
+                ['cost', 'Cost'],
+              ]}
+              sorting={sorting}
+              onSort={onSort}
+            />
+          ) : null}
+          <ul className="flex flex-col">
+            {sorted.map((state) => {
+              const used = spent(state.upstream.id);
+              return (
+                <StackedRow
+                  key={state.upstream.id}
+                  state={state}
+                  linkTo={linkTo}
+                  onOpen={onOpen}
+                >
+                  <span className="flex flex-col gap-0.5 pl-6.5 text-text-muted tabular-nums">
+                    {used ? (
+                      <span>
+                        {cost(used.cost_usd_micros)} at list price,{' '}
+                        {compact(used.tokens)} tokens in 7 days
+                      </span>
+                    ) : null}
+                    {payers(state).map((link) => (
+                      <span key={link.peer_id} className="wrap-anywhere">
+                        Credits from{' '}
+                        <PeerLink
+                          id={link.peer_id}
+                          from={state.upstream.id}
+                          label={`Credits from ${link.peer_name}, open it`}
+                          linkTo={linkTo}
+                          onOpen={onOpen}
+                        >
+                          {link.peer_name}
+                        </PeerLink>
+                      </span>
+                    ))}
+                  </span>
+                </StackedRow>
+              );
+            })}
+          </ul>
+        </>
       )}
     </Section>
   );
@@ -460,15 +646,19 @@ export function UpstreamsTable({
   pending,
   usage,
   returnTo,
+  column,
+  onSort,
+  linkTo,
   onOpen,
-}: {
+}: Pick<TableContext, 'onSort' | 'linkTo' | 'onOpen'> & {
   /** In the order the page sorts them. */
   states: readonly UpstreamState[];
   pending: boolean;
   usage: ReadonlyMap<string, Usage7d> | undefined;
   /** The row a detail was opened from; it takes focus back. */
   returnTo: string | null;
-  onOpen: (id: string) => void;
+  /** The column sort of the address. */
+  column: string | undefined;
 }) {
   const [frameRef, frameWidth] = useElementWidth<HTMLDivElement>();
   const width = frameWidth / textScale();
@@ -482,7 +672,17 @@ export function UpstreamsTable({
       .querySelector<HTMLElement>(`[data-upstream-row="${CSS.escape(id)}"]`)
       ?.focus();
   }, [measured]);
-  const extrasOf = useLimitExtras(states);
+  const extrasOf = useLimitExtras(states, ({ upstream }, link) => (
+    <PeerLink
+      id={link.peer_id}
+      from={upstream.id}
+      label={`Credits for ${link.peer_name}, open it`}
+      linkTo={linkTo}
+      onOpen={onOpen}
+    >
+      {link.peer_name}
+    </PeerLink>
+  ));
   const subscriptions = states.filter(({ upstream }) =>
     isOAuthUpstreamKind(upstream.kind),
   );
@@ -492,7 +692,13 @@ export function UpstreamsTable({
   const providers = PROVIDER_FAMILIES.filter((provider) =>
     subscriptions.some((state) => state.provider === provider),
   );
-  const shared = { width, onOpen };
+  const shared = {
+    width,
+    sorting: parseSorting(column),
+    onSort,
+    linkTo,
+    onOpen,
+  };
   return (
     <div ref={frameRef} className="flex min-w-0 flex-col gap-10">
       {/* The width decides between table and stacked rows, so wait for it. */}

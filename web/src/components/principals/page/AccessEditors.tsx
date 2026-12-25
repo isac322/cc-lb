@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
+import { useNumbers } from '../../../lib/numbers';
 import {
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
@@ -16,15 +17,18 @@ import {
 } from '../../../lib/queries';
 import { isServing } from '../../../lib/upstreamState';
 import { ImpactDialog } from '../../kit/ImpactDialog';
+import { ENTITY_LIST_TOOLBAR_MIN_ITEMS } from '../../ui/EntityList';
 import { CheckboxInput } from '../../ui/NativeControls';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { Button, Notice, Skeleton } from '../../ui/primitives';
+import { SearchInput } from '../../ui/SearchInput';
 import { UpstreamType } from '../../ui/UpstreamType';
 import {
   BLANK_CAP,
   type CapDraft,
+  capsReady,
   filledCaps,
-  focusBlankCap,
+  focusCapProblem,
   LimitsEditor,
 } from '../LimitsEditor';
 import { useZeroCapConfirm } from '../ZeroCapConfirm';
@@ -39,6 +43,7 @@ import {
   saveErrorText,
   useRefreshOnConflict,
   useSetAllowedUpstreams,
+  useSingleWrite,
 } from './accessMutations';
 import { CurrentUse } from './CapUse';
 import { ModelPicker, useSeenModels } from './ModelPicker';
@@ -57,7 +62,7 @@ export interface AccessEditorProps {
   principal: Principal;
   /** Tells the page's unsaved-work guard. */
   onDirty: (dirty: boolean) => void;
-  /** Leaves the editor; the guard asks first when `dirty`. */
+  /** Leaves the editor at once; only Escape and leaving the page ask. */
   onCancel: () => void;
   onSaved: () => void;
 }
@@ -82,7 +87,9 @@ export function ModelsEditor({
   onCancel,
   onSaved,
 }: AccessEditorProps) {
+  const numbers = useNumbers();
   const save = useSetAllowedModels();
+  const once = useSingleWrite(principal.id);
   const refresh = useRefreshOnConflict();
   const writing = usePrincipalWritePending(principal.id) > 0;
   const seen = useSeenModels(principal.id);
@@ -122,7 +129,7 @@ export function ModelsEditor({
           toast.success(
             models.length === 0
               ? `${principal.name} can use any model`
-              : `${principal.name} can use ${plural(models.length, 'selected model')}`,
+              : `${principal.name} can use ${plural(numbers, models.length, 'selected model')}`,
           );
           onSaved();
         },
@@ -136,14 +143,13 @@ export function ModelsEditor({
       inputRef.current?.focus();
       return;
     }
-    if (!dirty) return onCancel();
     // Dropping the restriction widens access: say so first.
     if (draft.mode === 'any' && principal.allowed_models.length > 0) {
       save.reset();
       setConfirming(true);
       return;
     }
-    write();
+    once(write);
   };
 
   return (
@@ -158,6 +164,7 @@ export function ModelsEditor({
       error={save.error && !confirming ? saveErrorText(save.error) : undefined}
       saving={save.isPending}
       locked={writing && !save.isPending}
+      unchanged={!dirty}
       onKeepMine={keepMine}
       onCancel={onCancel}
       onSubmit={submit}
@@ -206,7 +213,8 @@ export function ModelsEditor({
               In the last 7 days {principal.name} also used{' '}
               {joinWords(
                 refused.map(
-                  ([model, count]) => `${model} (${plural(count, 'request')})`,
+                  ([model, count]) =>
+                    `${model} (${plural(numbers, count, 'request')})`,
                 ),
               )}
               .
@@ -219,7 +227,7 @@ export function ModelsEditor({
         tone="neutral"
         title={`Let ${principal.name} use any model?`}
         stops={[
-          `The list of ${plural(principal.allowed_models.length, 'model')} is removed.`,
+          `The list of ${plural(numbers, principal.allowed_models.length, 'model')} is removed.`,
         ]}
         confirmLabel="Allow any model"
         pending={save.isPending}
@@ -228,7 +236,7 @@ export function ModelsEditor({
           save.reset();
           setConfirming(false);
         }}
-        onConfirm={write}
+        onConfirm={() => once(write)}
       />
     </AccessForm>
   );
@@ -240,7 +248,9 @@ export function UpstreamsEditor({
   onCancel,
   onSaved,
 }: AccessEditorProps) {
+  const numbers = useNumbers();
   const save = useSetAllowedUpstreams();
+  const once = useSingleWrite(principal.id);
   const refresh = useRefreshOnConflict();
   const writing = usePrincipalWritePending(principal.id) > 0;
   const inventory = useUpstreams();
@@ -257,6 +267,14 @@ export function UpstreamsEditor({
       PROVIDER_FAMILIES.indexOf(providerOf(a.kind)) -
         PROVIDER_FAMILIES.indexOf(providerOf(b.kind)) ||
       a.name.localeCompare(b.name, undefined, { numeric: true }),
+  );
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const [query, setQuery] = useState('');
+  const needle = query.trim().toLowerCase();
+  const visible = upstreams.filter(({ name, kind }) =>
+    `${name} ${PROVIDER_LABELS[providerOf(kind)]}`
+      .toLowerCase()
+      .includes(needle),
   );
   // Removed upstreams stay listed until they are unticked.
   const [gone] = useState(principal.allowed_upstreams);
@@ -290,7 +308,7 @@ export function UpstreamsEditor({
           toast.success(
             items.length === 0
               ? `${principal.name} runs on all upstreams`
-              : `${principal.name} runs on ${plural(items.length, 'selected upstream')}`,
+              : `${principal.name} runs on ${plural(numbers, items.length, 'selected upstream')}`,
           );
           onSaved();
         },
@@ -301,9 +319,11 @@ export function UpstreamsEditor({
   const submit = () => {
     if (draft.mode === 'selected' && draft.items.length === 0) {
       setMissing(true);
+      const find = (selector: string) =>
+        pickerRef.current?.querySelector<HTMLElement>(selector);
+      (find('input[type="checkbox"]') ?? find('input'))?.focus();
       return;
     }
-    if (!dirty) return onCancel();
     if (
       noneServes ||
       (draft.mode === 'any' && principal.allowed_upstreams.length > 0)
@@ -312,7 +332,7 @@ export function UpstreamsEditor({
       setConfirming(true);
       return;
     }
-    write();
+    once(write);
   };
   const toggle = (id: string) => {
     setMissing(false);
@@ -341,6 +361,7 @@ export function UpstreamsEditor({
       error={save.error && !confirming ? saveErrorText(save.error) : undefined}
       saving={save.isPending}
       locked={writing && !save.isPending}
+      unchanged={!dirty}
       onKeepMine={keepMine}
       onCancel={onCancel}
       onSubmit={submit}
@@ -366,7 +387,21 @@ export function UpstreamsEditor({
         ]}
       />
       {draft.mode === 'selected' ? (
-        <div className="flex flex-col gap-3 @xl:pl-6.5">
+        <div ref={pickerRef} className="flex flex-col gap-3 @xl:pl-6.5">
+          {upstreams.length >= ENTITY_LIST_TOOLBAR_MIN_ITEMS ? (
+            <SearchInput
+              aria-label="Search upstreams"
+              placeholder="Search"
+              className="max-w-form"
+              value={query}
+              disabled={save.isPending}
+              onValueChange={setQuery}
+              onKeyDown={(event) => {
+                // It must not save the form.
+                if (event.key === 'Enter') event.preventDefault();
+              }}
+            />
+          ) : null}
           {inventory.data === undefined ? (
             inventory.isPending ? (
               <div aria-busy="true" className="flex flex-col gap-3 py-2">
@@ -392,7 +427,7 @@ export function UpstreamsEditor({
               className="grid min-w-0 grid-cols-1 gap-x-6 @2xl:grid-cols-2"
             >
               <legend className="sr-only">Upstreams it may use</legend>
-              {upstreams.map((upstream) => {
+              {visible.map((upstream) => {
                 const provider = providerOf(upstream.kind);
                 return (
                   <label
@@ -422,7 +457,7 @@ export function UpstreamsEditor({
                   </label>
                 );
               })}
-              {unknown.map((id) => (
+              {(needle ? [] : unknown).map((id) => (
                 <label
                   key={id}
                   className="flex min-h-11 cursor-pointer items-center gap-2.5 py-1 lg:min-h-8"
@@ -440,6 +475,11 @@ export function UpstreamsEditor({
               ))}
             </fieldset>
           )}
+          {needle && visible.length === 0 ? (
+            <p role="status" className="text-body-sm text-text-muted">
+              No upstreams match “{query.trim()}”
+            </p>
+          ) : null}
           {missing ? (
             <FieldProblem id={problemId}>
               Select at least one upstream, or choose All upstreams.
@@ -474,7 +514,7 @@ export function UpstreamsEditor({
                 )} ${draft.items.length === 1 ? 'does' : 'do'} not serve now.`,
               ]
             : [
-                `The list of ${plural(principal.allowed_upstreams.length, 'upstream')} is removed.`,
+                `The list of ${plural(numbers, principal.allowed_upstreams.length, 'upstream')} is removed.`,
               ]
         }
         confirmLabel={noneServes ? 'Save anyway' : 'Allow all upstreams'}
@@ -484,7 +524,7 @@ export function UpstreamsEditor({
           save.reset();
           setConfirming(false);
         }}
-        onConfirm={write}
+        onConfirm={() => once(write)}
       />
     </AccessForm>
   );
@@ -504,17 +544,21 @@ export function CapsEditor({
   /** Whose use is summed: "all keys together"; undefined for just one. */
   usedBy: string | undefined;
 }) {
+  const numbers = useNumbers();
   const save = useUpdatePrincipalDefaultLimits();
+  const once = useSingleWrite(principal.id);
   const refresh = useRefreshOnConflict();
   const writing = usePrincipalWritePending(principal.id) > 0;
+  const [opened] = useState<readonly CapDraft[]>(
+    principal.default_limits.length > 0
+      ? principal.default_limits
+      : [BLANK_CAP],
+  );
   const { draft, setDraft, dirty, conflict, keepMine } = useAccessDraft<
     readonly CapDraft[]
   >({
     current: principal.default_limits,
-    initial:
-      principal.default_limits.length > 0
-        ? principal.default_limits
-        : [BLANK_CAP],
+    initial: opened,
     same: sameCapDrafts,
     onDirty,
   });
@@ -523,6 +567,9 @@ export function CapsEditor({
   const editorRef = useRef<HTMLDivElement>(null);
   const zeroCaps = useZeroCapConfirm();
   const blocking = draft.some((cap) => cap.cap_micros === 0);
+  const sentences = principal.default_limits
+    .map((cap) => capSentence(cap, numbers))
+    .join('; ');
 
   const write = () =>
     save.mutate(
@@ -536,7 +583,7 @@ export function CapsEditor({
           toast.success(
             draft.length === 0
               ? `${principal.name} has no caps`
-              : `${principal.name} has ${plural(draft.length, 'cap')}`,
+              : `${principal.name} has ${plural(numbers, draft.length, 'cap')}`,
           );
           onSaved();
         },
@@ -544,9 +591,9 @@ export function CapsEditor({
       },
     );
   const submit = async () => {
-    if (draft.some((cap) => cap.cap_micros === null)) {
+    if (!capsReady(draft)) {
       setShowBlank(true);
-      focusBlankCap(editorRef.current);
+      focusCapProblem(editorRef.current);
       return;
     }
     if (!dirty) return onCancel();
@@ -555,21 +602,19 @@ export function CapsEditor({
       setConfirming(true);
       return;
     }
-    if (await zeroCaps.confirm(principal.name, filledCaps(draft))) write();
+    if (await zeroCaps.confirm(principal.name, filledCaps(draft))) once(write);
   };
 
   return (
     <AccessForm
       subject="The list of caps"
-      latest={
-        principal.default_limits.length === 0
-          ? 'no caps'
-          : principal.default_limits.map(capSentence).join('; ')
-      }
+      latest={sentences || 'no caps'}
       conflict={conflict}
       error={save.error && !confirming ? saveErrorText(save.error) : undefined}
       saving={save.isPending}
       locked={writing && !save.isPending}
+      // A cap still being typed can be sent, to hear what it lacks.
+      unchanged={!dirty && JSON.stringify(draft) === JSON.stringify(opened)}
       onKeepMine={keepMine}
       onCancel={onCancel}
       onSubmit={() => void submit()}
@@ -602,9 +647,7 @@ export function CapsEditor({
         open={confirming}
         tone="neutral"
         title={`Remove all caps from ${principal.name}?`}
-        stops={[
-          `No longer applied: ${principal.default_limits.map(capSentence).join('; ')}.`,
-        ]}
+        stops={[`No longer applied: ${sentences}.`]}
         confirmLabel="Remove all caps"
         pending={save.isPending}
         error={save.error ? saveErrorText(save.error) : undefined}
@@ -612,7 +655,7 @@ export function CapsEditor({
           save.reset();
           setConfirming(false);
         }}
-        onConfirm={write}
+        onConfirm={() => once(write)}
       />
     </AccessForm>
   );

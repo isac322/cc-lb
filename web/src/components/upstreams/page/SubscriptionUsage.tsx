@@ -11,6 +11,7 @@ import {
 } from '../../../lib/creditHistory';
 import { useUpstreamHistory } from '../../../lib/hooks/useLimitHistory';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
+import { type Numbers, useNumbers } from '../../../lib/numbers';
 import { capabilitiesOf } from '../../../lib/providers';
 import {
   useCreditHistory,
@@ -50,7 +51,10 @@ import { useUpstreamsRange } from './search';
 import { useQuotaLatest } from './useQuotaLatest';
 
 /** Paid use on top of the plan, as one more row of the same panel. */
-function extraUsageRow(windows: readonly QuotaSnapshot[]): LimitRowData | null {
+function extraUsageRow(
+  windows: readonly QuotaSnapshot[],
+  numbers: Numbers,
+): LimitRowData | null {
   const extra = windows.find((snap) => snap.window === 'overage');
   const cap = extra?.extra_usage_monthly_limit;
   const used = extra?.extra_usage_used_credits;
@@ -64,8 +68,10 @@ function extraUsageRow(windows: readonly QuotaSnapshot[]): LimitRowData | null {
     severity: limitSeverity(used == null ? null : (used / cap) * 100),
     resetsAt: extra.resets_at_unix_secs,
     ...(used == null
-      ? { status: `No reading, ${formatMinorUnits(cap)} cap` }
-      : { note: `${formatMinorUnits(used)} of ${formatMinorUnits(cap)}` }),
+      ? { status: `No reading, ${formatMinorUnits(cap, numbers)} cap` }
+      : {
+          note: `${formatMinorUnits(used, numbers)} of ${formatMinorUnits(cap, numbers)}`,
+        }),
   };
 }
 
@@ -82,6 +88,7 @@ function creditRow({ balance, balanceStale, status }: CodexCreditFacts) {
 
 /** Every limit of a subscription and how it got there, in one panel. */
 export function SubscriptionUsage({ state }: { state: UpstreamState }) {
+  const numbers = useNumbers();
   const { upstream, limits, provider } = state;
   const { limitsPending, limitsDenied } = useUpstreamStates();
   const {
@@ -127,10 +134,10 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
       : null;
   }, [creditQ.data, noCredits, upstream.id]);
 
-  const extra = extraUsageRow(windows);
+  const extra = extraUsageRow(windows, numbers);
   const rows = limits.map(limitRowOf);
   if (extra) rows.push(extra);
-  const xaiRows = xai ? xaiCreditRows(xai) : [];
+  const xaiRows = xai ? xaiCreditRows(xai, numbers) : [];
   const empty = selectQuotaDetailState({
     latestWindows: reading?.windows,
     cards: [],
@@ -240,7 +247,8 @@ function MoneyLane({
   used: number;
   cap: number;
 }) {
-  const text = `${formatMinorUnits(used)} of ${formatMinorUnits(cap)}`;
+  const numbers = useNumbers();
+  const text = `${formatMinorUnits(used, numbers)} of ${formatMinorUnits(cap, numbers)}`;
   return (
     <span className="flex flex-wrap items-center gap-x-5 gap-y-1">
       <span className="w-48 max-w-full">
@@ -255,7 +263,7 @@ function MoneyLane({
   );
 }
 
-function xaiCreditRows(balances: XaiCreditBalances) {
+function xaiCreditRows(balances: XaiCreditBalances, numbers: Numbers) {
   const {
     prepaid_usd_cents: prepaid,
     on_demand_used_usd_cents: used,
@@ -267,7 +275,7 @@ function xaiCreditRows(balances: XaiCreditBalances) {
       <ValueRow
         key="prepaid"
         label="Prepaid balance"
-        value={formatMinorUnits(prepaid)}
+        value={formatMinorUnits(prepaid, numbers)}
       />,
     );
   }
@@ -280,7 +288,7 @@ function xaiCreditRows(balances: XaiCreditBalances) {
           used != null && cap != null && cap > 0 ? (
             <MoneyLane label="Pay-as-you-go" used={used} cap={cap} />
           ) : (
-            formatMinorUnits(used ?? cap ?? 0)
+            formatMinorUnits(used ?? cap ?? 0, numbers)
           )
         }
         note={cap == null ? 'used' : used == null ? 'cap' : undefined}

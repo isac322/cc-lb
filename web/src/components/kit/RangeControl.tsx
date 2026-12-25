@@ -1,12 +1,13 @@
 import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { ChevronDown } from 'lucide-react';
 import { useState } from 'react';
-import { useLocale, useTimezone } from '../../lib/locale';
+import { type Numbers, useNumbers } from '../../lib/numbers';
 import { useMediaQuery } from '../layout/useMediaQuery';
 import { cx, Modal, SegmentedControl } from '../ui/primitives';
 import { Select } from '../ui/Select';
 import { TimeRangeBounds } from '../ui/TimeRangeBounds';
 import { PHONE_QUERY } from './useElementWidth';
+import { useSheetHistory } from './useSheetHistory';
 
 export interface CustomRange {
   since?: number;
@@ -16,37 +17,24 @@ export interface CustomRange {
 export type RangeValue<T extends string = string> = T | CustomRange;
 
 const CUSTOM = '__custom__';
+const CHANGE = '__change__';
 
-/** "12 Dec, 21:00 to 22:30": the year only when it is not the current one. */
+const inSentence = (moment: string) =>
+  moment.replace(/^(Today|Yesterday)/, (word) => word.toLowerCase());
+
+/** "Dec 12, 21:00 to 22:30": the day only once when it is the same. */
 function customRangeLabel(
   { since, until }: CustomRange,
-  locale: string,
-  timeZone: string,
+  { dayLabel, clockTime }: Numbers,
 ): string {
-  const day = (unix: number) =>
-    new Date(unix * 1000).toLocaleDateString(locale, {
-      day: 'numeric',
-      month: 'short',
-      year:
-        new Date(unix * 1000).getFullYear() === new Date().getFullYear()
-          ? undefined
-          : 'numeric',
-      timeZone,
-    });
-  const time = (unix: number) =>
-    new Date(unix * 1000).toLocaleTimeString(locale, {
-      hour: '2-digit',
-      minute: '2-digit',
-      timeZone,
-    });
-  const full = (unix: number) => `${day(unix)}, ${time(unix)}`;
+  const full = (unix: number) => `${dayLabel(unix)}, ${clockTime(unix)}`;
   if (since != null && until != null) {
-    return day(since) === day(until)
-      ? `${full(since)} to ${time(until)}`
-      : `${full(since)} to ${full(until)}`;
+    return dayLabel(since) === dayLabel(until)
+      ? `${full(since)} to ${clockTime(until)}`
+      : `${full(since)} to ${inSentence(full(until))}`;
   }
-  if (since != null) return `Since ${full(since)}`;
-  if (until != null) return `Until ${full(until)}`;
+  if (since != null) return `Since ${inSentence(full(since))}`;
+  if (until != null) return `Until ${inSentence(full(until))}`;
   return 'Custom';
 }
 
@@ -59,6 +47,7 @@ export function RangeControl<T extends string>({
   onChange,
   presets,
   allowCustom = false,
+  bounds,
   ariaLabel = 'Time range',
   className,
 }: {
@@ -66,23 +55,22 @@ export function RangeControl<T extends string>({
   onChange: (value: RangeValue<T>) => void;
   presets: readonly { value: T; label: string }[];
   allowCustom?: boolean;
+  /** What the chosen preset covers now: where a custom range starts from. */
+  bounds?: CustomRange;
   ariaLabel?: string;
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
   const phone = useMediaQuery(PHONE_QUERY);
-  const { effective: locale } = useLocale();
-  const { effective: timeZone } = useTimezone();
+  const numbers = useNumbers();
+  useSheetHistory(open && phone, () => setOpen(false));
   const custom = typeof value === 'string' ? null : value;
-  const customLabel = custom
-    ? customRangeLabel(custom, locale, timeZone)
-    : 'Custom';
-  const bounds = (
+  const customLabel = custom ? customRangeLabel(custom, numbers) : 'Custom';
+  const fields = (
     <TimeRangeBounds
-      since={custom?.since}
-      until={custom?.until}
+      since={(custom ?? bounds)?.since}
+      until={(custom ?? bounds)?.until}
       onCommit={(next) => {
-        if (next.since == null && next.until == null) return;
         onChange(next);
         setOpen(false);
       }}
@@ -99,9 +87,11 @@ export function RangeControl<T extends string>({
           options={[
             ...presets,
             ...(allowCustom ? [{ value: CUSTOM, label: customLabel }] : []),
+            // The chosen entry cannot be chosen again to change it.
+            ...(custom ? [{ value: CHANGE, label: 'Change range' }] : []),
           ]}
           onChange={(next) => {
-            if (next === CUSTOM) setOpen(true);
+            if (next === CUSTOM || next === CHANGE) setOpen(true);
             else onChange(next as T);
           }}
         />
@@ -112,7 +102,7 @@ export function RangeControl<T extends string>({
             title="Custom time range"
             size="sm"
           >
-            <div className="flex flex-col gap-4">{bounds}</div>
+            {fields}
           </Modal>
         ) : null}
       </>
@@ -159,7 +149,7 @@ export function RangeControl<T extends string>({
             }
             className="glass-strong z-50 rounded-md p-4 outline-none"
           >
-            <div className="flex flex-wrap items-end gap-3">{bounds}</div>
+            {fields}
           </PopoverContent>
         </Popover>
       ) : null}

@@ -9,6 +9,8 @@ import { StrictMode, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
 
+import { useToastClearance } from './components/kit/toastClearance';
+import { skipClosedOverlays } from './components/kit/useOverlayHistory';
 import { PageError } from './components/layout/RouteStates';
 import { NOTIFICATIONS_HOTKEY } from './components/layout/shortcuts';
 import { initLocale, initTimezone } from './lib/locale';
@@ -29,6 +31,8 @@ const router = createRouter({
   defaultErrorComponent: PageError,
 });
 
+skipClosedOverlays(router);
+
 declare module '@tanstack/react-router' {
   interface Register {
     router: typeof router;
@@ -38,6 +42,7 @@ declare module '@tanstack/react-router' {
 function App() {
   const { effective } = useTheme();
   const toasterLayer = useRef<HTMLDivElement>(null);
+  useToastClearance(toasterLayer);
 
   useEffect(() => {
     const layer = toasterLayer.current;
@@ -67,8 +72,13 @@ function App() {
           richColors={false}
           duration={4000}
           // Clear the phone bar (`--shell-bottom` is 0 from `lg`).
-          offset={{ bottom: 'calc(var(--shell-bottom) + 24px)', right: 24 }}
-          mobileOffset={{ bottom: 'calc(var(--shell-bottom) + 16px)' }}
+          offset={{
+            bottom: 'calc(var(--shell-bottom) + 24px + var(--toast-lift, 0px))',
+            right: 24,
+          }}
+          mobileOffset={{
+            bottom: 'calc(var(--shell-bottom) + 16px + var(--toast-lift, 0px))',
+          }}
         />
       </div>
     </QueryClientProvider>

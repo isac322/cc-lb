@@ -15,15 +15,11 @@ import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../../../lib/providers';
 import { type Principal, useUsage } from '../../../lib/queries';
 import type { TimePreset } from '../../../lib/timePresets';
 import { DetailSection } from '../../ui/DetailPane';
+import { HelpIcon } from '../../ui/HelpIcon';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { PermissionState } from '../../ui/PermissionState';
 import { ProviderLogo } from '../../ui/ProviderLogo';
-import {
-  Button,
-  cx,
-  Notice,
-  SECTION_LINK_CLASS,
-  Skeleton,
-} from '../../ui/primitives';
+import { Button, cx, SECTION_LINK_CLASS, Skeleton } from '../../ui/primitives';
 import { CapUse } from './CapUse';
 import { type CostRow, CostTable } from './CostTable';
 import { plural, RANGE_LABEL, rangeStep } from './model';
@@ -33,6 +29,7 @@ import { useUsageRange } from './useUsageRange';
 
 function Figure({
   label,
+  help,
   value,
   exact,
   caption,
@@ -41,6 +38,7 @@ function Figure({
   'data-testid': testId,
 }: {
   label: string;
+  help?: string;
   value: ReactNode;
   exact?: string;
   caption?: ReactNode;
@@ -50,10 +48,13 @@ function Figure({
 }) {
   return (
     <div className="min-w-0">
-      <dt className="text-body-sm text-text-muted">{label}</dt>
+      <dt className="flex items-center gap-1 text-body-sm text-text-muted">
+        {label}
+        {help ? <HelpIcon label={`${label} info`} text={help} /> : null}
+      </dt>
       <dd
         data-testid={testId}
-        title={exact}
+        title={exact === value ? undefined : exact}
         className={cx(
           'mt-0.5 tabular-nums',
           lead ? 'text-display' : 'text-figure',
@@ -130,16 +131,13 @@ export function CostSection({
     if (queries.some((query) => isPermissionDenied(query.error))) {
       return <PermissionState headingLevel={4} />;
     }
+    const failed = queries.find((query) => query.isError);
     const retry = () => {
       for (const query of queries) if (query.isError) void query.refetch();
     };
     if (!held || !everything.data || !byProvider.data || !byModel.data) {
-      return queries.some((query) => query.isError) ? (
-        <Notice
-          tone="danger"
-          title="Could not load cost"
-          action={<Button onClick={retry}>Retry</Button>}
-        />
+      return failed ? (
+        <LoadFailure what="cost" error={failed.error} onRetry={retry} />
       ) : (
         <div aria-busy="true" className="flex flex-col gap-7">
           <div className="grid grid-cols-2 gap-6 @lg:grid-cols-3 @2xl:grid-cols-5">
@@ -186,7 +184,7 @@ export function CostSection({
         ? [
             {
               id: provider,
-              provider,
+              filter: { provider },
               name: PROVIDER_LABELS[provider],
               logo: <ProviderLogo provider={provider} title="" />,
               totals: usageTotals(buckets),
@@ -201,15 +199,14 @@ export function CostSection({
         id: key,
         name: key || 'Unknown model',
         mono: key !== '',
+        ...(key ? { filter: { model: key } } : {}),
         totals: usageTotals(buckets),
       }),
     );
     return (
       <div className="flex flex-col gap-4">
-        {queries.some((query) => query.isError) ? (
-          <p role="status" className="text-body-sm text-warn-text">
-            Could not refresh. Last figures read.
-          </p>
+        {failed ? (
+          <LoadFailure stale what="cost" error={failed.error} onRetry={retry} />
         ) : null}
         <dl className="grid grid-cols-2 items-start gap-x-6 gap-y-5 @max-[18rem]:grid-cols-1 @lg:grid-cols-3 @2xl:grid-cols-5">
           <Figure
@@ -254,6 +251,7 @@ export function CostSection({
           />
           <Figure
             label="Error rate"
+            help="With 401, 403, 404 and requests cc-lb refused, as in Logs. Provider pages leave those out."
             tone={total.errorRate >= 0.05 ? 'warn' : undefined}
             value={numbers.share(total.errorRate)}
             caption={
@@ -266,7 +264,7 @@ export function CostSection({
                   })}
                   className={SECTION_LINK_CLASS}
                 >
-                  {plural(total.errors, 'error')}
+                  {plural(numbers, total.errors, 'error')}
                 </Link>
               ) : (
                 'no errors'
@@ -284,11 +282,11 @@ export function CostSection({
             requests: total.requests - routed.requests,
             errors: Math.max(0, total.errors - routed.errors),
           }}
-          linkFor={(provider, status) =>
+          linkFor={(filter, status) =>
             logsLink({
               principal: principal.id,
               range: shownRange,
-              provider,
+              ...filter,
               status,
             })
           }

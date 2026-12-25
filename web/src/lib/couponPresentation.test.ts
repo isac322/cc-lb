@@ -7,7 +7,6 @@ import {
   couponClaimMessage,
   couponGroupKey,
   couponInventory,
-  couponProductLabel,
   couponScopeLabel,
   couponUsageLabel,
   couponWindowLabel,
@@ -480,7 +479,6 @@ describe('provider-specific reset semantics', () => {
       percent_used: { '7d_overage_included': 0, '7d': 100 },
     });
     expect(isFableRebateGrant(live)).toBe(true);
-    expect(couponProductLabel(live)).toBe('Fable reset');
     expect(couponScopeLabel(live)).toBe(
       'Weekly limit, Fable share, Weekly limit, Fable only',
     );
@@ -491,14 +489,10 @@ describe('provider-specific reset semantics', () => {
 
   it('does not infer a full-account reset from unknown taxonomy or unknown scopes', () => {
     const unknown = grant({ type: 'future', clears: ['future_window'] });
-    expect(couponProductLabel(unknown)).toBe('Limit reset');
     expect(couponScopeLabel(unknown)).toBe('Another limit of the provider');
     expect(
       presentCoupon(unknown, [quota('7d', 1)], FRESH).targets[0].state,
     ).toBe('unknown');
-    expect(couponProductLabel(grant({ type: 'weekly' }))).toBe(
-      'Weekly limit reset',
-    );
     expect(isFableRebateGrant(grant({ type: 'full' }))).toBe(false);
   });
 

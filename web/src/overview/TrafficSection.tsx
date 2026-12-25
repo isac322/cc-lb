@@ -10,20 +10,15 @@ import {
 import { PageSection } from '../components/kit/PageSection';
 import { useElementWidth } from '../components/kit/useElementWidth';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { LoadFailure } from '../components/ui/LoadFailure';
 import { PermissionState } from '../components/ui/PermissionState';
-import {
-  Button,
-  cx,
-  Notice,
-  SECTION_LINK_CLASS,
-  Skeleton,
-} from '../components/ui/primitives';
+import { cx, SECTION_LINK_CLASS, Skeleton } from '../components/ui/primitives';
 import { StackedBar } from '../components/ui/StackedBar';
 import { isPermissionDenied, type SummaryTotals } from '../lib/api';
 import { cacheHitRatio, sumTokens } from '../lib/format';
 import { useShownRange } from '../lib/hooks/useShownRange';
 import type { LogStatusFilter } from '../lib/logRows';
-import { percent, useNumbers } from '../lib/numbers';
+import { type Numbers, percent, useNumbers } from '../lib/numbers';
 import {
   isIndeterminatePricing,
   pricingQualifier,
@@ -32,6 +27,7 @@ import {
 import type { ProviderFamily } from '../lib/providers';
 import { useSummary } from '../lib/queries';
 import type { TimePreset } from '../lib/timePresets';
+import { ExactFigure } from './ExactFigure';
 import { LogsLink } from './LogsLink';
 import { type TrafficPoint, trafficPoints } from './trafficModel';
 import { RANGE_WORDS, stepFor } from './useOverviewRange';
@@ -79,7 +75,8 @@ interface Metric {
   figure: string;
   exact?: string | undefined;
   help?: string;
-  status?: LogStatusFilter;
+  /** The requests behind the figure, where Logs can list just those. */
+  logs?: { status?: LogStatusFilter };
   sub?: ReactNode;
   value: (point: TrafficPoint) => number | null;
   format: (value: number, point: TrafficPoint) => string;
@@ -270,7 +267,7 @@ function useCursor(
 function rateWords(
   requests: number,
   secs: number,
-  compact: (value: number) => string,
+  { compact, decimal }: Pick<Numbers, 'compact' | 'decimal'>,
 ): string {
   const perMinute = requests / Math.max(1, secs / 60);
   const [rate, unit] =
@@ -279,7 +276,7 @@ function rateWords(
     rate >= 10
       ? compact(Math.round(rate))
       : rate >= 0.1
-        ? String(Number(rate.toFixed(1)))
+        ? decimal(rate, 1)
         : '<0.1';
   return `${text} per ${unit}`;
 }
@@ -316,8 +313,11 @@ function TokenKinds({ totals }: { totals: SummaryTotals }) {
               style={{ backgroundColor: color }}
             />
             <dt className="text-text-muted">{label}</dt>
-            <dd className="text-text" title={numbers.exact(totals[key])}>
-              {numbers.compact(totals[key])}
+            <dd className="text-text">
+              <ExactFigure
+                text={numbers.compact(totals[key])}
+                exact={numbers.exact(totals[key])}
+              />
             </dd>
           </div>
         ))}
@@ -390,10 +390,11 @@ export function TrafficSection({
   const sums = totals ? summarySums(totals) : null;
   const step = stepSecs === 3_600 ? 'hour' : 'minute';
   const errorWords = (value: number, { requests }: TrafficPoint) =>
-    `${Number(value.toFixed(1))}%, ${numbers.compact(Math.round((value * requests) / 100))} of ${numbers.compact(requests)} ${requests === 1 ? 'request' : 'requests'}`;
+    `${numbers.decimal(value, 1)}%, ${numbers.compact(Math.round((value * requests) / 100))} of ${numbers.compact(requests)} ${requests === 1 ? 'request' : 'requests'}`;
   const metrics: Metric[] = [
     {
       id: 'requests',
+      logs: {},
       label: 'Requests',
       figure: numbers.compact(totals?.request_count),
       exact: numbers.exact(totals?.request_count),
@@ -402,7 +403,7 @@ export function TrafficSection({
           ? rateWords(
               totals.request_count,
               data.window_end_unix_secs - data.window_start_unix_secs,
-              numbers.compact,
+              numbers,
             )
           : null,
       value: (point) => point.requests,
@@ -465,11 +466,11 @@ export function TrafficSection({
     {
       id: 'errors',
       label: 'Errors',
-      status: 'errors',
+      logs: { status: 'errors' },
       help: `Without ${provider ? '401, 403, 404 and requests cc-lb refused' : '401, 403 and 404'}; Logs counts those too.`,
       figure: !totals
         ? '—'
-        : `${((totals.error_count / totals.request_count) * 100).toFixed(1)}%`,
+        : `${numbers.decimal((totals.error_count / totals.request_count) * 100, 1)}%`,
       aside: totals && `${numbers.compact(totals.error_count)} failed`,
       sub:
         worst?.errorPct == null
@@ -516,10 +517,10 @@ export function TrafficSection({
           {`No requests in the ${RANGE_WORDS[range]}.`}
         </p>
       ) : summary.isError && !data ? (
-        <Notice
-          tone="danger"
-          title="Could not load traffic"
-          action={<Button onClick={() => void summary.refetch()}>Retry</Button>}
+        <LoadFailure
+          what="traffic"
+          error={summary.error}
+          onRetry={() => void summary.refetch()}
         />
       ) : (
         <div ref={cursor.area} {...cursor.pointer} className="relative">
@@ -547,6 +548,11 @@ export function TrafficSection({
                 layout === 'stack' ||
                 (layout === 'three-two' && index === 2) ||
                 (layout === 'pairs' && index % 2 === 1);
+              const metricLabel = (
+                <span className="inline-flex min-h-6 min-w-0 items-center text-body text-text-muted">
+                  {metric.label}
+                </span>
+              );
               return (
                 <li
                   key={metric.id}
@@ -563,27 +569,18 @@ export function TrafficSection({
                   {/* The link covers the name and the figure under it. */}
                   <div className="relative">
                     <div className="flex items-center gap-1.5">
-                      <LogsLink
-                        target={{
-                          provider,
-                          range,
-                          status: metric.status,
-                        }}
-                        plain={
-                          <span className="min-w-0 text-body text-text-muted">
-                            {metric.label}
-                          </span>
-                        }
-                        label={`${metric.label}, open in Logs`}
-                        title={
-                          metric.exact === metric.figure
-                            ? undefined
-                            : metric.exact
-                        }
-                        className="inline-flex min-h-6 min-w-0 items-center rounded-sm text-body text-text-muted after:absolute after:inset-0 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                      >
-                        {metric.label}
-                      </LogsLink>
+                      {metric.logs ? (
+                        <LogsLink
+                          target={{ provider, range, ...metric.logs }}
+                          plain={metricLabel}
+                          label={`${metric.label}, open in Logs`}
+                          className="inline-flex min-h-6 min-w-0 items-center rounded-sm text-body text-text-muted after:absolute after:inset-0 hover:text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                        >
+                          {metric.label}
+                        </LogsLink>
+                      ) : (
+                        metricLabel
+                      )}
                       {metric.help ? (
                         <span className={cx('relative z-1', HELP_BESIDE_LINK)}>
                           <HelpIcon
@@ -594,18 +591,13 @@ export function TrafficSection({
                       ) : null}
                     </div>
                     {data ? (
-                      <p
-                        className="mt-1 text-figure text-text tabular-nums [overflow-wrap:anywhere]"
-                        title={
-                          metric.exact === metric.figure
-                            ? undefined
-                            : metric.exact
-                        }
-                      >
-                        {metric.figure}
-                        {metric.exact && metric.exact !== metric.figure ? (
-                          <span className="sr-only">{` (${metric.exact})`}</span>
-                        ) : null}
+                      <p className="mt-1 text-figure text-text tabular-nums [overflow-wrap:anywhere]">
+                        <ExactFigure
+                          text={metric.figure}
+                          exact={metric.exact ?? metric.figure}
+                          // Above the link that covers the tile.
+                          className="relative z-1"
+                        />
                         {metric.aside ? (
                           <span className="ml-2 text-caption font-normal tracking-normal text-text-faint">
                             {metric.aside}
@@ -635,9 +627,9 @@ export function TrafficSection({
                     </>
                   ) : (
                     <div role="status" aria-label={`Loading ${metric.label}`}>
-                      <Skeleton className="mt-2 h-7 w-24 max-w-full" />
-                      <Skeleton className="mt-2 h-4 w-28 max-w-full" />
-                      <Skeleton className="mt-5 h-8" />
+                      <Skeleton className="mt-1 h-7 w-24 max-w-full" />
+                      <Skeleton className="mt-1 h-4 w-28 max-w-full" />
+                      <Skeleton className="mt-3 h-8" />
                     </div>
                   )}
                 </li>
@@ -658,13 +650,22 @@ export function TrafficSection({
                   : `${numbers.momentLabel(start)} to ${numbers.momentLabel(end)}`
               }
               onKeyDown={cursor.onKeyDown}
+              // It says at once where it stands: at the newest step.
+              onFocus={() => cursor.setAt(points.at(-1)?.at ?? null)}
               onBlur={() => cursor.setAt(null)}
               className="pointer-events-none absolute -inset-2 rounded-sm focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             />
           ) : null}
         </div>
       )}
-      {none || !totals ? null : <TokenKinds totals={totals} />}
+      {none || (!totals && summary.isError) ? null : totals ? (
+        <TokenKinds totals={totals} />
+      ) : (
+        <div className="mt-5" aria-hidden="true">
+          <Skeleton className="h-1.5 w-full" />
+          <Skeleton className="mt-2 h-5 w-96 max-w-full" />
+        </div>
+      )}
     </PageSection>
   );
 }

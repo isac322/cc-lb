@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router';
-import { PermissionState } from '../ui/PermissionState';
+import { Fragment } from 'react';
+import { LoadFailure } from '../ui/LoadFailure';
 import { Button, buttonClassName, Notice } from '../ui/primitives';
 import type { ConnectSetup } from './useConnectSetup';
 
@@ -7,49 +8,89 @@ const TEXT_LINK_CLASS =
   'touch-target rounded-xs text-accent-text underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
 /** What a link brought along that the reader should know before copying. */
-export function LinkNotices({ setup }: { setup: ConnectSetup }) {
+export function LinkNotices({
+  setup,
+  onDropValues,
+}: {
+  setup: ConnectSetup;
+  onDropValues: () => void;
+}) {
+  const { linkValues, linkOutdated, linkUnusable } = setup;
   return (
     <>
-      {setup.linkedHosts.length > 0 ? (
+      {linkValues.length > 0 ? (
         <Notice
           tone="warning"
-          title={`This link uses ${setup.linkedHosts.join(' and ')}, not this server’s address`}
-          action={
-            <Button onClick={setup.useServerAddress}>
-              Use this server’s address
-            </Button>
+          title={
+            setup.linkAddress
+              ? 'This link does not use this server’s address'
+              : 'This link sets values of its own'
           }
+          action={<Button onClick={onDropValues}>Use defaults</Button>}
+        >
+          <dl className="grid items-baseline grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+            {linkValues.map(({ name, value }) => (
+              <Fragment key={name}>
+                <dt>{name}</dt>
+                <dd className="wrap-anywhere font-mono text-data text-text">
+                  {value}
+                </dd>
+              </Fragment>
+            ))}
+          </dl>
+        </Notice>
+      ) : null}
+      {linkOutdated ? (
+        <Notice
+          tone="warning"
+          title={`This link names ${linkOutdated} that is no longer available`}
         />
       ) : null}
-      {setup.linkOutdated ? (
+      {linkUnusable.length > 0 ? (
         <Notice
           tone="warning"
-          title={`This link names ${setup.linkOutdated} that is no longer available`}
+          title={`Not usable in this link: ${linkUnusable.join(', ')}`}
         />
       ) : null}
     </>
   );
 }
 
-/** What the server is missing before the chosen sign-in can work. */
+/** What is missing before the chosen sign-in can work. */
 export function SetupProblem({
   setup,
   onUseFederation,
+  onEnterOrigin,
 }: {
   setup: ConnectSetup;
   onUseFederation: () => void;
+  onEnterOrigin: () => void;
 }) {
   switch (setup.problem) {
     case null:
       return null;
     case 'federation-denied':
-      return <PermissionState />;
-    case 'not-loaded':
+      return (
+        <Notice tone="warning" title="Permission required">
+          Your role cannot read identity providers.
+        </Notice>
+      );
+    case 'address-denied':
       return (
         <Notice
-          tone="danger"
-          title="Could not load sign-in settings"
-          action={<Button onClick={setup.retry}>Retry</Button>}
+          tone="warning"
+          title="Permission required"
+          action={<Button onClick={onEnterOrigin}>Enter proxy origin</Button>}
+        >
+          Your role cannot read the proxy address.
+        </Notice>
+      );
+    case 'not-loaded':
+      return (
+        <LoadFailure
+          what="sign-in settings"
+          error={setup.error}
+          onRetry={setup.retry}
         />
       );
     case 'federation-missing':
@@ -112,7 +153,7 @@ export function SetupProblem({
             proxy_keys.disabled = true
           </code>
           ). Existing keys are preserved without being revoked. Use Federation
-          to connect clients.
+          to connect tools.
         </Notice>
       );
     case 'principal-missing':

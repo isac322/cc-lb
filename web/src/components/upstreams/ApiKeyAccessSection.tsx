@@ -5,7 +5,7 @@
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import { KeyRound } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   ApiError,
@@ -45,9 +45,10 @@ import {
 import { ANCHOR_CLASS, ConsoleLink, WorkspaceIdHelp } from './connect/parts';
 import { errorMessage } from './connect/useOAuthConnectSession';
 import { credentialHealth } from './connectionHealth';
-import { FallbackLocationsRow } from './FallbackLocations';
 import { SwitchToWif } from './SwitchToWif';
 import { STALE_EDITOR_MESSAGE } from './staleRevision';
+import { useUndoRevision } from './undoRevision';
+import { FallbackLocationsRow, VertexLocationRow } from './VertexTargetRows';
 
 /** `Service account key`, `All workspaces key`, … or null when unknown. */
 function keyKindLabel(access: ApiKeyAccess): string | null {
@@ -171,7 +172,10 @@ export function ApiKeyAccessSection({
           'Estimated',
           foreignBase ? (
             canReplace ? (
-              <span key="n" className="inline-flex flex-wrap gap-x-1">
+              <span
+                key="n"
+                className="inline-flex flex-wrap items-baseline gap-x-1"
+              >
                 {textAction("Use Anthropic's endpoint", onEditEndpoint)} to get
                 reported usage.
               </span>
@@ -179,14 +183,20 @@ export function ApiKeyAccessSection({
               'Reported usage needs the Anthropic endpoint.'
             )
           ) : access.usage_report === 'error' ? (
-            <span key="n" className="inline-flex flex-wrap gap-x-1">
+            <span
+              key="n"
+              className="inline-flex flex-wrap items-baseline gap-x-1"
+            >
               Anthropic didn't answer.
               {recheck.isPending || !canRecheck
                 ? null
                 : textAction('Re-check', recheckNow)}
             </span>
           ) : (
-            <span key="n" className="inline-flex flex-wrap gap-x-1">
+            <span
+              key="n"
+              className="inline-flex flex-wrap items-baseline gap-x-1"
+            >
               {fix.inApp && canReplace ? (
                 textAction(fix.action, onReplace)
               ) : fix.href ? (
@@ -276,53 +286,52 @@ export function ApiKeyAccessSection({
                   : 'gemini'
             }
             upstream={upstream}
-            onEditTarget={
-              vertex && (canReplace || canEditVertexTarget)
-                ? onReplace
-                : undefined
-            }
+            canEditTarget={canEditVertexTarget}
             onOpenOpenaiReporting={onOpenOpenaiReporting}
           />
         ) : keyUsable ? (
           <>
             {kindLabel ? <ValueRow label="Key type" value={kindLabel} /> : null}
-            {editing && orgScoped ? (
-              <WorkspaceEditor
-                upstream={upstream}
-                access={access}
-                onClose={() => setEditing(false)}
-              />
-            ) : (
-              <ValueRow
-                label="Workspace"
-                editLabel="Edit workspace"
-                onEdit={
-                  orgScoped && canChangeWorkspace
-                    ? () => setEditing(true)
-                    : undefined
-                }
-                value={
-                  ws.mode === 'required'
-                    ? 'Not chosen'
-                    : // Details holds the ID of a workspace that has a name.
-                      (ws.name ??
-                      (ws.id ? (
-                        <span className="font-mono text-data font-normal break-all">
-                          {ws.id}
-                        </span>
-                      ) : (
-                        'Unknown'
-                      )))
-                }
-                note={
-                  ws.mode === 'required'
+            <ValueRow
+              label="Workspace"
+              editLabel="Edit workspace"
+              onEdit={
+                orgScoped && canChangeWorkspace
+                  ? () => setEditing(true)
+                  : undefined
+              }
+              value={
+                ws.mode === 'required'
+                  ? 'Not chosen'
+                  : // Details holds the ID of a workspace that has a name.
+                    (ws.name ??
+                    (ws.id ? (
+                      <span className="font-mono text-data font-normal break-all">
+                        {ws.id}
+                      </span>
+                    ) : (
+                      'Unknown'
+                    )))
+              }
+              note={
+                editing
+                  ? undefined
+                  : ws.mode === 'required'
                     ? 'choose the workspace requests are billed to'
                     : ws.mode === 'bound'
                       ? 'fixed by the key'
                       : undefined
-                }
-              />
-            )}
+              }
+              editor={
+                editing && orgScoped ? (
+                  <WorkspaceEditor
+                    upstream={upstream}
+                    access={access}
+                    onClose={() => setEditing(false)}
+                  />
+                ) : undefined
+              }
+            />
             {usageValue ? (
               <UsageRow>
                 <ValueRow
@@ -357,14 +366,14 @@ function ProviderAccessRows({
   access,
   provider,
   upstream,
-  onEditTarget,
+  canEditTarget,
   onOpenOpenaiReporting,
 }: {
   access: ApiKeyAccess;
   provider: 'openai' | 'gemini' | 'vertex';
   upstream: Upstream;
-  /** Opens the dialog that holds a Vertex key's project and location. */
-  onEditTarget?: () => void;
+  /** Whether a Vertex key's project and locations may change. */
+  canEditTarget: boolean;
   onOpenOpenaiReporting?: () => void;
 }) {
   const vertex = provider === 'vertex' ? upstream.vertex : null;
@@ -398,17 +407,15 @@ function ProviderAccessRows({
   return (
     <>
       {vertex && !vertex.express ? (
-        <ValueRow
-          label="Location"
-          editLabel="Edit project and location"
-          value={vertex.location ?? 'global'}
+        <VertexLocationRow
+          upstream={upstream}
           // The header names the project.
           note={
             (vertex.project_id ?? access.project_id)
               ? projectNote && `project ${projectNote}`
               : 'project unknown'
           }
-          onEdit={onEditTarget}
+          canEdit={canEditTarget}
         />
       ) : (
         <ValueRow
@@ -417,7 +424,7 @@ function ProviderAccessRows({
           note={vertex ? undefined : projectNote}
         />
       )}
-      <FallbackLocationsRow upstream={upstream} onEdit={onEditTarget} />
+      <FallbackLocationsRow upstream={upstream} canEdit={canEditTarget} />
       {provider === 'vertex' ? (
         <ValueRow
           label="What this key can do"
@@ -431,7 +438,7 @@ function ProviderAccessRows({
             label="Usage figures"
             value={value}
             note={
-              <span className="inline-flex flex-wrap items-center gap-x-2">
+              <span className="inline-flex flex-wrap items-baseline gap-x-2">
                 {note}
                 {actionable && onOpenOpenaiReporting ? (
                   <SdkButton
@@ -473,6 +480,7 @@ function WorkspaceEditor({
   /** Typing the id instead, after the list failed to load. */
   const [manualEntry, setManualEntry] = useState(false);
   const update = useUpdateUpstream({ inlineError: true });
+  const undoRevision = useUndoRevision();
   // Listing runs against the stored key, only while choosing.
   const listQ = useUpstreamWorkspaces(
     access.workspace_list === 'ok' ? upstream.id : null,
@@ -532,11 +540,12 @@ function WorkspaceEditor({
       // `workspace_id: null` would keep the new id, and an org-scoped key
       // cannot be cleared, so undo exists only back to a previous id.
       if (previous === null) {
-        toast.success(`Workspace set to ${label}`);
+        toast.success(`Workspace of ${upstream.name} set to ${label}`);
         return;
       }
       undoToast({
-        message: `Workspace set to ${label}`,
+        key: `upstream:${upstream.id}:workspace`,
+        message: `Workspace of ${upstream.name} set to ${label}`,
         // The server re-probes the previous id; this mutation is inline-error
         // (no global toast) and the editor is closed — unmounted, so a
         // per-call `onError` would never fire. The promise outlives it.
@@ -545,7 +554,10 @@ function WorkspaceEditor({
             .mutateAsync({
               id: upstream.id,
               body: { workspace_id: previous },
-              spec_revision: updated.spec_revision,
+              spec_revision: undoRevision(
+                updated,
+                (now) => apiKeyAccessOf(now)?.workspace.id === id,
+              ),
             })
             .catch((e: unknown) => {
               toast.error(
@@ -561,8 +573,32 @@ function WorkspaceEditor({
     onDiscard: onClose,
     searchKeys: ['selectedId', 'view'],
   });
-  const editor = (
-    <div className="flex max-w-form flex-col gap-2">
+  // The list a reader waited at gives way to Retry when it cannot load.
+  const editorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (listFailed && document.activeElement === document.body) {
+      editorRef.current?.querySelector('button')?.focus();
+    }
+  }, [listFailed]);
+
+  return (
+    <div
+      ref={editorRef}
+      className="flex max-w-form flex-col gap-2"
+      onKeyDown={(event) => {
+        const { currentTarget, target } = event;
+        if (event.key !== 'Escape' || !(target instanceof Element)) return;
+        // The question and an open list close themselves; keys pass here too.
+        if (
+          !currentTarget.contains(target) ||
+          target.getAttribute('aria-expanded') === 'true'
+        ) {
+          return;
+        }
+        event.stopPropagation();
+        if (!update.isPending) guard.guardClose(onClose);
+      }}
+    >
       {manual ? (
         <>
           <Input
@@ -615,7 +651,6 @@ function WorkspaceEditor({
           className="w-full"
           value={draft}
           placeholder={listQ.isPending ? 'Loading workspaces…' : 'Select…'}
-          disabled={listQ.isPending}
           aria-invalid={error ? true : undefined}
           options={(listed ?? []).map((w) => ({
             value: w.id,
@@ -650,20 +685,10 @@ function WorkspaceEditor({
           Cancel
         </Button>
       </div>
-    </div>
-  );
-  return (
-    <>
-      <ValueRow
-        label="Workspace"
-        value={null}
-        editLabel="Edit workspace"
-        editor={editor}
-      />
       <DirtyGuardDialog
         guard={guard}
         subject={`the workspace of ${upstream.name}`}
       />
-    </>
+    </div>
   );
 }

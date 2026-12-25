@@ -1,11 +1,11 @@
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import type {
   CreditGrantUsage,
   DashboardUsageResponse,
   KeyUsageMonth,
   KeyUsageProvenance,
 } from '../../lib/api';
-import { useNumbers } from '../../lib/numbers';
+import { type Numbers, useNumbers } from '../../lib/numbers';
 import type { ProviderFamily } from '../../lib/providers';
 import type { TimePreset } from '../../lib/timePresets';
 import { CodeBlock } from '../kit/CopyField';
@@ -16,7 +16,6 @@ import { CreditBudgetEditor } from './CreditBudgetEditor';
 import {
   CreditStrip,
   LastBillingRejection,
-  utcDay,
   type WifBillingRecovery,
 } from './CreditStrip';
 import { usageFixLine } from './connect/apiKeyCopy';
@@ -61,7 +60,7 @@ type Props = {
   setupAction?: ReactNode;
   /** Optional operator-entered credit grant envelope. */
   creditGrant?: CreditGrantUsage | null;
-  upstreamId?: string;
+  upstream?: { id: string; name: string };
   canEditBudget?: boolean;
   /** Vertex WIF upstreams show a roles/monitoring.viewer note near billing. */
   isVertexWif?: boolean;
@@ -75,20 +74,23 @@ type Props = {
 };
 
 /** `from Dec 17, 2026 to Feb 3, 2027`, on the days the editor holds. */
-function grantPeriod({
-  tracking_start_unix_secs: start,
-  expires_at_unix_secs: end,
-}: CreditGrantUsage): string {
-  if (end == null) return `from ${utcDay(start, true)}`;
+function grantPeriod(
+  {
+    tracking_start_unix_secs: start,
+    expires_at_unix_secs: end,
+  }: CreditGrantUsage,
+  utcDay: Numbers['utcDay'],
+): string {
+  if (end == null) return `from ${utcDay(start, { year: true })}`;
   const sameYear =
     new Date(start * 1000).getUTCFullYear() ===
     new Date(end * 1000).getUTCFullYear();
-  return `from ${utcDay(start, !sameYear)} to ${utcDay(end, true)}`;
+  return `from ${utcDay(start, { year: !sameYear })} to ${utcDay(end, { year: true })}`;
 }
 
 /** Credit an operator tracks: what is left of it, never a cap on spending. */
 function CreditGrant({ grant }: { grant: CreditGrantUsage }) {
-  const { cost } = useNumbers();
+  const { cost, utcDay } = useNumbers();
   const total = grant.total_amount_usd_micros;
   const left = grant.estimated_remaining_usd_micros;
   const spent = Math.max(0, total - left);
@@ -125,7 +127,7 @@ function CreditGrant({ grant }: { grant: CreditGrantUsage }) {
         </div>
       ) : null}
       <p className="text-body-sm text-text-faint tabular-nums">
-        {cost(spent)} used
+        {cost(spent)} used, {grantPeriod(grant, utcDay)}, estimated
       </p>
     </div>
   );
@@ -185,7 +187,7 @@ export function ApiUsageCard({
   setupProgress,
   setupAction,
   creditGrant = null,
-  upstreamId,
+  upstream,
   canEditBudget = false,
   isVertexWif = false,
   vertexProjectId = null,
@@ -193,12 +195,25 @@ export function ApiUsageCard({
   budgetEditorOpen,
   onBudgetEditorOpenChange,
 }: Props) {
+  const { utcDay } = useNumbers();
   const [ownBudgetOpen, setOwnBudgetOpen] = useState(false);
   const isBudgetOpen = budgetEditorOpen ?? ownBudgetOpen;
   const setBudgetOpen = (next: boolean) => {
     setOwnBudgetOpen(next);
     onBudgetEditorOpenChange?.(next);
   };
+  // Closing the editor hands focus to what opens it, and again when saving or
+  // removing a grant swaps that button for the other one.
+  const openerRef = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
+  const hasGrant = creditGrant !== null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the grant's arrival or removal replaces the button.
+  useEffect(() => {
+    if (isBudgetOpen) wasOpen.current = true;
+    else if (wasOpen.current && document.activeElement === document.body) {
+      openerRef.current?.focus({ preventScroll: true });
+    }
+  }, [isBudgetOpen, hasGrant]);
 
   const effectiveProvider = provenance?.provider ?? provider;
   const nativeProvider =
@@ -241,7 +256,7 @@ export function ApiUsageCard({
       : undefined;
   const grant =
     creditGrant && !creditGrant.superseded_by_billing_stop ? creditGrant : null;
-  const mayEditBudget = canEditBudget && upstreamId !== undefined;
+  const mayEditBudget = canEditBudget && upstream !== undefined;
   const editing = isBudgetOpen && mayEditBudget;
   const showGrant =
     grant !== null || editing || (creditGrant !== null && mayEditBudget);
@@ -289,6 +304,7 @@ export function ApiUsageCard({
           balanceAction={
             mayEditBudget && !creditGrant && !isBudgetOpen ? (
               <button
+                ref={openerRef}
                 type="button"
                 className={QUIET_LINK_CLASS}
                 data-testid="edit-credit-budget-btn"
@@ -314,20 +330,18 @@ export function ApiUsageCard({
           title={grant?.label || 'Credit grant'}
           titleAddon={
             <HelpIcon
-              label="Credit grant estimate details"
+              label="Whether the credit grant limits spending"
               text="Does not stop spending."
             />
           }
-          description={
-            creditGrant
-              ? `${grantPeriod(creditGrant)}, estimated`
-              : 'tracked by hand'
-          }
+          description={creditGrant ? undefined : 'tracked by hand'}
           action={
             mayEditBudget && !editing ? (
               <Button
+                ref={openerRef}
                 variant="ghost"
-                className="-mr-3"
+                // Its words, not its padding, meet the edge of the section.
+                className="-mr-3 max-w-none!"
                 aria-label="Edit credit grant"
                 data-testid="edit-credit-budget-btn"
                 onClick={() => setBudgetOpen(true)}
@@ -339,7 +353,8 @@ export function ApiUsageCard({
         >
           {editing ? (
             <CreditBudgetEditor
-              upstreamId={upstreamId}
+              upstreamId={upstream.id}
+              upstreamName={upstream.name}
               creditGrant={creditGrant}
               onClose={() => setBudgetOpen(false)}
             />

@@ -24,8 +24,8 @@ function SettingsRoute() {
   const hash = useLocation({ select: (location) => location.hash });
   const navigate = useNavigate({ from: Route.fullPath });
   const onNavigate = useCallback(
-    (next: SettingsSearchParams) =>
-      void navigate({ search: next, resetScroll: false }),
+    (next: SettingsSearchParams, options?: { replace?: boolean }) =>
+      void navigate({ search: next, resetScroll: false, ...options }),
     [navigate],
   );
   return (

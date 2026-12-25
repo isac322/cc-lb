@@ -1,6 +1,7 @@
 // What each kind of identity provider needs, in the words of the person who
 // sets it up. The generated texts keep their own notes in setupGenerators.
 import type { FederationIssuer } from '../../../lib/api';
+import { entraTenantId } from '../consoleSteps';
 import {
   type AdminIdpPreset,
   IDP_PRESETS,
@@ -68,8 +69,18 @@ export const PRESET_GUIDES: readonly PresetGuide[] = [
   },
 ];
 
+const ENTRA_HOST = 'https://login.microsoftonline.com/';
+
 /** A new rule that starts the way rules for this provider usually do. */
 export function newRuleFor(issuer: FederationIssuer): RuleDraft {
+  if (issuer.issuer_url.startsWith(ENTRA_HOST)) {
+    return newRuleDraft(
+      newCondition('exact_claim', {
+        claim: 'tid',
+        value: entraTenantId(issuer.issuer_url) ?? '',
+      }),
+    );
+  }
   switch (inferAuthModeForIssuer({ ...issuer, proxy_header: null })) {
     case 'workload_file':
       return {
@@ -90,6 +101,8 @@ function firstCondition(preset: AdminIdpPreset): Condition {
       return newCondition('sub_exact');
     case 'github_actions':
       return newCondition('exact_claim', { claim: 'repository' });
+    case 'entra_id':
+      return newCondition('exact_claim', { claim: 'tid' });
     default:
       return newCondition('email_domain');
   }

@@ -8,6 +8,7 @@ import {
   type UpstreamOAuthStatusResponse,
 } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { type Numbers, useNumbers } from '../../../lib/numbers';
 import type { OAuthReconnectNudge } from '../../../lib/oauthReconnect';
 import { PROVIDER_LABELS, providerOf } from '../../../lib/providers';
 import {
@@ -18,8 +19,9 @@ import {
 } from '../../../lib/queries';
 import { ValueRow } from '../../kit/ValueRow';
 import { DetailFacts, DetailSection } from '../../ui/DetailPane';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, cx, IconButton, Notice, Skeleton } from '../../ui/primitives';
+import { Button, IconButton, Skeleton } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
 import {
   CONNECTION_ANCHOR,
@@ -279,19 +281,20 @@ export function OAuthConnection({
         {denied ? (
           <PermissionState headingLevel={4} />
         ) : entry === undefined && !pending ? (
-          <Notice
-            title="Could not load the sign-in status"
+          <LoadFailure
+            what="the sign-in status"
+            error={statusQ.error}
+            retrying={statusQ.isFetching}
+            onRetry={() => void statusQ.refetch()}
             className="mb-3"
-            action={
-              <Button onClick={() => void statusQ.refetch()}>Retry</Button>
-            }
           />
         ) : null}
         {account.failed ? (
-          <Notice
-            title="Could not load account details"
+          <LoadFailure
+            what="account details"
+            error={account.error}
+            onRetry={account.retry}
             className="mb-3"
-            action={<Button onClick={account.retry}>Retry</Button>}
           />
         ) : null}
         <DetailFacts className="pb-4 empty:hidden">
@@ -326,7 +329,10 @@ export function OAuthConnection({
   );
 }
 
-function promoCredits(org: OrganizationMetadataInner): ReactNode {
+function promoCredits(
+  org: OrganizationMetadataInner,
+  numbers: Numbers,
+): ReactNode {
   const amount = org.overage_credit_amount_minor_units;
   const granted = org.overage_credit_granted === true;
   if (
@@ -345,8 +351,8 @@ function promoCredits(org: OrganizationMetadataInner): ReactNode {
   const currency = org.overage_credit_currency ?? 'USD';
   const text =
     currency === 'USD'
-      ? formatMinorUnits(amount)
-      : `${(amount / 100).toFixed(2)} ${currency}`;
+      ? formatMinorUnits(amount, numbers)
+      : `${numbers.decimal(amount / 100, 2)} ${currency}`;
   return `${text}, ${state.toLowerCase()}`;
 }
 
@@ -354,6 +360,7 @@ type AccountFact = [label: string, value: ReactNode, note?: ReactNode];
 
 /** What its provider reports of the account, beyond the page header. */
 function useAccount(upstream: Upstream) {
+  const numbers = useNumbers();
   const can = useOrdinaryPermission();
   const provider = providerOf(upstream.kind);
   const metadataQ = useUpstreamSubscriptionMetadata(upstream.id);
@@ -400,7 +407,7 @@ function useAccount(upstream: Upstream) {
         <>Ends {at(org.claude_code_trial_ends_at)}</>
       ) : null,
     ],
-    ['Promo credits', org ? promoCredits(org) : null],
+    ['Promo credits', org ? promoCredits(org, numbers) : null],
   ];
   const shown = facts.filter(([, value]) => value != null && value !== '');
   if (
@@ -417,6 +424,7 @@ function useAccount(upstream: Upstream) {
     denied,
     pending,
     failed: data === undefined && !denied && !pending,
+    error: metadataQ.error,
     retry: () => void metadataQ.refetch(),
     facts: denied ? [] : shown,
   };
@@ -441,7 +449,7 @@ function RefreshAccount({
   return (
     <IconButton
       label="Refresh account details"
-      disabled={refresh.isPending}
+      loading={refresh.isPending}
       onClick={() =>
         refresh.mutate(upstream.id, {
           onSuccess: () => toast.success('Account details refreshed'),
@@ -464,12 +472,7 @@ function RefreshAccount({
         })
       }
     >
-      <RefreshCw
-        strokeWidth={1.75}
-        className={cx(
-          refresh.isPending && 'animate-spin motion-reduce:animate-none',
-        )}
-      />
+      <RefreshCw strokeWidth={1.75} />
     </IconButton>
   );
 }

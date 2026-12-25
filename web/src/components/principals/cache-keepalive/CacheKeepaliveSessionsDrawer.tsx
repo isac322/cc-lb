@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { ChevronRight } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   CacheKeepaliveGroup,
   CacheKeepaliveHorizon,
@@ -13,20 +13,23 @@ import {
   qk,
   useCacheKeepaliveSessions,
 } from '../../../lib/queries';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
 import { useRowNavigation } from '../../kit/useRowNavigation';
 import { HelpIcon } from '../../ui/HelpIcon';
+import { LoadFailure } from '../../ui/LoadFailure';
 import {
   Button,
   cx,
   Drawer,
   EmptyState,
-  Notice,
   SegmentedControl,
   type SegmentedOption,
   Skeleton,
   StatusBadge,
 } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
+import { plural } from '../page/model';
+import { useHeldOrder } from '../useHeldOrder';
 import { mergeLiveSessions } from './liveMergeSessions';
 import { fmtUsdPlain, fmtUsdSigned, savedDetail, savedHeadline } from './money';
 import { BackToSessions, SessionDetailPane } from './SessionDetailPane';
@@ -48,8 +51,8 @@ const HORIZON_OPTIONS: SegmentedOption<CacheKeepaliveHorizon>[] = [
   { value: 'all', label: 'All' },
 ];
 
-const count = (value: number, one: string, many: string) =>
-  `${value.toLocaleString('en-US')} ${value === 1 ? one : many}`;
+const groupKey = (group: CacheKeepaliveGroup) => group.key;
+const rowId = (row: CacheKeepaliveRow) => row.id;
 
 function threadId(id: string): string {
   const threadIdx = id.indexOf('thread:');
@@ -122,6 +125,7 @@ function SessionRow({
   selected: boolean;
   onSelect: () => void;
 }) {
+  const numbers = useNumbers();
   const state = sessionStateDisplay(row.state);
   return (
     <button
@@ -140,7 +144,7 @@ function SessionRow({
         {label}
       </span>
       <span className="text-right text-body font-medium text-text">
-        {fmtUsdSigned(row.net_pnl)}
+        {fmtUsdSigned(row.net_pnl, numbers)}
       </span>
       <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-body-sm text-text-muted">
         <StatusBadge
@@ -148,10 +152,10 @@ function SessionRow({
           label={state.label}
         />
         <span>
-          {count(
+          {plural(
+            numbers,
             row.retained_renewals ?? row.attempts ?? 0,
             'renewal',
-            'renewals',
           )}
         </span>
       </span>
@@ -171,6 +175,7 @@ function GroupHeading({
   collapsed: boolean;
   onToggle: () => void;
 }) {
+  const numbers = useNumbers();
   return (
     <button
       type="button"
@@ -198,36 +203,33 @@ function GroupHeading({
         ) : (
           group.label
         )}
-        , {count(group.sessions, 'session', 'sessions')}
+        , {plural(numbers, group.sessions, 'session')}
       </span>
-      <span>{fmtUsdSigned(group.net_pnl)}</span>
+      <span>{fmtUsdSigned(group.net_pnl, numbers)}</span>
     </button>
   );
 }
 
 function DeletedSessions({ summary }: { summary: CacheKeepaliveSummary }) {
+  const numbers = useNumbers();
   return (
     <div
       className="mt-2 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 border-t border-subtle px-2.5 pt-3 text-body-sm text-text-muted tabular-nums"
       data-testid="cache-keepalive-deleted-sessions"
     >
       <span className="flex items-center gap-1.5 text-text">
-        {count(
-          summary.unlisted_sessions,
-          'deleted session',
-          'deleted sessions',
-        )}
+        {plural(numbers, summary.unlisted_sessions, 'deleted session')}
         <HelpIcon
           label="Deleted sessions help"
           text="Their records are gone, but the totals still count them."
         />
       </span>
       <span className="text-right text-text">
-        {fmtUsdSigned(summary.unlisted_net)}
+        {fmtUsdSigned(summary.unlisted_net, numbers)}
       </span>
       <span className="col-span-2">
-        {count(summary.unlisted_renewals, 'renewal', 'renewals')},{' '}
-        {fmtUsdPlain(summary.unlisted_spent)} spent
+        {plural(numbers, summary.unlisted_renewals, 'renewal')},{' '}
+        {fmtUsdPlain(summary.unlisted_spent, numbers)} spent
       </span>
     </div>
   );
@@ -313,6 +315,7 @@ export function CacheKeepaliveSessionsDrawer({
   principal,
   range = '24h',
 }: Props) {
+  const numbers = useNumbers();
   const queryClient = useQueryClient();
   const labelsByPrincipal = useRef(new Map<string, Map<string, string>>());
   const [collapsedTriggers, setCollapsedTriggers] = useState<
@@ -345,29 +348,34 @@ export function CacheKeepaliveSessionsDrawer({
     open,
   );
 
-  const groups = query.data?.pages[0]?.groups ?? [];
-  const loadedRows = useMemo(
+  // New activity puts a session on top, but never while someone is in the list.
+  const [reading, setReading] = useState({ pointer: false, focus: false });
+  const hold = reading.pointer || reading.focus;
+  const groups = useHeldOrder(
+    query.data?.pages[0]?.groups ?? [],
+    groupKey,
+    hold,
+  );
+  const latestRows = useMemo(
     () =>
       mergeLiveSessions(
         query.data?.pages.flatMap((page) => page.rows ?? []) ?? [],
       ),
     [query.data],
   );
+  const loadedRows = useHeldOrder(latestRows, rowId, hold);
   let assignedLabels = labelsByPrincipal.current.get(principal.id);
   if (!assignedLabels) {
     assignedLabels = new Map();
     labelsByPrincipal.current.set(principal.id, assignedLabels);
   }
-  const labels = sessionLabels(loadedRows, assignedLabels);
-  const loadedRowsByGroup = useMemo(() => {
-    const byGroup = new Map<string, CacheKeepaliveRow[]>();
-    for (const row of loadedRows) {
-      const rows = byGroup.get(row.group_key) ?? [];
-      rows.push(row);
-      byGroup.set(row.group_key, rows);
-    }
-    return byGroup;
-  }, [loadedRows]);
+  const labels = sessionLabels(latestRows, assignedLabels);
+  const loadedRowsByGroup = new Map<string, CacheKeepaliveRow[]>();
+  for (const row of loadedRows) {
+    const rows = loadedRowsByGroup.get(row.group_key) ?? [];
+    rows.push(row);
+    loadedRowsByGroup.set(row.group_key, rows);
+  }
 
   const pagesComplete =
     !query.isLoading && !query.hasNextPage && !query.isFetchingNextPage;
@@ -389,8 +397,14 @@ export function CacheKeepaliveSessionsDrawer({
   }, [horizon, open, principal.id, query.data, queryClient]);
 
   const listRef = useRef<HTMLDivElement>(null);
-  const titleRef = useRef<HTMLHeadingElement>(null);
   const hasSelection = selectedSessionId !== null;
+  // Without a choice the first session shows, and stays when others pass it.
+  const [firstId, setFirstId] = useState<string | null>(null);
+  const first =
+    loadedRows.find((row) => row.id === firstId)?.id ??
+    loadedRows[0]?.id ??
+    null;
+  if (first !== firstId) setFirstId(first);
   // A selected row can sit on a page that is not loaded. Only claim it left
   // the list once every page is loaded and it is still absent.
   const selectionGone =
@@ -401,7 +415,7 @@ export function CacheKeepaliveSessionsDrawer({
     ? selectionGone
       ? null
       : selectedSessionId
-    : (loadedRows[0]?.id ?? null);
+    : first;
   const shownRow = loadedRows.find((row) => row.id === shownSessionId);
   const rowFingerprint = shownRow
     ? JSON.stringify([
@@ -421,12 +435,15 @@ export function CacheKeepaliveSessionsDrawer({
   const failed = query.isError && !query.data;
   const totalSessions = groups.reduce((sum, group) => sum + group.sessions, 0);
 
-  // On narrow screens the detail replaces the list, so focus follows it.
-  const select = (id: string) => {
-    setSelectedSessionId(id);
-    requestAnimationFrame(() => {
-      if (listRef.current?.offsetParent === null) titleRef.current?.focus();
-    });
+  // On narrow screens the detail replaces the list.
+  const [detailAlone, setDetailAlone] = useState(false);
+  useLayoutEffect(() => {
+    setDetailAlone(hasSelection && listRef.current?.offsetParent === null);
+  }, [hasSelection]);
+  const close = () => {
+    setSelectedSessionId(null);
+    setReading({ pointer: false, focus: false });
+    onOpenChange(false);
   };
   const back = () => {
     const id = selectedSessionId;
@@ -440,27 +457,29 @@ export function CacheKeepaliveSessionsDrawer({
       (row ?? rows?.[0])?.focus();
     });
   };
+  // Back leaves the session first, then the drawer.
+  useOverlayHistory(open && detailAlone, back);
+  useOverlayHistory(open, close);
   const toggleGroup = (key: string, collapsed: boolean) =>
     setCollapsedTriggers((current) => ({ ...current, [key]: collapsed }));
   const navigation = useRowNavigation({
-    onActivate: (rowId) => {
+    onActivate: (navRow) => {
       const [kind, key] = [
-        rowId.slice(0, rowId.indexOf(':')),
-        rowId.slice(rowId.indexOf(':') + 1),
+        navRow.slice(0, navRow.indexOf(':')),
+        navRow.slice(navRow.indexOf(':') + 1),
       ];
-      if (kind === 'session') select(key);
+      if (kind === 'session') setSelectedSessionId(key);
       else toggleGroup(key, !(collapsedTriggers[key] ?? false));
     },
-    onExpand: (rowId, expanded) =>
-      toggleGroup(rowId.slice(rowId.indexOf(':') + 1), !expanded),
+    onExpand: (navRow, expanded) =>
+      toggleGroup(navRow.slice(navRow.indexOf(':') + 1), !expanded),
   });
 
   return (
     <Drawer
       open={open}
       onOpenChange={(next) => {
-        if (!next) setSelectedSessionId(null);
-        onOpenChange(next);
+        if (!next) close();
       }}
       title="Cache keepalive sessions"
       description={
@@ -483,14 +502,12 @@ export function CacheKeepaliveSessionsDrawer({
         </div>
         {query.isError && query.data ? (
           <div className="shrink-0 px-4 pt-3">
-            <Notice
-              tone="danger"
-              variant="banner"
-              title="Refresh failed."
-              action={<Button onClick={() => query.refetch()}>Retry</Button>}
-            >
-              Last sessions read.
-            </Notice>
+            <LoadFailure
+              stale
+              what="the sessions"
+              error={query.error}
+              onRetry={query.refetch}
+            />
           </div>
         ) : null}
         <div
@@ -502,17 +519,11 @@ export function CacheKeepaliveSessionsDrawer({
             <SessionListSkeleton />
           ) : failed ? (
             <div className="p-4">
-              <Notice
-                tone="danger"
-                title="Could not load the sessions"
-                action={
-                  <Button onClick={() => query.refetch()}>
-                    Retry sessions
-                  </Button>
-                }
-              >
-                {query.error?.message}
-              </Notice>
+              <LoadFailure
+                what="the sessions"
+                error={query.error}
+                onRetry={query.refetch}
+              />
             </div>
           ) : !hasContent ? (
             <div className="px-4">
@@ -528,6 +539,14 @@ export function CacheKeepaliveSessionsDrawer({
             <div className="md:grid md:h-full md:grid-cols-[18rem_minmax(0,1fr)] md:divide-x md:divide-subtle lg:grid-cols-[20rem_minmax(0,1fr)]">
               <div
                 ref={listRef}
+                onPointerEnter={() =>
+                  setReading((now) => ({ ...now, pointer: true }))
+                }
+                onPointerLeave={() =>
+                  setReading((now) => ({ ...now, pointer: false }))
+                }
+                onFocus={() => setReading((now) => ({ ...now, focus: true }))}
+                onBlur={() => setReading((now) => ({ ...now, focus: false }))}
                 className={cx(
                   'min-h-0 px-2 py-3 md:h-full md:overflow-y-auto',
                   hasSelection && 'max-md:hidden',
@@ -556,7 +575,7 @@ export function CacheKeepaliveSessionsDrawer({
                                   row={row}
                                   label={labels.get(row.id) ?? threadId(row.id)}
                                   selected={row.id === shownSessionId}
-                                  onSelect={() => select(row.id)}
+                                  onSelect={() => setSelectedSessionId(row.id)}
                                 />
                               ),
                             )}
@@ -573,7 +592,7 @@ export function CacheKeepaliveSessionsDrawer({
                     className="px-2.5 py-3 text-body-sm text-text-muted"
                     data-testid="cache-keepalive-loading-sessions"
                   >
-                    Loading more, {loadedRows.length} so far
+                    Loading more, {numbers.exact(loadedRows.length)} so far
                   </p>
                 ) : query.hasNextPage ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-3">
@@ -581,7 +600,8 @@ export function CacheKeepaliveSessionsDrawer({
                       className="text-body-sm text-text-muted"
                       data-testid="cache-keepalive-session-count"
                     >
-                      {loadedRows.length} of {totalSessions} sessions shown
+                      {numbers.exact(loadedRows.length)} of{' '}
+                      {numbers.exact(totalSessions)} sessions shown
                     </p>
                     <Button onClick={() => void query.fetchNextPage()}>
                       Load more sessions
@@ -614,7 +634,7 @@ export function CacheKeepaliveSessionsDrawer({
                     horizon={horizon}
                     rowFingerprint={rowFingerprint}
                     onClose={back}
-                    titleRef={titleRef}
+                    takeFocus={detailAlone}
                   />
                 ) : null}
               </div>

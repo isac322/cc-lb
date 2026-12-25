@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { Input } from '@ui-sdk/react/input';
-import { useId, useRef } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import type { UserAuthMode } from '../federation/setupGenerators';
 import { HelpIcon } from '../ui/HelpIcon';
 import {
@@ -54,70 +54,83 @@ function TextField({
   error = null,
   type = 'text',
   placeholder,
-  readOnly = false,
+  action,
   onChange,
   onCommit,
 }: {
   label: string;
   labelHelp?: string;
   value: string;
-  /** Set when the value can be wrong; names the error. */
-  field?: ConnectField;
+  /** Names the error. */
+  field: ConnectField;
   error?: string | null;
   type?: 'text' | 'url';
   placeholder?: string;
-  readOnly?: boolean;
-  onChange?: (value: string) => void;
-  onCommit?: () => void;
+  /** Stands in the row of the field, so that nothing below moves. */
+  action?: ReactNode;
+  onChange: (value: string) => void;
+  onCommit: () => void;
 }) {
   const typing = useRef(false);
   const before = useRef(value);
-  const fallbackId = useId();
-  const errorId = field ? fieldErrorId(field) : fallbackId;
+  // Escape goes back to what was last taken over, not to what is being typed.
+  useEffect(() => {
+    if (!typing.current) before.current = value;
+  }, [value]);
+  const errorId = fieldErrorId(field);
   const commit = () => {
-    typing.current = false;
-    onCommit?.();
+    // A wrong value was not taken over, so Escape can still undo it.
+    if (!error) {
+      typing.current = false;
+      before.current = value;
+    }
+    onCommit();
   };
+  const input = (
+    <Input
+      type={type}
+      value={value}
+      placeholder={placeholder}
+      spellCheck={false}
+      autoCapitalize="off"
+      autoComplete="off"
+      aria-invalid={error ? true : undefined}
+      aria-describedby={error ? errorId : undefined}
+      className={cx(INPUT_CLASS, 'min-w-0 flex-1 font-mono text-[0.78125rem]')}
+      onBlur={commit}
+      onChange={(event) => {
+        typing.current = true;
+        onChange(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          commit();
+        } else if (event.key === 'Escape' && typing.current) {
+          event.preventDefault();
+          event.stopPropagation();
+          typing.current = false;
+          onChange(before.current);
+        }
+      }}
+    />
+  );
   return (
-    <Field
-      label={label}
-      labelHelp={labelHelp}
-      error={error ?? undefined}
-      errorId={errorId}
-    >
-      <Input
-        type={type}
-        value={value}
-        readOnly={readOnly}
-        placeholder={placeholder}
-        spellCheck={false}
-        autoCapitalize="off"
-        autoComplete="off"
-        aria-invalid={error ? true : undefined}
-        aria-describedby={error ? errorId : undefined}
-        className={cx(INPUT_CLASS, 'font-mono text-[0.78125rem]')}
-        onFocus={() => {
-          before.current = value;
-        }}
-        onBlur={commit}
-        onChange={(event) => {
-          typing.current = true;
-          onChange?.(event.target.value);
-        }}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
-          if (event.key === 'Enter') {
-            event.preventDefault();
-            commit();
-          } else if (event.key === 'Escape' && typing.current) {
-            event.preventDefault();
-            event.stopPropagation();
-            typing.current = false;
-            onChange?.(before.current);
-          }
-        }}
-      />
-    </Field>
+    // One line of error fits the gap below the field.
+    <div className={cx('min-w-0', error && '-mb-5')}>
+      <Field
+        label={label}
+        labelHelp={labelHelp}
+        error={error ?? undefined}
+        errorId={errorId}
+      >
+        <div className="flex items-center gap-1">
+          {input}
+          {action}
+        </div>
+      </Field>
+    </div>
   );
 }
 
@@ -152,11 +165,12 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
         />
       </Field>
       {setup.authMode === 'proxy_header' ? (
-        <TextField
-          label="Proxy header"
-          value={setup.issuer?.proxy_header?.trim() ?? ''}
-          readOnly
-        />
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <span className="text-label text-text-muted">Proxy header</span>
+          <span className="wrap-anywhere py-1.5 font-mono text-data text-text">
+            {setup.issuer?.proxy_header?.trim()}
+          </span>
+        </div>
       ) : (
         <>
           <Field
@@ -230,12 +244,13 @@ function FederationFields({ setup }: { setup: ConnectSetup }) {
 
 /** Everything that changes the generated text, except the tool. */
 export function SignInFields({ setup }: { setup: ConnectSetup }) {
+  const originRef = useRef<HTMLDivElement>(null);
   const federated = !setup.undecided && setup.authKind === 'federation';
   const configured =
     federated && !setup.loading && setup.problem !== 'federation-missing';
   return (
     <div className="@container min-w-0">
-      <div className="grid grid-cols-1 items-start gap-x-4 gap-y-4 @xl:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-x-4 gap-y-6 @xl:grid-cols-2">
         <Field
           label="Authentication method"
           labelHelp="Both federated JWTs and static proxy keys work across Anthropic, OpenAI, Gemini, xAI, and Muse."
@@ -255,7 +270,8 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
           />
         </Field>
         <div
-          className="flex min-w-0 flex-col items-stretch gap-1"
+          ref={originRef}
+          className="min-w-0"
           data-testid="connect-proxy-origin-inline"
         >
           <TextField
@@ -268,16 +284,21 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
             error={setup.errors.origin}
             onChange={setup.setOrigin}
             onCommit={() => setup.commit('origin')}
+            action={
+              setup.origin !== setup.defaultOrigin ? (
+                <Button
+                  variant="ghost"
+                  // The button goes away, so the focus moves to its field.
+                  onClick={() => {
+                    setup.resetOrigin();
+                    originRef.current?.querySelector('input')?.focus();
+                  }}
+                >
+                  Reset
+                </Button>
+              ) : null
+            }
           />
-          {setup.origin !== setup.defaultOrigin ? (
-            <Button
-              variant="ghost"
-              className="-ml-3 self-start"
-              onClick={setup.resetOrigin}
-            >
-              Reset
-            </Button>
-          ) : null}
         </div>
         {configured && setup.issuers.length > 0 ? (
           <FederationFields setup={setup} />

@@ -1,10 +1,17 @@
 import { Upload } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { ApiError } from '../../lib/api';
-import { usePluginRegistry, useUploadWasm } from '../../lib/queries';
+import { ApiError, isPermissionDenied } from '../../lib/api';
+import { serverSentence } from '../../lib/errors';
+import {
+  type PluginEntry,
+  usePluginRegistry,
+  useUploadWasm,
+} from '../../lib/queries';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
 import { FileInput } from '../ui/NativeControls';
 import { Button, cx, Modal, Notice, Spinner } from '../ui/primitives';
+import { readWasmFile, type WasmFileInfo } from './wasmFile';
 
 interface ReplacementConfirmationBody {
   error: 'replacement_confirmation_required';
@@ -32,31 +39,59 @@ function isReplacementConfirmationBody(
   );
 }
 
+/** The plugin a file would replace, as it was when the user was asked. */
+interface Replacement {
+  file: File;
+  id: string;
+  name: string;
+  revision: number;
+  current: { version?: string | null; sha256: string };
+  incoming: { version?: string | null; sha256?: string };
+}
+
+function replacementOf(
+  file: File,
+  info: WasmFileInfo,
+  entry: PluginEntry,
+): Replacement {
+  return {
+    file,
+    id: entry.id,
+    name: entry.name,
+    revision: entry.revision,
+    current: { version: entry.version, sha256: entry.sha256_hex },
+    incoming: { version: info.version },
+  };
+}
+
 function VersionRow({
   label,
   version,
   sha256,
 }: {
   label: string;
-  version: string | null | undefined;
-  sha256: string;
+  version?: string | null;
+  sha256?: string;
 }) {
   return (
     <div className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 border-b border-row py-2.5">
       <dt className="text-text-muted">{label}</dt>
       <dd className="min-w-0 text-text">
         {version ? `Version ${version}` : 'No version'}
-        <code className="ml-2 font-mono text-data text-text-faint">
-          {sha256.slice(0, 12)}
-        </code>
+        {sha256 ? (
+          <code className="ml-2 font-mono text-data text-text-faint">
+            {sha256.slice(0, 12)}
+          </code>
+        ) : null}
       </dd>
     </div>
   );
 }
 
 /**
- * Adds a `.wasm` plugin. A file with the name of a plugin that is already in
- * the library asks in the same dialog before it replaces that plugin.
+ * Adds a `.wasm` plugin. A file with the name of a plugin that is in use asks
+ * in the same dialog before it replaces that plugin. The server asks only when
+ * the version is not newer, so the page reads the name from the file itself.
  */
 export function PluginUploadDialog({
   open,
@@ -70,92 +105,199 @@ export function PluginUploadDialog({
   const upload = useUploadWasm();
   const registry = usePluginRegistry();
   const fileRef = useRef<HTMLInputElement>(null);
+  const chooseRef = useRef<HTMLButtonElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [replacement, setReplacement] = useState<{
-    file: File;
-    body: ReplacementConfirmationBody;
-  } | null>(null);
-  const uploading = upload.isPending;
+  const [replacement, setReplacement] = useState<Replacement | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const running = useRef(false);
   const uses =
-    registry.data?.entries.find(
-      (plugin) => plugin.id === replacement?.body.replace_registry_id,
-    )?.refcount ?? 0;
+    registry.data?.entries.find((plugin) => plugin.id === replacement?.id)
+      ?.refcount ?? 0;
 
   const reset = () => {
     setError(null);
     setReplacement(null);
     setDragging(false);
   };
-
-  const send = (file: File, confirmed?: ReplacementConfirmationBody) => {
-    if (uploading) return;
-    setError(null);
-    upload.mutate(
-      confirmed
-        ? {
-            file,
-            confirmReplacement: true,
-            replaceRegistryId: confirmed.replace_registry_id,
-            expectedRevision: confirmed.expected_revision,
-          }
-        : { file },
-      {
-        onSuccess: (saved) => {
-          toast.success(
-            confirmed
-              ? `Replaced ${confirmed.name}`
-              : saved.idempotent
-                ? `${saved.original_filename} is already in the library`
-                : `Uploaded ${saved.original_filename}`,
-          );
-          reset();
-          onUploaded(saved.id);
-        },
-        onError: (cause) => {
-          if (
-            cause instanceof ApiError &&
-            isReplacementConfirmationBody(cause.body)
-          ) {
-            setReplacement({ file, body: cause.body });
-            return;
-          }
-          setError(cause instanceof Error ? cause.message : String(cause));
-        },
-      },
-    );
+  const close = () => {
+    reset();
+    onOpenChange(false);
   };
+
+  useOverlayHistory(open, () => {
+    if (!uploading) close();
+  });
+
+  const library = async (): Promise<readonly PluginEntry[]> => {
+    const { data, error: failure } = await registry.refetch();
+    // Who may upload but not read learns of a replacement only afterwards.
+    if (isPermissionDenied(failure)) return [];
+    if (failure || !data) throw new Error('The library could not be checked.');
+    return data.entries;
+  };
+
+  const run = async (file: File, confirmed: Replacement | null) => {
+    const info = readWasmFile(new Uint8Array(await file.arrayBuffer()));
+    if (!info) {
+      setError('This is not a WebAssembly file.');
+      return;
+    }
+    if (!confirmed && info.name) {
+      const entry = (await library()).find(({ name }) => name === info.name);
+      // With equal versions the server knows whether the file is the same.
+      if (entry?.refcount && entry.version !== info.version) {
+        setReplacement(replacementOf(file, info, entry));
+        return;
+      }
+    }
+    try {
+      const saved = await upload.mutateAsync(
+        confirmed
+          ? {
+              file,
+              confirmReplacement: true,
+              replaceRegistryId: confirmed.id,
+              expectedRevision: confirmed.revision,
+            }
+          : { file },
+      );
+      toast.success(
+        saved.action === 'replaced'
+          ? `${confirmed?.name ?? info.name ?? saved.original_filename} replaced`
+          : saved.idempotent
+            ? `${saved.original_filename} is already in the library`
+            : `${saved.original_filename} uploaded`,
+      );
+      reset();
+      onUploaded(saved.id);
+    } catch (cause) {
+      if (
+        cause instanceof ApiError &&
+        isReplacementConfirmationBody(cause.body)
+      ) {
+        const { body } = cause;
+        setReplacement({
+          file,
+          id: body.replace_registry_id,
+          name: body.name,
+          revision: body.expected_revision,
+          current: {
+            version: body.current_version,
+            sha256: body.current_sha256_hex,
+          },
+          incoming: {
+            version: body.incoming_version,
+            sha256: body.incoming_sha256_hex,
+          },
+        });
+        return;
+      }
+      if (confirmed && cause instanceof ApiError && cause.status === 409) {
+        const entry = (await library()).find(({ id }) => id === confirmed.id);
+        setReplacement(entry ? replacementOf(file, info, entry) : null);
+        setError('It was changed elsewhere meanwhile. Try again.');
+        return;
+      }
+      throw cause;
+    }
+  };
+
+  const send = async (file: File, confirmed: Replacement | null = null) => {
+    if (running.current) return;
+    running.current = true;
+    setUploading(true);
+    setError(null);
+    try {
+      await run(file, confirmed);
+    } catch (cause) {
+      setError(serverSentence(cause) ?? 'cc-lb did not accept the file.');
+    } finally {
+      running.current = false;
+      setUploading(false);
+    }
+  };
+
+  // The control that was pressed goes away with its step.
+  const asked = replacement !== null;
+  const wasAsked = useRef(asked);
+  useEffect(() => {
+    if (wasAsked.current === asked) return;
+    wasAsked.current = asked;
+    (asked ? backRef : chooseRef).current?.focus();
+  }, [asked]);
+
+  // The whole window takes the file: beside the dialog the browser would open
+  // it as a page.
+  const onDropped = useRef<(file: File) => void>(() => {});
+  onDropped.current = (file) => {
+    if (!asked) void send(file);
+  };
+  useEffect(() => {
+    if (!open) return;
+    const over = (event: DragEvent) => {
+      event.preventDefault();
+      setDragging(true);
+    };
+    const leave = (event: DragEvent) => {
+      if (event.relatedTarget === null) setDragging(false);
+    };
+    const drop = (event: DragEvent) => {
+      event.preventDefault();
+      setDragging(false);
+      const file = event.dataTransfer?.files[0];
+      if (file) onDropped.current(file);
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+    };
+  }, [open]);
 
   return (
     <Modal
       open={open}
       onOpenChange={(next) => {
-        if (!next) reset();
-        onOpenChange(next);
+        if (next) onOpenChange(true);
+        else close();
       }}
       preventDismiss={uploading}
       size="md"
-      title={
-        replacement ? `Replace ${replacement.body.name}?` : 'Upload plugin'
-      }
+      title={replacement ? `Replace ${replacement.name}?` : 'Upload plugin'}
       description={
         replacement ? undefined : 'Nothing uses it until you add it.'
       }
       footer={
         replacement ? (
           <>
-            <Button disabled={uploading} onClick={() => setReplacement(null)}>
+            <Button
+              ref={backRef}
+              disabled={uploading}
+              onClick={() => {
+                setError(null);
+                setReplacement(null);
+              }}
+            >
               Back
             </Button>
             <Button
               variant="primary"
               loading={uploading}
-              onClick={() => send(replacement.file, replacement.body)}
+              onClick={() => void send(replacement.file, replacement)}
             >
-              Replace {replacement.body.name}
+              Replace {replacement.name}
             </Button>
           </>
-        ) : undefined
+        ) : (
+          <Button disabled={uploading} onClick={close}>
+            Cancel
+          </Button>
+        )
       }
     >
       <div className="flex flex-col gap-4">
@@ -167,23 +309,15 @@ export function PluginUploadDialog({
                 : 'The name is taken. Nothing uses it yet.'}
             </p>
             <dl className="border-t border-row text-body">
-              <VersionRow
-                label="In use now"
-                version={replacement.body.current_version}
-                sha256={replacement.body.current_sha256_hex}
-              />
-              <VersionRow
-                label="Your file"
-                version={replacement.body.incoming_version}
-                sha256={replacement.body.incoming_sha256_hex}
-              />
+              <VersionRow label="In use now" {...replacement.current} />
+              <VersionRow label="Your file" {...replacement.incoming} />
             </dl>
           </>
         ) : (
           <>
             <button
+              ref={chooseRef}
               type="button"
-              aria-label={uploading ? 'Uploading plugin' : 'Choose .wasm file'}
               aria-disabled={uploading || undefined}
               aria-busy={uploading || undefined}
               className={cx(
@@ -194,17 +328,6 @@ export function PluginUploadDialog({
               )}
               onClick={() => {
                 if (!uploading) fileRef.current?.click();
-              }}
-              onDragOver={(event) => {
-                event.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(event) => {
-                event.preventDefault();
-                setDragging(false);
-                const file = event.dataTransfer.files[0];
-                if (file) send(file);
               }}
             >
               {uploading ? (
@@ -217,7 +340,9 @@ export function PluginUploadDialog({
                 />
               )}
               <span className="text-body font-medium text-text">
-                {uploading ? 'Uploading and checking' : 'Choose .wasm file'}
+                {uploading
+                  ? 'Uploading and checking'
+                  : 'Choose or drop a .wasm file'}
               </span>
             </button>
             <FileInput
@@ -227,13 +352,20 @@ export function PluginUploadDialog({
               className="hidden"
               disabled={uploading}
               onFile={(file) => {
-                if (file) send(file);
+                if (file) void send(file);
               }}
             />
           </>
         )}
         {error ? (
-          <Notice tone="danger" title="The plugin was not uploaded">
+          <Notice
+            tone="danger"
+            title={
+              replacement
+                ? 'The plugin was not replaced'
+                : 'The plugin was not uploaded'
+            }
+          >
             {error}
           </Notice>
         ) : null}

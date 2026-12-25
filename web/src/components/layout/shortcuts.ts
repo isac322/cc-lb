@@ -1,10 +1,24 @@
 const APPLE =
   typeof navigator !== 'undefined' &&
-  /Mac|iPhone|iPad/.test(navigator.platform);
+  /Mac|iPhone|iPad/.test(navigator.userAgent);
 
 /** `K` → `⌘K` on Apple platforms, `Ctrl K` elsewhere. */
 export function modShortcut(key: string): string {
   return APPLE ? `⌘${key}` : `Ctrl ${key}`;
+}
+
+/**
+ * Whether the pressed keys are `modShortcut(letter)` and nothing more. Other
+ * scripts put their own letter on the key, so there its place decides.
+ */
+export function isModShortcut(event: KeyboardEvent, letter: string): boolean {
+  const [mod, other] = APPLE
+    ? [event.metaKey, event.ctrlKey]
+    : [event.ctrlKey, event.metaKey];
+  if (!mod || other || event.altKey || event.shiftKey) return false;
+  return /^[a-z]$/i.test(event.key)
+    ? event.key.toUpperCase() === letter
+    : event.code === `Key${letter}`;
 }
 
 /** Moves focus to the notification list, where Undo is. */

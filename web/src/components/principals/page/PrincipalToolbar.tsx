@@ -11,7 +11,7 @@ import {
 } from './model';
 
 const POLICY_LABEL: Record<Exclude<PolicyFilter, 'all'>, string> = {
-  restricted: 'Restricted',
+  restricted: 'Restricted or capped',
   keepalive: 'Keepalive on',
   compat: 'OpenAI overrides',
 };
@@ -45,20 +45,27 @@ export function PrincipalToolbar({
   onChange: (patch: Partial<PrincipalListFilters>) => void;
 }) {
   const { status, kind, policy, sort } = filters;
-  const activeLabels = [
-    status === 'all' ? null : status === 'enabled' ? 'On' : 'Off',
-    kind === 'all' ? null : KIND_LABEL[kind],
-    policy === 'all' ? null : POLICY_LABEL[policy],
-  ].filter((label) => label !== null);
-
+  const activeFilters = [
+    status !== 'all' && {
+      label: status === 'enabled' ? 'On' : 'Off',
+      onRemove: () => onChange({ status: 'all' }),
+    },
+    kind !== 'all' && {
+      label: KIND_LABEL[kind],
+      onRemove: () => onChange({ kind: 'all' }),
+    },
+    policy !== 'all' && {
+      label: POLICY_LABEL[policy],
+      onRemove: () => onChange({ policy: 'all' }),
+    },
+  ].filter((active) => active !== false);
   return (
     <div className="flex flex-col gap-2">
       <EntityToolbar<PrincipalSort>
         entity="principal"
         query={filters.q}
         onSearch={(q) => onChange({ q })}
-        activeLabels={activeLabels}
-        onClear={() => onChange({ status: 'all', kind: 'all', policy: 'all' })}
+        activeFilters={activeFilters}
         action={action}
         sort={{
           value: sort,
@@ -101,9 +108,9 @@ export function PrincipalToolbar({
           onChange={(next) => onChange({ policy: next })}
           options={[
             { id: 'all', label: 'Any policy' },
-            { id: 'restricted', label: 'Has a restriction or cap' },
-            { id: 'keepalive', label: 'Cache keepalive on' },
-            { id: 'compat', label: 'OpenAI compatibility overrides' },
+            { id: 'restricted', label: POLICY_LABEL.restricted },
+            { id: 'keepalive', label: POLICY_LABEL.keepalive },
+            { id: 'compat', label: POLICY_LABEL.compat },
           ]}
         />
       </EntityToolbar>

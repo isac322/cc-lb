@@ -1,9 +1,12 @@
 import {
   type ComponentProps,
   type FocusEvent,
+  type KeyboardEvent,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -12,13 +15,20 @@ import {
 import { isPermissionDenied } from '../../lib/api';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import type { RequestEventsFeedState } from '../../lib/useRequestEventsFeed';
+import { scrollParentOf } from '../kit/scrollParent';
 import { LiveTailFailureBanner } from '../LiveTailFailureBanner';
+import { LoadFailure } from './LoadFailure';
 import { LogsPagination } from './LogsPagination';
-import { CONSOLE_PANE_CLASS } from './PageFrame';
+import { ConsolePane } from './PageFrame';
 import { PermissionState } from './PermissionState';
-import { Button, cx, Notice, StatusBadge } from './primitives';
+import { Button, cx, StatusBadge } from './primitives';
 import { RequestEventsTable } from './RequestEventsTable';
 import { eventIdentity } from './requestResult';
+import {
+  isBelowTop,
+  pageThroughRows,
+  scrollToFirstRow,
+} from './useConsolePane';
 
 export type RequestEventsFeedTableProps = Omit<
   ComponentProps<typeof RequestEventsTable>,
@@ -43,7 +53,12 @@ export interface RequestEventsFeedProps extends RequestEventsFeedTableProps {
    * for them and is ignored for `infinite` feeds.
    */
   readonly showPagination?: boolean;
+  /** Pages in place of the feed's own page change, e.g. through the URL. */
   readonly onPageChange?: (page: number) => void;
+  /** Names the box of the rows. */
+  readonly label?: string;
+  /** Goes to the newest rows and lets new ones in again. */
+  readonly resumeRef?: RefObject<(() => void) | null>;
   /** Told when reading starts or stops holding the rows still. */
   readonly onHeldChange?: (held: boolean) => void;
   /**
@@ -67,6 +82,10 @@ export function liveStatus(
 ): { label: string; tone: 'live' | RequestEventsFeedState['statusColor'] } {
   if (feed.tailStatus !== 'live') {
     return { label: feed.statusLabel, tone: feed.statusColor };
+  }
+  // Arrivals alone are not the list the page could not read.
+  if (feedUnread(feed, feed.filteredRows.length)) {
+    return { label: 'Not loaded', tone: 'neutral' };
   }
   return held
     ? { label: 'Paused', tone: 'neutral' }
@@ -122,16 +141,14 @@ export function FeedErrorNotice({
 }) {
   if (!feed.error || feed.loading) return null;
   return (
-    <Notice
-      tone="danger"
-      title="Could not load requests"
-      className="mb-3"
-      action={<Button onClick={feed.retry}>Retry</Button>}
-    >
-      {rowCount > 0
-        ? `Last requests read. ${feed.error.message}`
-        : feed.error.message}
-    </Notice>
+    <LoadFailure
+      className="mb-3 shrink-0"
+      what="requests"
+      error={feed.error}
+      onRetry={feed.retry}
+      retrying={feed.isFetching}
+      stale={rowCount > 0}
+    />
   );
 }
 
@@ -142,7 +159,20 @@ function timestampMs(event: RequestEventWithPhase): number {
   return event.ts_ms ?? (event.ts ?? 0) * 1000;
 }
 
-/** What was listed when the pointer or focus entered the rows. */
+/** Keys that move a reader through the rows. */
+const READING_KEYS = new Set([
+  'Tab',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+]);
+
+/** What was listed when someone began to read the rows. */
 interface Hold {
   filterKey: string;
   ids: ReadonlySet<string>;
@@ -210,12 +240,54 @@ function useHeldRows(feed: RequestEventsFeedState) {
   };
 }
 
+/** The box of an embedded feed scrolls only while all of it is on screen. */
+function useBoxScroll(ref: RefObject<HTMLElement | null>, boxed: boolean) {
+  useLayoutEffect(() => {
+    const box = ref.current;
+    if (!boxed || !box) return;
+    const update = () => {
+      const overflows = box.scrollHeight > box.clientHeight + 1;
+      const outer = scrollParentOf(box);
+      const page = outer === scrollParentOf(null);
+      const view = outer.getBoundingClientRect();
+      const shell = getComputedStyle(document.documentElement);
+      const bar = (name: string) =>
+        Number.parseFloat(shell.getPropertyValue(name)) || 0;
+      const top = page ? bar('--shell-top') : view.top;
+      const bottom = page
+        ? window.innerHeight - bar('--shell-bottom')
+        : view.bottom;
+      const rect = box.getBoundingClientRect();
+      const whole = rect.bottom <= bottom + 1 || rect.top <= top + 1;
+      // Until then the wheel and a finger move the page.
+      box.style.overflowY = whole ? '' : 'hidden';
+      box.style.scrollbarGutter = overflows ? 'stable' : '';
+      if (overflows) box.tabIndex = 0;
+      else box.removeAttribute('tabindex');
+    };
+    update();
+    window.addEventListener('scroll', update, { capture: true, passive: true });
+    window.addEventListener('resize', update);
+    const observer =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
+    observer?.observe(box);
+    if (box.firstElementChild) observer?.observe(box.firstElementChild);
+    return () => {
+      window.removeEventListener('scroll', update, { capture: true });
+      window.removeEventListener('resize', update);
+      observer?.disconnect();
+    };
+  }, [ref, boxed]);
+}
+
 export function RequestEventsFeed({
   feed,
   showLiveFailureBanner = true,
   showPagination = true,
   onPageChange,
   onHeldChange,
+  label = 'Requests',
+  resumeRef,
   boxed = false,
   fill = false,
   olderLink,
@@ -223,7 +295,7 @@ export function RequestEventsFeed({
 }: RequestEventsFeedProps) {
   const infinite = feed.mode === 'infinite';
   const growOnScroll = infinite && boxed;
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLElement | null>(null);
   const sentinelRef = useRef<HTMLTableRowElement | null>(null);
   const { rows, newCount, held, revealed, capture, captureOnce, release } =
     useHeldRows(feed);
@@ -235,15 +307,28 @@ export function RequestEventsFeed({
         : new Set([...feed.liveFlashIds, ...revealed]),
     [feed.liveFlashIds, revealed],
   );
-  const toTop = () => {
-    if (containerRef.current) containerRef.current.scrollTop = 0;
-  };
+  const toTop = useCallback(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    if (fill) scrollToFirstRow(container);
+    else container.scrollTop = 0;
+  }, [fill]);
+  /** Someone moves through the rows by keyboard. */
+  const keyedRef = useRef(false);
+  useImperativeHandle(resumeRef, () => () => {
+    keyedRef.current = false;
+    toTop();
+    release();
+  });
   // Other rows start at their beginning.
   const filterKey = JSON.stringify(feed.historyFilters);
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs for each new set of filters.
   useLayoutEffect(toTop, [filterKey]);
+  useBoxScroll(containerRef, boxed);
   const showNew = () => {
-    capture();
+    keyedRef.current = false;
+    if (containerRef.current?.matches(':hover')) capture();
+    else release();
     toTop();
     // The button goes away with the count; keep focus in the rows.
     requestAnimationFrame(() =>
@@ -252,6 +337,34 @@ export function RequestEventsFeed({
         ?.focus({ preventScroll: true }),
     );
   };
+
+  const belowTop = (container: HTMLElement) =>
+    fill ? isBelowTop(container) : container.scrollTop > 0;
+  // The rows scroll in their box, or on a console page also with the page.
+  const onScrollRef = useRef(() => {});
+  useLayoutEffect(() => {
+    onScrollRef.current = () => {
+      const container = containerRef.current;
+      if (!container || !(boxed || fill)) return;
+      if (belowTop(container)) captureOnce();
+      else if (!keyedRef.current && !container.matches(':hover')) release();
+    };
+  });
+  useEffect(() => {
+    const onScroll = (event: Event) => {
+      const container = containerRef.current;
+      if (event.target === container || event.target === document) {
+        onScrollRef.current();
+      }
+    };
+    document.addEventListener('scroll', onScroll, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true });
+    };
+  }, []);
 
   const { hasMore, loadingNext, loadMore } = feed;
   const visibleRowCount = rows.length;
@@ -298,47 +411,62 @@ export function RequestEventsFeed({
     return <PermissionState headingLevel={tableProps.emptyHeadingLevel ?? 3} />;
   }
 
-  const isReading = () => {
-    const container = containerRef.current;
-    return (
-      container !== null &&
-      (container.scrollTop > 0 ||
-        container.matches(':hover') ||
-        container.contains(document.activeElement))
-    );
-  };
-  const releaseUnlessReading = () => {
-    if (!isReading()) release();
+  // Focus alone does not hold the rows: closing a detail and `N new` put it on
+  // a row that nobody reads yet.
+  const onKeyUp = (event: KeyboardEvent) => {
+    if (!READING_KEYS.has(event.key)) return;
+    keyedRef.current = true;
+    captureOnce();
   };
   const onPointerLeave = () => {
+    keyedRef.current = false;
     const container = containerRef.current;
-    // The pointer is still "over" while its leave event runs.
-    if (
-      container?.scrollTop === 0 &&
-      !container.contains(document.activeElement)
-    ) {
-      release();
-    }
+    if (container && !belowTop(container)) release();
   };
   const onBlur = ({ currentTarget, relatedTarget }: FocusEvent) => {
+    if (currentTarget.contains(relatedTarget)) return;
+    keyedRef.current = false;
     if (
-      !currentTarget.contains(relatedTarget) &&
-      currentTarget.scrollTop === 0 &&
+      !belowTop(currentTarget as HTMLElement) &&
       !currentTarget.matches(':hover')
     ) {
       release();
     }
   };
-  const onScroll = () => {
-    if ((containerRef.current?.scrollTop ?? 0) > 0) captureOnce();
-    else releaseUnlessReading();
+  const content = feedUnread(feed, rows.length) ? null : (
+    <RequestEventsTable
+      {...tableProps}
+      events={rows}
+      loading={feed.loading}
+      liveFlashIds={flashIds}
+      held={{ count: newCount, onShow: showNew }}
+      sentinelRef={growOnScroll ? sentinelRef : undefined}
+      loadingMore={growOnScroll && loadingNext}
+      hasMore={growOnScroll && hasMore}
+      endNote={feed.capped ? olderLink : undefined}
+      searchedToMs={feed.searchedToMs}
+      searchingOlder={feed.searchingOlder}
+      onSearchOlder={() => void feed.searchOlder()}
+    />
+  );
+  const reading = {
+    onPointerMove: captureOnce,
+    onPointerLeave,
+    onKeyUp,
+    onBlur,
+  };
+  const goToPage = (page: number) => {
+    toTop();
+    if (onPageChange) onPageChange(page);
+    else if (page > feed.page) void feed.nextPage();
+    else feed.previousPage();
   };
 
   return (
     <div
       className={cx(
         'flex min-w-0 flex-col',
-        fill && 'tall:min-h-0 tall:flex-1',
+        fill && 'in-data-panes:min-h-0 in-data-panes:flex-1',
       )}
     >
       {showLiveFailureBanner && feed.liveEnabled && (
@@ -350,39 +478,26 @@ export function RequestEventsFeed({
         />
       )}
       <FeedErrorNotice feed={feed} rowCount={rows.length} />
-      <div
-        ref={containerRef}
-        // The side room keeps the mark of a selected row inside the box.
-        className={
-          boxed
-            ? '-mx-3 max-h-[min(30rem,60vh)] overflow-y-auto px-3 [--shell-bottom:0px] [--shell-top:0px]'
-            : fill
-              ? CONSOLE_PANE_CLASS
+      {fill ? (
+        <ConsolePane label={label} ref={containerRef} {...reading}>
+          {content}
+        </ConsolePane>
+      ) : (
+        <section
+          ref={containerRef}
+          aria-label={label}
+          onKeyDown={pageThroughRows}
+          className={
+            // The side room keeps the mark of a selected row inside the box.
+            boxed
+              ? '-mx-3 max-h-[min(30rem,60vh)] overflow-y-auto rounded-xs px-3 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent [--shell-bottom:0px] [--shell-top:0px]'
               : undefined
-        }
-        onScroll={boxed || fill ? onScroll : undefined}
-        onPointerMove={captureOnce}
-        onPointerLeave={onPointerLeave}
-        onFocus={captureOnce}
-        onBlur={onBlur}
-      >
-        {feedUnread(feed, rows.length) ? null : (
-          <RequestEventsTable
-            {...tableProps}
-            events={rows}
-            loading={feed.loading}
-            liveFlashIds={flashIds}
-            held={{ count: newCount, onShow: showNew }}
-            sentinelRef={growOnScroll ? sentinelRef : undefined}
-            loadingMore={growOnScroll && loadingNext}
-            hasMore={growOnScroll && hasMore}
-            endNote={feed.capped ? olderLink : undefined}
-            searchedToMs={feed.searchedToMs}
-            searchingOlder={feed.searchingOlder}
-            onSearchOlder={() => void feed.searchOlder()}
-          />
-        )}
-      </div>
+          }
+          {...reading}
+        >
+          {content}
+        </section>
+      )}
       {infinite && !growOnScroll && rows.length > 0 && hasMore ? (
         <Button
           variant="ghost"
@@ -403,16 +518,8 @@ export function RequestEventsFeed({
           partial={feed.searchedToMs !== null}
           loadingNext={feed.loadingNext}
           loading={feed.loading}
-          onPrev={() => {
-            toTop();
-            onPageChange?.(Math.max(0, feed.page - 1));
-            feed.previousPage();
-          }}
-          onNext={() => {
-            toTop();
-            onPageChange?.(feed.page + 1);
-            void feed.nextPage();
-          }}
+          onPrev={() => goToPage(Math.max(0, feed.page - 1))}
+          onNext={() => goToPage(feed.page + 1)}
         />
       )}
     </div>

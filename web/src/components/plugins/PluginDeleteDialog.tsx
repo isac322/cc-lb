@@ -1,14 +1,22 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { toast } from 'sonner';
+import { ApiError } from '../../lib/api';
+import { serverSentence } from '../../lib/errors';
 import {
   type PluginEntry,
   type PluginReference,
+  qk,
   useDeletePlugin,
   usePluginReferences,
 } from '../../lib/queries';
 import { ImpactDialog } from '../kit/ImpactDialog';
-import { Button, Skeleton } from '../ui/primitives';
-import { slotName } from './slots/model';
+import {
+  Button,
+  type DialogFinalFocusOption,
+  Skeleton,
+} from '../ui/primitives';
+import { slotName, sortReferences } from './slots/model';
 
 function referenceSentence(reference: PluginReference): string {
   switch (reference.kind) {
@@ -26,12 +34,17 @@ export function PluginDeleteDialog({
   plugin,
   onClose,
   onDeleted,
+  finalFocus,
 }: {
+  /** As the library has it now, not as it was when the dialog opened. */
   plugin: PluginEntry | null;
   onClose: () => void;
   onDeleted?: () => void;
+  /** Where focus goes when the opener was deleted with the plugin. */
+  finalFocus?: DialogFinalFocusOption;
 }) {
   const del = useDeletePlugin();
+  const queryClient = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const inUse = (plugin?.refcount ?? 0) > 0;
   const refs = usePluginReferences(plugin && inUse ? plugin.id : null);
@@ -55,10 +68,27 @@ export function PluginDeleteDialog({
         referenceFingerprint: fingerprint,
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (!(cause instanceof ApiError && [404, 409].includes(cause.status))) {
+        setError(serverSentence(cause) ?? 'The plugin was not deleted.');
+        return;
+      }
+      // The uses or the plugin changed since they were listed: list them again.
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: qk.pluginRegistry }),
+        refs.refetch(),
+      ]);
+      const library = queryClient.getQueryData<{ entries: PluginEntry[] }>(
+        qk.pluginRegistry,
+      );
+      if (library && !library.entries.some(({ id }) => id === plugin.id)) {
+        toast.info(`${plugin.name} was already deleted`);
+        (onDeleted ?? onClose)();
+        return;
+      }
+      setError('Its uses changed. Check the list.');
       return;
     }
-    toast.success(`Deleted ${plugin.name}`);
+    toast.success(`${plugin.name} deleted`);
     (onDeleted ?? onClose)();
   };
 
@@ -69,7 +99,7 @@ export function PluginDeleteDialog({
       stops={
         !inUse
           ? ['Nothing uses it.']
-          : (refs.data?.references.map(referenceSentence) ?? [])
+          : sortReferences(refs.data?.references ?? []).map(referenceSentence)
       }
       lost={['The plugin file. To get it back, upload it again.']}
       confirmLabel={`Delete ${plugin?.name ?? 'plugin'}`}
@@ -82,6 +112,7 @@ export function PluginDeleteDialog({
       }
       pending={del.isPending}
       error={error}
+      finalFocus={finalFocus}
       onConfirm={() => void confirm()}
       onCancel={close}
     >

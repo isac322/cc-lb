@@ -26,7 +26,14 @@ import {
   type ConnectGeneratorInput,
   validateStaticProxyOrigin,
 } from './connectGenerators';
-import { type ConnectSearch, isPlainLine } from './connectSearch';
+import {
+  type ConnectAddress,
+  type ConnectKey,
+  type ConnectSearch,
+  isLinkable,
+  readConnectAddress,
+  type TypedChoice,
+} from './connectSearch';
 import type { SetupFormat } from './SetupText';
 
 const LAST_TOOL_KEY = 'cclb.connect.tool';
@@ -66,17 +73,19 @@ function originError(raw: string, auth: ConnectAuthKind): string | null {
     : error;
 }
 
-/** What the server is missing for the chosen sign-in. */
+/** What is missing for the chosen sign-in. */
 export type ConnectProblem =
   | 'federation-denied'
+  | 'address-denied'
   | 'not-loaded'
   | 'federation-missing'
   | 'rule-missing'
   | 'keys-off'
   | 'principal-missing';
-
 /** Without these the setup cannot work, so there is no text to copy. */
 const WITHOUT_SETUP: readonly (ConnectProblem | null)[] = [
+  'federation-denied',
+  'address-denied',
   'federation-missing',
   'rule-missing',
   'keys-off',
@@ -85,14 +94,66 @@ const WITHOUT_SETUP: readonly (ConnectProblem | null)[] = [
 export type ConnectField =
   'origin' | 'cfAppUrl' | 'clientId' | 'tokenFile' | 'profile' | 'configPath';
 
-/** Choices that are typed: they reach the address when the field is left. */
-type TypedChoice =
-  'origin' | 'access_url' | 'client_id' | 'token_file' | 'profile' | 'config';
+/** What belongs to one identity provider and means nothing for another. */
+const PROVIDER_CHOICES = {
+  issuer: undefined,
+  rule: undefined,
+  mode: undefined,
+  access_url: undefined,
+  client_id: undefined,
+  token_file: undefined,
+} satisfies ConnectSearch;
 
-function lineError(value: string, label: string): string | null {
-  return isPlainLine(value)
+/** What a notice about a link calls each value. */
+const CHOICE_NAMES: Record<ConnectKey, string> = {
+  tool: 'Tool',
+  auth: 'Authentication method',
+  issuer: 'Identity provider',
+  rule: 'Mapping rule',
+  mode: 'Auth mode',
+  origin: 'Proxy origin',
+  access_url: 'Access application URL',
+  client_id: 'OIDC client ID',
+  token_file: 'Assertion token file path',
+  profile: 'Profile name',
+  config: 'Config path',
+  output: 'Output',
+};
+
+function charsError(field: TypedChoice, value: string): string | null {
+  const text = value.trim();
+  return !text || isLinkable(field, text)
     ? null
-    : `${label} must be one line without backticks.`;
+    : `${CHOICE_NAMES[field]} must not contain spaces or special characters.`;
+}
+
+/** Whether two addresses lead to the same place: case and a last slash do not count. */
+function sameAddress(left: string, right: string): boolean {
+  const plain = (url: string) =>
+    (URL.canParse(url) ? new URL(url).href : url).replace(/\/+$/, '');
+  return plain(left) === plain(right);
+}
+
+const TYPED_KEY = 'cclb.connect.typed';
+
+/** What this browser session typed itself, which needs no warning later. */
+function readTyped(): readonly string[] {
+  try {
+    const stored: unknown = JSON.parse(
+      window.sessionStorage.getItem(TYPED_KEY) ?? '[]',
+    );
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
+  }
+}
+
+function storeTyped(typed: readonly string[]) {
+  try {
+    window.sessionStorage.setItem(TYPED_KEY, JSON.stringify(typed));
+  } catch {
+    // Storage can be unavailable; the values still count for this visit.
+  }
 }
 
 export interface ConnectSetup {
@@ -104,6 +165,8 @@ export interface ConnectSetup {
   selectAuth: (auth: ConnectAuthKind) => void;
   loading: boolean;
   problem: ConnectProblem | null;
+  /** Why `not-loaded`. */
+  error: unknown;
   retry: () => void;
   /**
    * What the generators need, or null while there is no setup to show. A value
@@ -120,11 +183,15 @@ export interface ConnectSetup {
   resetOrigin: () => void;
   /** Leaving a text field: a valid value goes into the address. */
   commit: (field: TypedChoice) => void;
-  /** Other hosts that the opened link, not the reader, put into the setup. */
-  linkedHosts: readonly string[];
-  useServerAddress: () => void;
+  /** Typed values that the opened link, not the reader, put into the setup. */
+  linkValues: readonly { name: string; value: string }[];
+  /** One of them is another address than this server's. */
+  linkAddress: boolean;
+  dropLinkValues: () => void;
   /** What the opened link names and the server no longer offers. */
   linkOutdated: 'an identity provider' | 'a mapping rule' | null;
+  /** Names of what the opened link holds and Connect cannot use. */
+  linkUnusable: readonly string[];
   format: SetupFormat;
   setFormat: (format: SetupFormat) => void;
   issuers: readonly FederationIssuer[];
@@ -156,8 +223,8 @@ export interface ConnectSetup {
  * server.
  */
 export function useConnectSetup(
-  /** The choices in the address. */
-  search: ConnectSearch,
+  /** The address as it was opened. */
+  address: ConnectAddress,
   /** Writes changed choices to the address. */
   onChange: (change: ConnectSearch) => void,
 ): ConnectSetup {
@@ -168,6 +235,10 @@ export function useConnectSetup(
   const connectQuery = useFederationConnect();
   const principalsQuery = usePrincipals();
 
+  const { search, unusable } = useMemo(
+    () => readConnectAddress(address),
+    [address],
+  );
   // The address follows a moment later, and typed text only on leaving.
   const [choices, setChoices] = useState(search);
   const seen = useRef(search);
@@ -186,27 +257,24 @@ export function useConnectSetup(
       ...Object.fromEntries(changed.map((key) => [key, search[key]])),
     }));
   }, [search]);
-  const typedHere = useRef(new Set<TypedChoice>());
+  const [typedHere, setTypedHere] = useState(readTyped);
 
   const client = choices.tool ?? readLastTool();
   // The last tool is remembered here only, so the link has to name it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the address names no tool.
   useEffect(() => {
-    if (!search.tool) onChange({ tool: client });
-  }, [search.tool]);
+    if (address.tool === undefined) onChange({ tool: client });
+  }, [address.tool]);
 
   const pickedAuth = choices.auth;
   const profileName = choices.profile ?? DEFAULT_PROFILE;
   const configPath = choices.config ?? DEFAULT_CONFIG_PATH;
-  const oidcClientId = choices.client_id ?? '';
-  const assertionFile = choices.token_file ?? DEFAULT_ASSERTION_FILE;
 
-  // Until chosen, both follow the server's address.
-  const defaultOrigin = resolveDefaultProxyOrigin(
-    status.data?.public_proxy_url,
-  );
+  // Empty while the server's address is not known: it is never guessed.
+  const defaultOrigin = status.data
+    ? resolveDefaultProxyOrigin(status.data.public_proxy_url)
+    : '';
   const origin = choices.origin ?? defaultOrigin;
-  const cfAppUrl = choices.access_url ?? defaultOrigin;
 
   const keysDisabled = status.data?.proxy_keys_disabled === true;
   const connect = connectQuery.data;
@@ -248,45 +316,66 @@ export function useConnectSetup(
     (keysDisabled || (!federationError && workingIssuer)
       ? 'federation'
       : 'static');
-  const issuer =
-    issuers.find((candidate) => candidate.id === choices.issuer) ??
-    workingIssuer ??
-    issuers[0] ??
-    null;
+  const named = issuers.find((candidate) => candidate.id === choices.issuer);
+  // What a link chose for a provider that is gone does not fit another one.
+  const issuerGone =
+    issuersQuery.data !== undefined &&
+    !named &&
+    (choices.issuer !== undefined || unusable.includes('issuer'));
+  const own: ConnectSearch = issuerGone ? {} : choices;
+  const oidcClientId = own.client_id ?? '';
+  const assertionFile = own.token_file ?? DEFAULT_ASSERTION_FILE;
+  const cfAppUrl = own.access_url ?? defaultOrigin;
+  const issuer = named ?? workingIssuer ?? issuers[0] ?? null;
   const issuerRules = useMemo(
     () => (issuer ? rules.filter((rule) => rule.issuer_id === issuer.id) : []),
     [issuer, rules],
   );
   const rule =
-    issuerRules.find((candidate) => candidate.id === choices.rule) ?? null;
+    issuerRules.find((candidate) => candidate.id === own.rule) ?? null;
 
   const supportsProxyHeader =
     Boolean(issuer?.proxy_header?.trim()) && issuerRules.length > 0;
   const inferredMode = inferAuthModeForIssuer(issuer);
   const authMode: UserAuthMode =
-    choices.mode && (choices.mode !== 'proxy_header' || supportsProxyHeader)
-      ? choices.mode
+    own.mode && (own.mode !== 'proxy_header' || supportsProxyHeader)
+      ? own.mode
       : inferredMode === 'proxy_header' && !supportsProxyHeader
         ? 'cloudflare_access'
         : inferredMode;
 
   const usesHelper = authKind === 'federation' && authMode !== 'proxy_header';
+  const inUse: Record<TypedChoice, boolean> = {
+    origin: true,
+    access_url: usesHelper && authMode === 'cloudflare_access',
+    client_id: usesHelper && authMode === 'oidc',
+    token_file: usesHelper && authMode === 'workload_file',
+    profile: usesHelper,
+    config: usesHelper,
+  };
+  const hasAddress =
+    Boolean(origin.trim()) && (!inUse.access_url || Boolean(cfAppUrl.trim()));
+  const addressUnknown = !status.data && !hasAddress;
   const errors: ConnectSetup['errors'] = {
-    origin: originError(origin, authKind),
-    profile: usesHelper ? validateProfileName(profileName) : null,
-    configPath: usesHelper ? validateConfigPath(configPath) : null,
+    origin: addressUnknown
+      ? null
+      : (originError(origin, authKind) ??
+        (choices.origin === undefined ? null : charsError('origin', origin))),
+    profile: inUse.profile ? validateProfileName(profileName) : null,
+    configPath: inUse.config
+      ? (validateConfigPath(configPath) ?? charsError('config', configPath))
+      : null,
     cfAppUrl:
-      usesHelper && authMode === 'cloudflare_access'
-        ? validateEndpointInput(cfAppUrl, 'Access application URL')
+      inUse.access_url && !addressUnknown
+        ? (validateEndpointInput(cfAppUrl, 'Access application URL') ??
+          (own.access_url === undefined
+            ? null
+            : charsError('access_url', cfAppUrl)))
         : null,
-    clientId:
-      usesHelper && authMode === 'oidc'
-        ? lineError(oidcClientId, 'OIDC client ID')
-        : null,
-    tokenFile:
-      usesHelper && authMode === 'workload_file'
-        ? lineError(assertionFile, 'Assertion token file path')
-        : null,
+    clientId: inUse.client_id ? charsError('client_id', oidcClientId) : null,
+    tokenFile: inUse.token_file
+      ? charsError('token_file', assertionFile)
+      : null,
   };
 
   const loading =
@@ -300,6 +389,7 @@ export function useConnectSetup(
     if (authKind === 'static') {
       if (statusFailed) return 'not-loaded';
       if (keysDisabled) return 'keys-off';
+      if (addressUnknown) return 'address-denied';
       return principalsQuery.data?.principals.length === 0
         ? 'principal-missing'
         : null;
@@ -312,9 +402,15 @@ export function useConnectSetup(
     }
     if (notLoaded) return 'not-loaded';
     if (!workingIssuer) return 'federation-missing';
-    return issuerRules.length === 0 ? 'rule-missing' : null;
+    if (issuerRules.length === 0) return 'rule-missing';
+    return addressUnknown ? 'address-denied' : null;
   })();
-  const hasSetup = !loading && !undecided && !WITHOUT_SETUP.includes(problem);
+  const hasSetup =
+    !loading &&
+    !undecided &&
+    !addressUnknown &&
+    !(authKind === 'federation' && federationError) &&
+    !WITHOUT_SETUP.includes(problem);
   const fields: readonly ConnectField[] = [
     'origin',
     'cfAppUrl',
@@ -356,6 +452,7 @@ export function useConnectSetup(
    */
   const choose = (change: ConnectSearch) =>
     write({
+      ...(issuerGone ? PROVIDER_CHOICES : {}),
       ...(loading || undecided
         ? {}
         : authKind === 'static'
@@ -364,7 +461,8 @@ export function useConnectSetup(
       ...change,
     });
   const type = (field: TypedChoice) => (value: string) => {
-    typedHere.current.add(field);
+    // The first own value for this provider ends what the link chose.
+    if (issuerGone && field in PROVIDER_CHOICES) choose({});
     setChoices((current) => ({ ...current, [field]: value }));
   };
   const typed: Record<
@@ -378,22 +476,34 @@ export function useConnectSetup(
     profile: { fallback: DEFAULT_PROFILE, error: errors.profile },
     config: { fallback: DEFAULT_CONFIG_PATH, error: errors.configPath },
   };
-  const fromLink = (field: 'origin' | 'access_url', value: string) =>
-    choices[field] !== undefined &&
-    value !== defaultOrigin &&
-    !typedHere.current.has(field);
-  const linkedHosts =
-    hasSetup && !status.isPending
-      ? [
-          ...(fromLink('origin', origin) && !errors.origin ? [origin] : []),
-          ...(usesHelper &&
-          authMode === 'cloudflare_access' &&
-          fromLink('access_url', cfAppUrl) &&
-          !errors.cfAppUrl
-            ? [cfAppUrl]
-            : []),
-        ].map((url) => new URL(url).host)
-      : [];
+  const values: Record<TypedChoice, string> = {
+    origin,
+    access_url: cfAppUrl,
+    client_id: oidcClientId,
+    token_file: assertionFile,
+    profile: profileName,
+    config: configPath,
+  };
+  const isDefault = (field: TypedChoice, value: string) =>
+    field === 'origin' || field === 'access_url'
+      ? sameAddress(value, defaultOrigin)
+      : value === typed[field].fallback;
+  // In the address, and not put there by this reader.
+  const fromLink = (Object.keys(values) as TypedChoice[]).filter(
+    (field) =>
+      hasSetup &&
+      inUse[field] &&
+      !typed[field].error &&
+      own[field] !== undefined &&
+      own[field] === search[field] &&
+      !isDefault(field, values[field]) &&
+      !typedHere.includes(`${field}=${values[field]}`),
+  );
+  const ruleGone =
+    authMode !== 'proxy_header' &&
+    !rule &&
+    (own.rule !== undefined || unusable.includes('rule'));
+  const modeGone = own.mode === 'proxy_header' && !supportsProxyHeader;
 
   return {
     client,
@@ -411,6 +521,7 @@ export function useConnectSetup(
     },
     loading,
     problem,
+    error: [status, issuersQuery, rulesQuery].find(failed)?.error,
     retry() {
       void status.refetch();
       void issuersQuery.refetch();
@@ -429,28 +540,51 @@ export function useConnectSetup(
     commit(field) {
       const value = choices[field]?.trim();
       if (value === undefined) return;
-      const { fallback, error, optional } = typed[field];
-      const next = value && value !== fallback ? value : undefined;
+      const { error, optional } = typed[field];
+      const next = value && !isDefault(field, value) ? value : undefined;
       // A wrong value stays in its field, where its error is.
       if (error && (value || !optional)) return;
       if (next === search[field]) {
         setChoices((current) => ({ ...current, [field]: next }));
         return;
       }
+      if (next) {
+        const typedNow = [...typedHere.slice(-19), `${field}=${next}`];
+        setTypedHere(typedNow);
+        storeTyped(typedNow);
+      }
       choose({ [field]: next });
     },
-    linkedHosts: [...new Set(linkedHosts)],
-    useServerAddress() {
-      choose({ origin: undefined, access_url: undefined });
+    linkValues: fromLink.map((field) => ({
+      name: CHOICE_NAMES[field],
+      value: values[field],
+    })),
+    linkAddress: fromLink.includes('origin') || fromLink.includes('access_url'),
+    dropLinkValues() {
+      choose(Object.fromEntries(fromLink.map((field) => [field, undefined])));
     },
     linkOutdated:
       !hasSetup || authKind !== 'federation'
         ? null
-        : choices.issuer && issuer?.id !== choices.issuer
+        : issuerGone
           ? 'an identity provider'
-          : choices.rule && authMode !== 'proxy_header' && !rule
+          : ruleGone
             ? 'a mapping rule'
             : null,
+    linkUnusable: hasSetup
+      ? [
+          ...unusable.filter((key) =>
+            key in PROVIDER_CHOICES
+              ? // One notice for a provider or rule that is gone.
+                authKind === 'federation' &&
+                !issuerGone &&
+                key !== 'rule' &&
+                key !== 'issuer'
+              : true,
+          ),
+          ...(modeGone && authKind === 'federation' ? ['mode' as const] : []),
+        ].map((key) => CHOICE_NAMES[key])
+      : [],
     format: choices.output ?? 'prompt',
     setFormat(next) {
       choose({ output: next === 'prompt' ? undefined : next });
@@ -458,7 +592,9 @@ export function useConnectSetup(
     issuers,
     issuer,
     selectIssuer(next) {
-      choose({ issuer: next, rule: undefined, mode: undefined });
+      // Picking the shown one again changes nothing.
+      if (next === issuer?.id && !issuerGone) return;
+      choose({ ...PROVIDER_CHOICES, issuer: next });
     },
     issuerRules,
     ruleId: rule?.id ?? '',

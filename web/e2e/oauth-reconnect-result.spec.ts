@@ -245,6 +245,11 @@ function openReconnectDialogs(page: Page, provider: Provider) {
   });
 }
 
+/** The dialog has left history too, so that a new page load is not undone. */
+async function expectNoOverlayEntry(page: Page) {
+  await expect.poll(() => page.evaluate(() => window.history.state?.overlayEntry)).toBeUndefined();
+}
+
 async function openReconnect(page: Page, current: CurrentCase) {
   await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}&action=reconnect`);
   const dialog = page.getByRole('dialog').last();
@@ -317,7 +322,8 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
           await expect(dialog).toContainText('Now');
           await expect(dialog).toContainText('bills the new account');
         } else if (current.scenario === 'unknown') {
-          await expect(dialog).toContainText('Account details are still loading');
+          await expect(dialog).toContainText('Could not load the account');
+          await expect(dialog.getByRole('button', { name: 'Retry' })).toBeVisible();
         } else if (current.scenario === 'same') {
           await expect(dialog).toContainText('Same account as before.');
           if (current.provider !== 'anthropic')
@@ -331,6 +337,7 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
         await dialog.getByRole('button', { name: 'Done' }).click();
       }
       await expect.poll(() => openReconnectDialogs(page, current.provider)).toHaveLength(0);
+      await expectNoOverlayEntry(page);
     }
   }
 });
@@ -363,6 +370,8 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, Gemini
       await assertGeometry(page, dialog);
       await expect.poll(() => openReconnectDialogs(page, provider)).toHaveLength(1);
       await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await expect(dialog).toBeHidden();
+      await expectNoOverlayEntry(page);
     }
   }
 });

@@ -21,6 +21,7 @@ import {
   type ClipboardEvent,
   type KeyboardEvent,
   type ReactNode,
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -36,6 +37,9 @@ import { copyText } from '../../../lib/copyText';
 import { providerPlanLabel } from '../../../lib/providerPlan';
 import { PROVIDER_LABELS } from '../../../lib/providers';
 import { StepList, type StepListItem } from '../../kit/StepList';
+import { useOverlayHistory } from '../../kit/useOverlayHistory';
+import { CopyLabel } from '../../ui/CopyLabel';
+import { LoadFailure } from '../../ui/LoadFailure';
 import {
   Badge,
   Button,
@@ -113,17 +117,71 @@ export function SignInLink({
   );
 }
 
+/**
+ * "Copied" for two seconds, and only for the value that was copied: a new
+ * code or link never inherits it.
+ */
+function useCopied(value: string | null) {
+  const [copiedValue, setCopiedValue] = useState<string | null>(null);
+  useEffect(() => {
+    if (copiedValue === null) return;
+    const id = window.setTimeout(() => setCopiedValue(null), 2000);
+    return () => window.clearTimeout(id);
+  }, [copiedValue]);
+  const copy = (failure: string) => {
+    if (value === null) return;
+    void copyText(value).then((ok) => {
+      if (ok) setCopiedValue(value);
+      else toast.error(failure);
+    });
+  };
+  return { copied: value !== null && copiedValue === value, copy };
+}
+
+/** Why a device sign-in ended, in one line. */
+function deviceEndReason(error: OAuthConnectSession['completeError']): string {
+  if (!error) return 'This code expired.';
+  if (error.metadataRequiresReconnect) return error.message;
+  if (/denied/i.test(error.message)) return 'The sign-in was refused.';
+  if (/expired/i.test(error.message)) return 'This code expired.';
+  return error.message;
+}
+
 export function DeviceCodePanel({
   session,
   label = 'Sign in with ChatGPT',
+  hint = 'Open the page and enter this code.',
+  onOpened,
 }: {
   session: OAuthConnectSession;
   label?: string;
+  hint?: ReactNode;
+  onOpened?: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
-  if (!session.userCode) return null;
+  const { copied, copy } = useCopied(session.userCode);
+  if (session.phase === 'expired') {
+    return (
+      <div className="flex flex-col items-start gap-3">
+        <p className="text-body-sm text-warn-text" role="status">
+          {deviceEndReason(session.completeError)}
+        </p>
+        <Button onClick={() => void session.restart()}>Get a new code</Button>
+      </div>
+    );
+  }
+  if (session.phase === 'start_failed') return null;
+  if (session.phase === 'starting' || !session.userCode) {
+    return (
+      <SignInLink
+        session={session}
+        label={label}
+        className="w-full sm:w-auto"
+      />
+    );
+  }
   return (
     <div className="flex flex-col items-start gap-4">
+      <p className="max-w-[65ch] text-body text-text-muted">{hint}</p>
       <div className="flex w-full max-w-sm flex-col gap-1.5">
         <span className="text-label text-text-muted">Your one-time code</span>
         <div className="flex items-center gap-1 surface-raise rounded-md py-1 pr-1 pl-4">
@@ -136,19 +194,14 @@ export function DeviceCodePanel({
           <Button
             type="button"
             variant="ghost"
-            onClick={() => {
-              void copyText(session.userCode ?? '').then((ok) => {
-                if (ok) setCopied(true);
-                else toast.error('Could not copy the sign-in code.');
-              });
-            }}
+            onClick={() => copy('Could not copy the sign-in code.')}
           >
             {copied ? (
               <Check className="w-3.5 h-3.5" />
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
-            {copied ? 'Copied' : 'Copy'}
+            <CopyLabel copied={copied} />
           </Button>
         </div>
       </div>
@@ -156,6 +209,7 @@ export function DeviceCodePanel({
         session={{ ...session, authorizeUrl: session.verificationUrl }}
         label={label}
         className="w-full sm:w-auto"
+        onOpened={onOpened}
       />
       <p
         className={cx(
@@ -187,9 +241,11 @@ export function DeviceCodePanel({
 export function BrowserSignInPanel({
   session,
   onOpened,
+  onHaveAddress,
 }: {
   session: OAuthConnectSession;
-  onOpened?: () => void;
+  onOpened: () => void;
+  onHaveAddress: () => void;
 }) {
   return (
     <div className="flex flex-col items-start gap-3">
@@ -207,10 +263,10 @@ export function BrowserSignInPanel({
         The tab ends on a page that won&apos;t load. Paste its full address in
         the next step.
       </p>
-      {onOpened ? (
+      {session.phase === 'ready' ? (
         <SdkButton
           type="button"
-          onClick={onOpened}
+          onClick={onHaveAddress}
           className={QUIET_LINK_CLASS}
         >
           I already have the address
@@ -229,30 +285,21 @@ export function CopyLinkButton({
   authorizeUrl: string | null;
   label?: string;
 }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const id = window.setTimeout(() => setCopied(false), 2000);
-    return () => window.clearTimeout(id);
-  }, [copied]);
+  const { copied, copy } = useCopied(authorizeUrl);
   if (!authorizeUrl) return null;
   return (
     <SdkButton
       type="button"
       title="Use the browser profile of the right Claude account."
       className={cx(QUIET_LINK_CLASS, 'inline-flex items-center gap-1')}
-      onClick={() => {
-        void copyText(authorizeUrl).then((ok) => {
-          if (ok) setCopied(true);
-          else
-            toast.error(
-              'Could not copy. Right-click “Sign in with Claude” and copy the link.',
-            );
-        });
-      }}
+      onClick={() =>
+        copy(
+          'Could not copy. Right-click “Sign in with Claude” and copy the link.',
+        )
+      }
     >
       {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-      {copied ? 'Link copied' : label}
+      <CopyLabel copied={copied} label={label} done="Link copied" />
     </SdkButton>
   );
 }
@@ -260,9 +307,12 @@ export function CopyLinkButton({
 // ─── Session timer ───────────────────────────────────────────────────────────
 export function SessionTimer({
   session,
+  onRestart,
   className,
 }: {
   session: OAuthConnectSession;
+  /** Starts over; the paste step also returns to the sign-in page. */
+  onRestart: () => void;
   className?: string;
 }) {
   if (session.phase === 'expired') {
@@ -277,7 +327,7 @@ export function SessionTimer({
         Sign-in link expired
         <SdkButton
           type="button"
-          onClick={() => void session.restart()}
+          onClick={onRestart}
           className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
         >
           <RotateCw className="w-3 h-3" />
@@ -329,12 +379,15 @@ export function SessionStartError({
 export function CodePasteField({
   session,
   onSubmit,
+  onDirtyChange,
   autoFocus = true,
   compact = false,
   placeholder = 'Paste the code from the Claude page',
 }: {
   session: OAuthConnectSession;
   onSubmit: (code: string) => void;
+  /** Whether the field holds something that closing would lose. */
+  onDirtyChange?: (dirty: boolean) => void;
   autoFocus?: boolean;
   compact?: boolean;
   placeholder?: string;
@@ -344,7 +397,12 @@ export function CodePasteField({
   const feedbackId = useId();
   const parsed: ParsedOAuthPaste = parseOAuthPaste(value);
   const match = matchPasteToSession(parsed, session.oauthState);
-  const disabled = session.phase !== 'ready' || session.completing;
+  const disabled = session.phase !== 'ready';
+  const typed = value !== '';
+  useEffect(() => {
+    onDirtyChange?.(typed);
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange, typed]);
   const invalid =
     session.completeError !== null ||
     parsed.kind === 'invalid' ||
@@ -355,6 +413,7 @@ export function CodePasteField({
   }, [autoFocus, session.phase]);
 
   const trySubmit = (raw: string) => {
+    if (session.completing) return;
     const p = parseOAuthPaste(raw);
     if (p.kind !== 'code') return;
     if (matchPasteToSession(p, session.oauthState) === 'other_session') return;
@@ -365,6 +424,7 @@ export function CodePasteField({
     const text = e.clipboardData.getData('text');
     if (!text) return;
     e.preventDefault();
+    if (session.completing) return;
     setValue(text.trim());
     session.clearCompleteError();
     trySubmit(text);
@@ -390,7 +450,7 @@ export function CodePasteField({
       <span className="text-warn-text">
         {session.provider === 'gemini'
           ? 'This code is from a different or older sign-in. Open the sign-in page again and copy the new address.'
-          : 'This code is from a different or older sign-in. Use the link above again and copy the new code.'}
+          : 'This code is from a different or older sign-in. Open the sign-in page again and copy the new code.'}
       </span>
     );
   } else if (parsed.kind === 'code') {
@@ -416,6 +476,7 @@ export function CodePasteField({
           className={cx(compact ? INPUT_SM_CLASS : INPUT_CLASS, 'font-mono')}
           value={value}
           disabled={disabled}
+          readOnly={session.completing}
           spellCheck={false}
           autoComplete="off"
           placeholder={placeholder}
@@ -594,8 +655,11 @@ export function oauthNameSuggestion(
 // ─── Identity verdict ────────────────────────────────────────────────────────
 export function IdentityVerdictNotice({
   outcome,
+  onRetry,
 }: {
   outcome: ConnectOutcome;
+  /** Reads the connected account again. */
+  onRetry: () => void;
 }) {
   const providerName =
     outcome.provider === 'openai'
@@ -642,11 +706,13 @@ export function IdentityVerdictNotice({
       </Notice>
     );
   }
-  if (outcome.verdict === 'unknown') {
+  if (outcome.verdict === 'unknown' || outcome.accountError !== null) {
     return (
-      <div className="text-body-sm text-text-muted">
-        Account details are still loading.
-      </div>
+      <LoadFailure
+        what="the account"
+        error={outcome.accountError}
+        onRetry={onRetry}
+      />
     );
   }
   return null;
@@ -741,6 +807,15 @@ export function WorkspaceIdHelp({ list }: { list: ApiKeyOrgCapability }) {
   );
 }
 
+/** What is wrong with a custom endpoint, or null when it can be used. */
+export function endpointProblem(value: string): string | null {
+  const text = value.trim();
+  if (text === '') return 'Enter an endpoint.';
+  return /^https?:\/\//i.test(text) && URL.canParse(text)
+    ? null
+    : 'Start with http:// or https://.';
+}
+
 /**
  * The last row of a create step: a custom Base URL is a rare need, so the
  * field stays behind a quiet "Use a custom endpoint" link. It opens empty —
@@ -752,6 +827,7 @@ export function CustomEndpointDisclosure({
   value,
   busy,
   hint,
+  showProblem = false,
   onOpen,
   onChange,
   onUseDefault,
@@ -760,6 +836,8 @@ export function CustomEndpointDisclosure({
   value: string;
   busy: boolean;
   hint?: string;
+  /** Someone tried to go on; until then a problem shows on leaving the field. */
+  showProblem?: boolean;
   /** Opening starts from an empty value. */
   onOpen: () => void;
   onChange: (value: string) => void;
@@ -769,6 +847,7 @@ export function CustomEndpointDisclosure({
   const fieldId = useId();
   /** Where focus goes after the toggle; consumed on mount. */
   const focusNext = useRef<'field' | 'trigger' | null>(null);
+  const [left, setLeft] = useState(false);
 
   if (!open) {
     return (
@@ -786,6 +865,7 @@ export function CustomEndpointDisclosure({
         disabled={busy}
         onClick={() => {
           focusNext.current = 'field';
+          setLeft(false);
           onOpen();
         }}
       >
@@ -795,7 +875,15 @@ export function CustomEndpointDisclosure({
   }
   return (
     <div className="mt-1 flex flex-col gap-1.5">
-      <Field label="Base URL" hint={hint}>
+      <Field
+        label="Base URL"
+        hint={hint}
+        error={
+          left || showProblem
+            ? (endpointProblem(value) ?? undefined)
+            : undefined
+        }
+      >
         <Input
           id={fieldId}
           ref={(el) => {
@@ -804,15 +892,13 @@ export function CustomEndpointDisclosure({
               el.focus();
             }
           }}
-          className={cx(
-            INPUT_CLASS,
-            'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint',
-          )}
+          className={INPUT_CLASS}
           value={value}
           placeholder="https://proxy.example.com"
           spellCheck={false}
-          disabled={busy}
+          readOnly={busy}
           onChange={(e) => onChange(e.target.value)}
+          onBlur={() => setLeft(true)}
         />
       </Field>
       <SdkButton
@@ -979,7 +1065,10 @@ export function ChoiceRow({
     <div>
       <SdkButton
         type="button"
-        onClick={onClick}
+        onClick={(event) => {
+          // The second click of a double click lands on the next step's choice.
+          if (event.detail <= 1) onClick();
+        }}
         className="group -mx-3 flex min-h-14 w-[calc(100%+1.5rem)] items-center gap-3 rounded-sm px-3 py-2.5 text-left text-text transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
       >
         <span aria-hidden="true" className={CHOICE_ICON_CLASS}>
@@ -1089,12 +1178,28 @@ export function AddedNote() {
   );
 }
 
+/** The upstream exists, but its key or credential was not stored. */
+export function UnfinishedNote({ secret }: { secret: string }) {
+  return (
+    <p className="mt-4 text-body-sm text-text-muted">
+      Upstream created. Retry installing its {secret} here or from the upstream
+      page.
+    </p>
+  );
+}
+
 export type WizardStep = { title: string };
+
+/** Fields where Enter means "go on". */
+const ENTER_FIELDS =
+  'input:not([type="file"], [type="checkbox"], [type="radio"])';
 
 /**
  * The dialog of every connect path: numbered progress on top, a step as tall
- * as its content, an optional status line pinned above the actions. A step
- * change moves focus to the step's title unless one of its fields took it.
+ * as its content, an optional status line pinned above the actions. Enter in
+ * a field goes on as the primary button does. A step change moves focus to
+ * the step's title unless one of its fields took it, a refusal moves it to
+ * the refused field, and a focused control that goes away hands it on.
  */
 export function WizardDialog({
   title,
@@ -1105,6 +1210,8 @@ export function WizardDialog({
   status,
   footer,
   busy,
+  attempt,
+  onSubmit,
   onClose,
   children,
 }: {
@@ -1116,18 +1223,65 @@ export function WizardDialog({
   status?: ReactNode;
   footer: ReactNode;
   busy: boolean;
+  /** Grows each time a step is refused without asking the server. */
+  attempt?: number;
+  /** What the primary button does, while it can be pressed. */
+  onSubmit?: () => void;
   onClose: () => void;
   children: ReactNode;
 }) {
+  useOverlayHistory(true, onClose);
   const contentRef = useRef<HTMLDivElement>(null);
-  const shownStep = useRef(stepKey);
+  const focused = useRef<HTMLElement | null>(null);
+  const followFocus = useCallback((content: HTMLDivElement | null) => {
+    contentRef.current = content;
+    const dialog = content?.closest<HTMLElement>('[role="dialog"]');
+    if (!dialog) return;
+    const onFocusIn = ({ target }: FocusEvent) => {
+      // When its focused control goes away, the dialog itself takes focus.
+      if (target !== dialog && target instanceof HTMLElement) {
+        focused.current = target;
+      }
+    };
+    dialog.addEventListener('focusin', onFocusIn);
+    return () => dialog.removeEventListener('focusin', onFocusIn);
+  }, []);
+  const shown = useRef({ stepKey, attempt, busy });
+  // Runs after every render: a control can go away in any of them.
   useEffect(() => {
-    if (shownStep.current === stepKey) return;
-    shownStep.current = stepKey;
     const content = contentRef.current;
-    if (!content || content.contains(document.activeElement)) return;
-    content.querySelector<HTMLElement>('[data-step-title]')?.focus();
-  }, [stepKey]);
+    if (!content) return;
+    const before = shown.current;
+    shown.current = { stepKey, attempt, busy };
+    const active = document.activeElement;
+    const title = () =>
+      content.querySelector<HTMLElement>('[data-step-title]')?.focus();
+    if (before.stepKey !== stepKey) {
+      if (!content.contains(active)) title();
+      return;
+    }
+    if (busy) return;
+    const invalid = content.querySelector<HTMLElement>('[aria-invalid="true"]');
+    if (invalid && (before.busy || before.attempt !== attempt)) {
+      invalid.focus();
+      return;
+    }
+    const last = focused.current;
+    const gone =
+      last !== null && (!last.isConnected || last.matches(':disabled'));
+    const lost =
+      !active ||
+      active === document.body ||
+      active === content.closest('[role="dialog"]');
+    if (!lost) return;
+    if (gone) {
+      if (invalid) invalid.focus();
+      else title();
+    } else if (before.busy) {
+      // A field that was turned off while the request ran.
+      last?.focus();
+    }
+  });
   const items: StepListItem[] = steps.map((step) => ({
     id: step.title,
     label: step.title,
@@ -1167,9 +1321,22 @@ export function WizardDialog({
         />
       ) : null}
       <div
-        ref={contentRef}
+        ref={followFocus}
         data-slot="wizard-step-body"
         className="min-w-0 md:min-h-60"
+        onKeyDown={(event) => {
+          if (
+            event.key !== 'Enter' ||
+            event.defaultPrevented ||
+            event.nativeEvent.isComposing ||
+            !(event.target instanceof HTMLElement) ||
+            !event.target.matches(ENTER_FIELDS)
+          ) {
+            return;
+          }
+          event.preventDefault();
+          if (!busy) onSubmit?.();
+        }}
       >
         {children}
       </div>

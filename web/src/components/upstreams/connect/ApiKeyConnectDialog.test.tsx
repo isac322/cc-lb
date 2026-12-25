@@ -446,10 +446,7 @@ describe('provider selection and imported credentials', () => {
       const { dialog, onCreated } = renderDialog({ mode: 'create' });
       await user.click(
         within(dialog).getByRole('button', {
-          name:
-            label === 'xAI (Grok)'
-              ? 'xAI'
-              : new RegExp(label.replace(/[()]/g, '\\$&')),
+          name: new RegExp(label.replace(/[()]/g, '\\$&')),
         }),
       );
       await user.click(within(dialog).getByRole('button', { name: /API key/ }));
@@ -530,7 +527,7 @@ describe('provider-native API-key checks', () => {
     await paste(rendered.dialog, 'AIza-unreachable-key');
     await user.click(
       within(rendered.dialog).getByRole('button', {
-        name: 'Save without checking',
+        name: 'Continue without checking',
       }),
     );
     expect(
@@ -616,9 +613,15 @@ test('does not preflight or save an empty custom endpoint', async () => {
     }),
   );
   await paste(rendered.dialog, 'sk-proj-empty-endpoint');
-  expect(within(rendered.dialog).getByRole('alert').textContent).toContain(
-    'Enter a custom endpoint before checking the key.',
-  );
+  const field = within(rendered.dialog).getByRole<HTMLInputElement>('textbox', {
+    name: /Base URL/,
+  });
+  expect(describedError(field)).toBe('Enter an endpoint.');
+  expect(document.activeElement).toBe(field);
+
+  await fillField(field, 'not a url');
+  await user.keyboard('{Enter}');
+  expect(describedError(field)).toBe('Start with http:// or https://.');
   expect(preflightCalls()).toHaveLength(0);
 });
 
@@ -720,7 +723,7 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
       within(dialog).getByRole('heading', { name: 'Create the key' }),
     ).toBeDefined();
     await user.click(
-      within(dialog).getByRole('button', { name: 'Paste a key instead' }),
+      within(dialog).getByRole('button', { name: 'I have the key' }),
     );
     expect(currentStep(dialog)).toBe('Key');
     cleanup();
@@ -931,7 +934,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     await fillField(baseUrl, '');
     route = () => ({ status: 200, body: UNREACHABLE });
     await paste(dialog, KEY);
-    await within(dialog).findByRole('alert');
+    expect(describedError(baseUrl)).toBe('Enter an endpoint.');
     expect(helpPaths(dialog)).toEqual(["Don't have a key?"]);
     expect(preflightCalls()).toHaveLength(2);
   });
@@ -1148,13 +1151,15 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     const f = await within(forbidden.dialog).findByRole('alert');
     expect(alerts(forbidden.dialog)).toHaveLength(1);
     expect(f.textContent).toBe(
-      'The key is valid, but Anthropic does not let it count tokens. Save anyway to add it unverified.',
+      'The key is valid, but Anthropic does not let it count tokens. Continue without checking to add it unverified.',
     );
     expect(primaryButtons(forbidden.dialog).map((b) => b.textContent)).toEqual([
       'Check key',
     ]);
     await user.click(
-      within(forbidden.dialog).getByRole('button', { name: 'Save anyway' }),
+      within(forbidden.dialog).getByRole('button', {
+        name: 'Continue without checking',
+      }),
     );
     expect(
       within(forbidden.dialog).getByText('Key not verified', {
@@ -1181,7 +1186,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     ]);
     await user.click(
       within(down.dialog).getByRole('button', {
-        name: 'Save without checking',
+        name: 'Continue without checking',
       }),
     );
     expect(
@@ -1294,15 +1299,16 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     ).toBeTruthy();
   });
 
-  test('UI-D-30: Cancel asks once, then abandons without creating anything', async () => {
+  test('UI-D-30: Escape asks once, Cancel abandons at once; nothing is created', async () => {
     route = () => ({ status: 200, body: BOUND });
     const { dialog, onClose } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'Keep editing' }));
     expect(onClose).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
-    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
     expect(calls.filter((c) => c.path === UPSTREAMS)).toHaveLength(0);
   });
 });
@@ -1557,10 +1563,13 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     within(cloud.dialog).getByRole('button', { name: /Cloud API key/ }),
   );
   await fillField(
-    within(cloud.dialog).getByLabelText('API key'),
+    within(cloud.dialog).getByLabelText(/^API key/),
     'AIza-cloud-key',
   );
-  await fillField(within(cloud.dialog).getByLabelText('Project ID'), 'runbear');
+  await fillField(
+    within(cloud.dialog).getByLabelText(/^Project ID/),
+    'runbear',
+  );
   await user.click(
     within(cloud.dialog).getByRole('button', { name: 'Continue' }),
   );
@@ -1596,7 +1605,7 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     within(express.dialog).getByRole('button', { name: /Express key/ }),
   );
   await fillField(
-    within(express.dialog).getByLabelText('API key'),
+    within(express.dialog).getByLabelText(/^API key/),
     'AIza-express-key',
   );
   await user.click(
@@ -1636,8 +1645,8 @@ test('Vertex permission copy for a forbidden preflight', async () => {
   await user.click(
     within(dialog).getByRole('button', { name: /Cloud API key/ }),
   );
-  await fillField(within(dialog).getByLabelText('API key'), 'AIza-forbidden');
-  await fillField(within(dialog).getByLabelText('Project ID'), 'runbear');
+  await fillField(within(dialog).getByLabelText(/^API key/), 'AIza-forbidden');
+  await fillField(within(dialog).getByLabelText(/^Project ID/), 'runbear');
   await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
   expect(
     await within(dialog).findByText(
@@ -1692,14 +1701,13 @@ test('Vertex connects by creating the typed spec then installing credentials', a
     expect.objectContaining({
       component: 'textarea',
       label: 'Paste credential JSON',
-      actions: [],
     }),
   ]);
   expect(JSON.stringify(agent.snapshot()).includes('fixture-private-')).toBe(
     false,
   );
   await fillField(
-    within(dialog).getByLabelText('Project ID'),
+    within(dialog).getByLabelText(/^Project ID/),
     'fixture-project',
   );
   await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
@@ -1831,7 +1839,7 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
       upstream: existing,
     });
     const project =
-      within(dialog).getByLabelText<HTMLInputElement>('Project ID');
+      within(dialog).getByLabelText<HTMLInputElement>(/^Project ID/);
     const location =
       within(dialog).getByLabelText<HTMLInputElement>('Location');
     expect(project.readOnly).toBe(false);
@@ -1878,8 +1886,8 @@ test('creates a Vertex upstream with ordered fallback locations', async () => {
   await user.click(
     within(dialog).getByRole('button', { name: /Cloud API key/ }),
   );
-  await fillField(within(dialog).getByLabelText('API key'), 'AIza-cloud-key');
-  await fillField(within(dialog).getByLabelText('Project ID'), 'runbear');
+  await fillField(within(dialog).getByLabelText(/^API key/), 'AIza-cloud-key');
+  await fillField(within(dialog).getByLabelText(/^Project ID/), 'runbear');
   expect(
     within(dialog).getByText(/may process requests in these locations/),
   ).toBeTruthy();
@@ -2011,7 +2019,7 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
       );
     } else {
       await fillField(
-        within(dialog).getByLabelText('API key'),
+        within(dialog).getByLabelText(/^API key/),
         'AIza-replacement-key',
       );
     }
@@ -2066,7 +2074,7 @@ test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', async () =>
     within(dialog).getByRole('button', { name: /Cloud API key/ }),
   );
   await fillField(
-    within(dialog).getByLabelText('API key'),
+    within(dialog).getByLabelText(/^API key/),
     '{"type":"authorized_user"}',
   );
   await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
@@ -2239,6 +2247,9 @@ test('Back steps through the API-key guide, workload identity and Vertex', async
   );
   const guideBack = within(dialog).getByRole('button', { name: 'Back' });
   await user.click(guideBack);
+  expect(currentStep(dialog)).toBe('Key');
+  expect(keyInput(dialog)).toBeDefined();
+  await user.click(within(dialog).getByRole('button', { name: 'Back' }));
   expect(currentStep(dialog)).toBe('Method');
 
   // WIF step has bordered Back
@@ -2582,7 +2593,7 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   });
 
   await within(dialog).findByLabelText('Project ID');
-  await fillField(within(dialog).getByLabelText('Project ID'), 'demo-proj-1');
+  await fillField(within(dialog).getByLabelText(/^Project ID/), 'demo-proj-1');
 
   await user.click(within(dialog).getByTestId('wif-connect-submit'));
   await vi.waitFor(() => {

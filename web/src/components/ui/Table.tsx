@@ -1,14 +1,24 @@
+import { type LinkProps, useRouter } from '@tanstack/react-router';
 import {
+  createContext,
   type HTMLAttributes,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
   type TdHTMLAttributes,
   type ThHTMLAttributes,
+  useContext,
   useLayoutEffect,
   useRef,
 } from 'react';
 import { cx } from './primitives';
+import {
+  hasSelectedText,
+  isMouseClick,
+  useLinkHref,
+  wantsNewTab,
+} from './rowLink';
+import { useOverflows } from './useOverflows';
 
 // ─── Keyboard: one Tab stop per table ────────────────────────────────────────
 const CONTROL_SELECTOR =
@@ -255,8 +265,8 @@ export function Table({
 }
 
 /**
- * A matrix that cannot reflow scrolls inside this named, focusable region, so
- * the page itself never scrolls sideways. Its 12px side gutters leave room for
+ * A matrix that cannot reflow scrolls inside this named region, so the page
+ * itself never scrolls sideways. It is a Tab stop only while it scrolls. Its 12px side gutters leave room for
  * the mark of a selected row, which stands outside the first column.
  */
 export function TableScroll({
@@ -268,10 +278,13 @@ export function TableScroll({
   className?: string;
   children: ReactNode;
 }) {
+  const ref = useRef<HTMLElement>(null);
+  const overflows = useOverflows(ref, 'x');
   return (
     <section
+      ref={ref}
       aria-label={label}
-      tabIndex={0}
+      tabIndex={overflows ? 0 : undefined}
       className={cx(
         '-mx-3 min-w-0 overflow-x-auto rounded-xs px-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
         className,
@@ -317,16 +330,27 @@ export function TableHeadCell({
 const ROW_CONTROL_SELECTOR =
   'a, button, input, select, textarea, summary, label, [role="button"], [role="switch"]';
 
+const RowTarget = createContext<{ link: LinkProps; open: () => void } | null>(
+  null,
+);
+
 /**
  * 48px row (40px with `dense`) over one hairline. The selected row is a place:
- * it is filled, with an accent mark at its start. Pass `onOpen` for a row that opens
- * something: a click anywhere outside its controls and Enter both open it.
+ * it is filled, with an accent mark at its start, and comes into view when it
+ * was selected elsewhere (a link, Back, a step in the detail).
+ *
+ * Pass `onOpen` for a row that opens something: a click anywhere outside its
+ * controls and Enter both open it; selecting its text does not. A row whose
+ * item has an address also passes `link`: Cmd-click and middle click open a
+ * tab, and `TableRowLink` around its name is the real link. `onOpen` may then
+ * be left out.
  */
 export function TableRow({
   className,
   selected = false,
   dense = false,
   interactive = false,
+  link,
   onOpen,
   onClick,
   onKeyDown,
@@ -336,24 +360,60 @@ export function TableRow({
   dense?: boolean;
   /** Adds the pointer cursor and hover fill for clickable rows. */
   interactive?: boolean;
-  onOpen?: () => void;
+  link?: LinkProps | undefined;
+  onOpen?: (() => void) | undefined;
 }) {
-  const open = onOpen
+  const router = useRouter({ warn: false });
+  const linkHref = useLinkHref();
+  const ref = useRef<HTMLTableRowElement>(null);
+  const openedHere = useRef(false);
+  useLayoutEffect(() => {
+    if (!selected) openedHere.current = false;
+    else if (!openedHere.current) {
+      ref.current?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [selected]);
+
+  const opens = onOpen != null || link != null;
+  const open = () => {
+    openedHere.current = true;
+    if (onOpen) onOpen();
+    else if (link) void router?.navigate(link as never);
+  };
+  /** The click is the row's own: not on a control, nor in a popup of one. */
+  const isOwn = (event: MouseEvent<HTMLTableRowElement>) => {
+    const { target, currentTarget } = event;
+    if (!(target instanceof Element) || !currentTarget.contains(target)) {
+      return false;
+    }
+    const control = target.closest(ROW_CONTROL_SELECTOR);
+    return (
+      !control ||
+      (control.hasAttribute('data-row-click') && isMouseClick(event))
+    );
+  };
+  const openTab = () => {
+    const href = link && linkHref(link);
+    if (href) window.open(href, '_blank', 'noopener');
+  };
+  const handlers = opens
     ? {
         tabIndex: 0,
         onClick: (event: MouseEvent<HTMLTableRowElement>) => {
           onClick?.(event);
-          if (event.defaultPrevented) return;
-          const control =
-            event.target instanceof Element
-              ? event.target.closest(ROW_CONTROL_SELECTOR)
-              : null;
-          // React also bubbles clicks from popups a row control portals out.
-          const inside =
-            event.target instanceof Node &&
-            event.currentTarget.contains(event.target);
-          if (inside && !control) onOpen();
+          if (event.defaultPrevented || !isOwn(event)) return;
+          if (link && wantsNewTab(event)) openTab();
+          else if (!hasSelectedText(event.currentTarget)) open();
         },
+        ...(link && {
+          // Keeps the middle button from starting to scroll the page.
+          onMouseDown: (event: MouseEvent<HTMLTableRowElement>) => {
+            if (event.button === 1 && isOwn(event)) event.preventDefault();
+          },
+          onAuxClick: (event: MouseEvent<HTMLTableRowElement>) => {
+            if (event.button === 1 && isOwn(event)) openTab();
+          },
+        }),
         onKeyDown: (event: KeyboardEvent<HTMLTableRowElement>) => {
           onKeyDown?.(event);
           if (event.defaultPrevented || event.target !== event.currentTarget) {
@@ -361,24 +421,62 @@ export function TableRow({
           }
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
-            onOpen();
+            open();
           }
         },
       }
     : { onClick, onKeyDown };
-  return (
+  const row = (
     <tr
+      ref={ref}
       className={cx(
-        'gate-quiet border-b border-row transition-colors focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
+        'gate-quiet scroll-mt-12 scroll-mb-2 border-b border-row transition-colors focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
         dense ? 'h-10' : 'h-12',
-        (interactive || onOpen) && 'cursor-pointer hover:bg-hover-bg',
+        (interactive || opens) && 'cursor-pointer hover:bg-hover-bg',
         className,
       )}
       data-selected={selected || undefined}
       aria-current={selected ? 'true' : undefined}
-      {...open}
+      {...handlers}
       {...rest}
     />
+  );
+  return link ? (
+    <RowTarget.Provider value={{ link, open }}>{row}</RowTarget.Provider>
+  ) : (
+    row
+  );
+}
+
+/**
+ * The name in a `TableRow` with a `link`, as a real link. The row stays the
+ * Tab stop; a plain click opens it the way the row does.
+ */
+export function TableRowLink({
+  className,
+  children,
+}: {
+  className?: string;
+  children: ReactNode;
+}) {
+  const target = useContext(RowTarget);
+  const linkHref = useLinkHref();
+  if (!target) return <span className={className}>{children}</span>;
+  return (
+    <a
+      href={linkHref(target.link)}
+      tabIndex={-1}
+      // A drag selects the text instead of moving the link.
+      draggable={false}
+      className={cx('select-text text-inherit no-underline', className)}
+      onClick={(event) => {
+        if (wantsNewTab(event)) return;
+        event.preventDefault();
+        if (!hasSelectedText(event.currentTarget)) target.open();
+      }}
+    >
+      {children}
+    </a>
   );
 }
 

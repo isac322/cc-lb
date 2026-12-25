@@ -31,7 +31,7 @@ const navigate = vi.fn();
 
 vi.mock('@tanstack/react-router', async () => ({
   ...(await vi.importActual<object>('@tanstack/react-router')),
-  Link: (await import('../../lib/test-utils/router')).Link,
+  ...(await import('../../lib/test-utils/router')),
   useNavigate: () => navigate,
 }));
 
@@ -172,7 +172,6 @@ test('a failed load is not an empty library, and Retry recovers', async () => {
 
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toContain('Could not load the plugin library');
-  expect(alert.textContent).toContain('Plugins in use keep working.');
   expect(screen.queryByText('No plugins yet')).toBeNull();
 
   pressRetry();
@@ -326,7 +325,7 @@ test('a linked plugin opens once the library loads, also after a failure', async
   act(() => onlineManager.setOnline(false));
   pressRetry();
   await screen.findByRole('status', { name: 'Loading plugin details' });
-  expect(screen.getByRole('button', { name: 'Back to plugins' })).toBeDefined();
+  expect(screen.getByRole('link', { name: 'All plugins' })).toBeDefined();
 
   act(() => onlineManager.setOnline(true));
   await act(async () => recovery.resolve(json({ entries })));

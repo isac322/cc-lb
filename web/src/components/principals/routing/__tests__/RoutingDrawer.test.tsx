@@ -357,13 +357,44 @@ describe('RoutingDrawer', () => {
   it('asks before an unsaved draft is thrown away', async () => {
     const { onOpenChange } = await openDrawer();
     pick('Random');
-    press('Cancel');
+    press('Close');
     expect(onOpenChange).not.toHaveBeenCalled();
     fireEvent.click(
       await screen.findByRole('button', { name: 'Discard changes' }),
     );
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(writes).toEqual([]);
+  });
+
+  it('moves one step on when clicked twice at the same spot', async () => {
+    await openDrawer();
+    await addFilter('reserve');
+    await addFilter('spread');
+    const click = (name: string) =>
+      fireEvent.click(button(name), { detail: 1, clientX: 50, clientY: 80 });
+    click('Move subscription-preference down');
+    expect(steps()).toEqual(['reserve', 'subscription-preference', 'spread']);
+    // Its neighbour's arrow now lies under the pointer.
+    click('Move reserve down');
+    expect(steps()).toEqual(['reserve', 'spread', 'subscription-preference']);
+  });
+
+  it('starts at the part that was asked for', async () => {
+    renderRouted(
+      <RoutingDrawer
+        principal={principal}
+        preference="hidden"
+        open
+        startAt="changes"
+        onOpenChange={() => {}}
+      />,
+    );
+    const part = await screen.findByRole('radiogroup', {
+      name: 'Shape plugin',
+    });
+    await waitFor(() =>
+      expect(part.contains(document.activeElement)).toBe(true),
+    );
   });
 
   it('retries when the routing cannot be read', async () => {

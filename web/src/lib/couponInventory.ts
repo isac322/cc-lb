@@ -1,14 +1,8 @@
 import { useMemo } from 'react';
 import { ApiError, getJson } from './api';
 import { isActiveGrant, useCouponNow } from './couponNudge';
-import {
-  couponProductLabel,
-  couponScopeLabel,
-  isFableRebateGrant,
-  openAIResetLabel,
-} from './couponPresentation';
+import { couponTypeLabel, openAITypeLabel } from './couponPresentation';
 import type {
-  LimitResetGrant,
   LimitResetsResponse,
   OpenAILimitResetCredit,
 } from './limitResets';
@@ -24,13 +18,22 @@ export interface CouponInventoryResponse {
   upstreams: CouponInventoryUpstream[];
 }
 
+/** What a kind of reset clears, in the words of the reset dialog. */
 export interface CouponInventoryGroup {
-  key: string;
-  grant: LimitResetGrant | null;
   label: string;
-  scope: string | null;
-  fable: boolean;
   resets: number;
+}
+
+function groupByLabel(
+  items: readonly CouponInventoryGroup[],
+): CouponInventoryGroup[] {
+  const groups = new Map<string, CouponInventoryGroup>();
+  for (const { label, resets } of items) {
+    const group = groups.get(label);
+    if (group) group.resets += resets;
+    else groups.set(label, { label, resets });
+  }
+  return [...groups.values()];
 }
 
 export interface CouponInventory {
@@ -123,31 +126,23 @@ export function couponInventoryForUpstream({
       datesKnown && available.length === native.available_count
         ? active.length
         : native.available_count;
-    const groups: CouponInventoryGroup[] = active
+    const items: CouponInventoryGroup[] = active
       .slice(0, total)
-      .map((credit) => ({
-        key: credit.id,
-        grant: null,
-        label: openAIResetLabel(credit.reset_type),
-        scope: null,
-        fable: false,
+      .map(({ reset_type }) => ({
+        label: openAITypeLabel(reset_type),
         resets: 1,
       }));
-    if (groups.length < total) {
-      groups.push({
-        key: 'unreported',
-        grant: null,
-        label: 'Type not reported',
-        scope: null,
-        fable: false,
-        resets: total - groups.length,
+    if (items.length < total) {
+      items.push({
+        label: 'Kind not reported',
+        resets: total - items.length,
       });
     }
     return {
       total,
       complete: true,
       supported,
-      groups,
+      groups: groupByLabel(items),
       credentialsStored,
       observation,
     };
@@ -162,14 +157,12 @@ export function couponInventoryForUpstream({
     )
   )
     return { ...unknown, credentialsStored };
-  const groups = active.map((grant) => ({
-    key: grant.id,
-    grant,
-    label: couponProductLabel(grant),
-    scope: couponScopeLabel(grant),
-    fable: isFableRebateGrant(grant),
-    resets: grant.resets_left,
-  }));
+  const groups = groupByLabel(
+    active.map((grant) => ({
+      label: couponTypeLabel(grant),
+      resets: grant.resets_left,
+    })),
+  );
   return {
     total: groups.reduce((sum, group) => sum + group.resets, 0),
     complete: true,

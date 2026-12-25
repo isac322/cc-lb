@@ -596,12 +596,12 @@ describe('LogsPage', () => {
       );
     const next = () =>
       fireEvent.click(
-        screen.getByRole('button', { name: 'Next request in the list' }),
+        screen.getByRole('button', { name: 'Next request (Down)' }),
       );
     const closed = () =>
       waitFor(() =>
         expect(
-          screen.queryByRole('button', { name: 'Next request in the list' }),
+          screen.queryByRole('button', { name: 'Next request (Down)' }),
         ).toBeNull(),
       );
     /** Logs reached from another place, which Back should lead to in the end. */
@@ -646,6 +646,88 @@ describe('LogsPage', () => {
       expect(router.state.location.search).toEqual({});
       expect(router.history.canGoBack()).toBe(false);
     });
+  });
+
+  const filterInput = () =>
+    screen.getByRole('combobox', { name: 'Filter requests' });
+  const tableRows = () =>
+    rowIds(screen.getByRole('table', { name: 'Requests' }));
+
+  it('opens a pasted request ID instead of filtering by it', async () => {
+    const events = mockEvents.map((event) => ({
+      ...event,
+      request_id: `request-id-${event.request_id}`,
+    }));
+    queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
+      makeRecentPage(filters, pageParam, events),
+    );
+    const { router } = await renderLogs();
+    await waitFor(() => expect(tableRows()).toHaveLength(50));
+    fireEvent.change(filterInput(), {
+      target: { value: 'request-id-req-7' },
+    });
+    fireEvent.keyDown(filterInput(), { key: 'Enter' });
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        request: 'request-id-req-7',
+      }),
+    );
+  });
+
+  it('reads a status code as its class', async () => {
+    const { router } = await renderLogs();
+    fireEvent.change(filterInput(), { target: { value: '429' } });
+    fireEvent.keyDown(filterInput(), { key: 'Enter' });
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ status: '4xx' }),
+    );
+  });
+
+  it('closes the open request when it becomes a filter', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 400, 800),
+    );
+    const { router } = await renderLogs({ request: 'req-1' });
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Filter by claude-3' }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ model: 'claude-3' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('opens at the page of the link, and steps on past its end', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 400, 800),
+    );
+    const { router } = await renderLogs({ page: '2', request: 'req-99' });
+    await waitFor(() =>
+      expect(tableRows()).toEqual(expectedRows(mockEvents.slice(50, 100))),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Next request (Down)' }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        page: 3,
+        request: 'req-100',
+      }),
+    );
+  });
+
+  it('keeps the ranked order still while requests come in', async () => {
+    const { publishLiveEvent } = await renderLogs({ order: 'slowest' });
+    await waitFor(() => expect(tableRows()).toHaveLength(50));
+    const before = tableRows();
+    publishLiveEvent({
+      ...mockEvents[0],
+      request_id: 'slowest-of-all',
+      ts: 2,
+      ts_ms: 2_000,
+      duration_ms: 99_999,
+    });
+    expect(tableRows()).toEqual(before);
   });
 
   it('says when a read fails while slowest first, and retries that read', async () => {
@@ -896,38 +978,31 @@ describe('LogsPage', () => {
     const nextBtn = screen.getByRole('button', {
       name: 'Next page',
     }) as HTMLButtonElement;
-    expect(prevBtn.disabled).toBe(true);
-    // The list's start has left the screen.
-    const scrollIntoView = vi.fn();
-    vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(
-      scrollIntoView,
-    );
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
-      new DOMRect(0, -100, 0, 0),
-    );
-    scrollIntoView.mockClear();
+    expect(prevBtn.getAttribute('aria-disabled')).toBe('true');
+    // Focus stays on the button, and the page is in the address.
+    nextBtn.focus();
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100))),
     );
-    expect(scrollIntoView).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(nextBtn);
+    expect(router.state.location.search).toEqual({ page: 2 });
 
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100))),
     );
-    expect(nextBtn.disabled).toBe(true);
-    scrollIntoView.mockClear();
+    expect(nextBtn.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(prevBtn);
-    expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100)));
-    expect(nextBtn.disabled).toBe(false);
-    expect(scrollIntoView).toHaveBeenCalledOnce();
+    await waitFor(() =>
+      expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(50, 100))),
+    );
+    expect(nextBtn.getAttribute('aria-disabled')).toBeNull();
 
-    scrollIntoView.mockClear();
     fireEvent.click(nextBtn);
-    expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100)));
-    expect(scrollIntoView).toHaveBeenCalledOnce();
-    scrollIntoView.mockClear();
+    await waitFor(() =>
+      expect(rowIds(table)).toEqual(expectedRows(mockEvents.slice(100))),
+    );
     await act(async () => {
       await router.navigate({
         to: '/logs',
@@ -941,17 +1016,18 @@ describe('LogsPage', () => {
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(0, 50))),
     );
-    expect(prevBtn.disabled).toBe(true);
-    expect(nextBtn.disabled).toBe(false);
-    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(prevBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(nextBtn.getAttribute('aria-disabled')).toBeNull();
 
     fireEvent.click(nextBtn);
     await waitFor(() =>
       expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(50))),
     );
-    expect(nextBtn.disabled).toBe(true);
+    expect(nextBtn.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(prevBtn);
-    expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(0, 50)));
+    await waitFor(() =>
+      expect(rowIds(table)).toEqual(expectedRows(sessionRows.slice(0, 50))),
+    );
   }, 30_000);
 
   it('keeps historical pages stable while live rows continue arriving', async () => {

@@ -145,7 +145,7 @@ for (const theme of ['light', 'dark']) {
           }),
         );
       if (phone) {
-        await page.getByRole('button', { name: /^Filters/ }).click();
+        await page.getByRole('button', { name: /^Filter/ }).click();
         await page.getByRole('button', { name: /^Harness/ }).click();
       } else {
         await page.getByRole('combobox', { name: 'Filter requests' }).click();

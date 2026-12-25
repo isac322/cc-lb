@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CacheKeepaliveSummary } from '../../../../lib/cacheKeepaliveApi';
-import { useNumbers } from '../../../../lib/numbers';
+import { type Numbers, requestCost, useNumbers } from '../../../../lib/numbers';
 import { cacheKeepaliveSummaryFixture } from '../../../../lib/test-utils/cacheKeepalive-fixtures';
 import { renderRouted } from '../../../../lib/test-utils/routed';
 import {
@@ -25,19 +25,17 @@ function words(overrides: Partial<CacheKeepaliveSummary>) {
 
 describe('keepalive money', () => {
   it.each([
-    [84.9, '+$84.90', '$84.90'],
-    [0.09996, '+$0.10', '$0.10'],
+    [84.9, '+$84.9000', '$84.9000'],
+    [0.071, '+$0.0710', '$0.0710'],
     [0.0326, '+$0.0326', '$0.0326'],
-    [-84.9, '-$84.90', '$84.90'],
+    [-84.9, '-$84.9000', '$84.9000'],
     [0, '$0', '$0'],
     [null, '—', '—'],
-  ])(
-    'rounds %s to cents, or to four decimals below $0.10',
-    (value, signed, plain) => {
-      expect(fmtUsdSigned(value)).toBe(signed);
-      expect(fmtUsdPlain(value)).toBe(plain);
-    },
-  );
+  ])('writes %s of a session with four decimals', (value, signed, plain) => {
+    const numbers = { requestCost } as Numbers;
+    expect(fmtUsdSigned(value, numbers)).toBe(signed);
+    expect(fmtUsdPlain(value, numbers)).toBe(plain);
+  });
 
   it.each([
     [3.53, 'Saved $3.53'],

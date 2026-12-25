@@ -3,17 +3,18 @@
 // optional groups. The open row is filled, with an accent mark. The list is
 // one Tab stop: arrows move between rows, Enter opens one and hands focus to
 // the detail's title, and going back returns focus to the row.
+
+import type { LinkProps } from '@tanstack/react-router';
 import { Button as SdkButton } from '@ui-sdk/react/button';
-import {
-  Popover,
-  PopoverClose,
-  PopoverContent,
-  PopoverTrigger,
-} from '@ui-sdk/react/popover';
+import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
+import { Radio, RadioGroup } from '@ui-sdk/react/radio';
 import { ArrowUpDown, Check, SlidersHorizontal, X } from 'lucide-react';
 import {
+  createContext,
+  type FocusEvent,
   Fragment,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   useContext,
   useLayoutEffect,
@@ -32,6 +33,7 @@ import {
   Skeleton,
   SteadyLabel,
 } from './primitives';
+import { hasSelectedText, useLinkHref, wantsNewTab } from './rowLink';
 import { SearchInput } from './SearchInput';
 import { Select, type SelectOption } from './Select';
 
@@ -79,22 +81,22 @@ export function applyEntityListView<T, F extends string, S extends string>(
   const toolbar =
     config.alwaysShowToolbar === true ||
     items.length >= ENTITY_LIST_TOOLBAR_MIN_ITEMS;
-  const needle = toolbar ? view.q.trim().toLowerCase() : '';
+  const words = toolbar
+    ? view.q.toLowerCase().split(/\s+/).filter(Boolean)
+    : [];
   const filter = toolbar ? view.filter : config.defaultFilter;
   const keep = config.filters[filter] ?? config.filters[config.defaultFilter];
   const compare = config.sorts[view.sort];
-  const visible = items.filter(
-    (item) =>
-      keep(item) &&
-      (needle === '' ||
-        config
-          .searchText(item)
-          .some((text) => text?.toLowerCase().includes(needle))),
-  );
+  const visible = items.filter((item) => {
+    if (!keep(item)) return false;
+    if (words.length === 0) return true;
+    const texts = config.searchText(item).map((text) => text?.toLowerCase());
+    return words.every((word) => texts.some((text) => text?.includes(word)));
+  });
   if (compare) visible.sort(compare);
   return {
     visible,
-    narrowed: needle !== '' || filter !== config.defaultFilter,
+    narrowed: words.length > 0 || filter !== config.defaultFilter,
     toolbar,
   };
 }
@@ -122,7 +124,7 @@ export interface EntityListRowContent {
   trailing?: ReactNode;
   /** The second line. It wraps; a status is never cut off. */
   caption?: ReactNode;
-  /** Full value for the truncated line(s); defaults to the name. */
+  /** On hover, what the row does not show itself, such as an address. */
   title?: string;
   /** Additional screen-reader-only state copy. */
   srOnly?: ReactNode;
@@ -137,6 +139,8 @@ export interface EntityListToolbarProps<F extends string, S extends string> {
   onViewChange: (next: Partial<EntityListView<F, S>>) => void;
   /** Resets search and filter; sort is a preference and stays. */
   onClear: () => void;
+  /** A filter is set, with or without a search; needed with `toolbarSlot`. */
+  filtered?: boolean;
 }
 
 export interface EntityListProps<T, F extends string, S extends string> {
@@ -161,7 +165,10 @@ export interface EntityListProps<T, F extends string, S extends string> {
   getId: (item: T) => string;
   renderRow: (item: T) => EntityListRowContent;
   selectedId: string | undefined;
+  /** A plain click or Enter on a row. */
   onSelect: (id: string) => void;
+  /** The address of a row, which makes it a real link. */
+  rowLink?: (item: T) => LinkProps;
   /** First-run state when there is nothing at all. */
   empty: ReactNode;
   /** Replaces the list and its toolbar when access to the data was denied. */
@@ -223,29 +230,53 @@ type Choices<T extends string> = {
   onChange: (value: T) => void;
 };
 
+/** One choice of a filter or sort; arrows change it, like any radio group. */
 function Options<T extends string>({
+  title,
   value,
   options,
   onChange,
-  close,
-}: Choices<T> & { close?: boolean }) {
-  const Option = close ? PopoverClose : SdkButton;
-  return options.map(({ id, label }) => (
-    <Option
-      key={id}
-      type="button"
-      onClick={() => void onChange(id)}
-      className={cx(
-        'flex min-h-8 w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body transition-colors max-lg:min-h-11',
-        value === id
-          ? 'font-medium text-text'
-          : 'text-text-muted hover:bg-hover-bg hover:text-text',
-      )}
+  onPick,
+}: Choices<T> & {
+  title: string;
+  /** After a click or Enter, but not while arrowing through. */
+  onPick?: () => void;
+}) {
+  return (
+    <RadioGroup
+      aria-label={title}
+      value={value}
+      onValueChange={(next) => {
+        const option = options.find(({ id }) => id === next);
+        if (option && option.id !== value) onChange(option.id);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') onPick?.();
+      }}
+      loop
     >
-      <span>{label}</span>
-      {value === id ? <Check className="size-4" aria-hidden="true" /> : null}
-    </Option>
-  ));
+      {options.map(({ id, label }) => (
+        <Radio
+          key={id}
+          value={id}
+          onClick={(event: MouseEvent) => {
+            if (event.detail > 0) onPick?.();
+          }}
+          className={cx(
+            'press flex min-h-8 w-full cursor-pointer items-center justify-between rounded-sm px-2 py-1.5 text-left text-body transition-colors focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 max-lg:min-h-11',
+            value === id
+              ? 'font-medium text-text'
+              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+          )}
+        >
+          <span>{label}</span>
+          {value === id ? (
+            <Check className="size-4" aria-hidden="true" />
+          ) : null}
+        </Radio>
+      ))}
+    </RadioGroup>
+  );
 }
 
 export function EntityFilter<T extends string>({
@@ -254,18 +285,30 @@ export function EntityFilter<T extends string>({
 }: Choices<T> & { title: string }) {
   return (
     <div className="not-first:border-t not-first:border-row not-first:pt-2">
-      <div className="px-2 pb-1 text-overline text-text-faint">{title}</div>
-      <Options {...choices} />
+      <div
+        aria-hidden="true"
+        className="px-2 pb-1 text-overline text-text-faint"
+      >
+        {title}
+      </div>
+      <Options title={title} {...choices} />
     </div>
   );
+}
+
+/** "Showing 3 of 16", from the list to the toolbar that shares its line. */
+const ListCount = createContext<ReactNode>(null);
+
+export interface ActiveFilter {
+  label: string;
+  onRemove: () => void;
 }
 
 export function EntityToolbar<T extends string>({
   entity,
   query,
   onSearch,
-  activeLabels,
-  onClear,
+  activeFilters,
   sort,
   action,
   wide = false,
@@ -274,17 +317,40 @@ export function EntityToolbar<T extends string>({
   entity: 'principal' | 'upstream';
   query: string;
   onSearch: (query: string) => void;
-  activeLabels: string[];
-  onClear: () => void;
+  /** Each filter that is set; its chip removes that one. */
+  activeFilters: readonly ActiveFilter[];
   sort: Choices<T> & { label: string };
   /** The primary action, beside the search. */
   action?: ReactNode;
-  /** One wrapping row for a full-width page instead of the list's two. */
+  /** One wrapping row for a full-width page instead of the list's rows. */
   wide?: boolean;
   children: ReactNode;
 }) {
   const upstream = entity === 'upstream';
-  const summary = activeLabels.join(' · ');
+  const count = useContext(ListCount);
+  const [sortOpen, setSortOpen] = useState(false);
+  const filterRef = useRef<HTMLButtonElement>(null);
+  const chips = activeFilters.map(({ label, onRemove }) => (
+    <span
+      key={label}
+      data-testid={`${entity}-active-filter-pill`}
+      className="inline-flex min-h-6 max-w-full items-center gap-1 rounded-sm bg-raise pl-2 text-caption text-text"
+    >
+      <span className="min-w-0 wrap-anywhere">{label}</span>
+      <SdkButton
+        type="button"
+        aria-label={`Clear filter: ${label}`}
+        onClick={() => {
+          // The chip goes away with its filter.
+          filterRef.current?.focus();
+          onRemove();
+        }}
+        className="press inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0 max-lg:size-11"
+      >
+        <X className="size-3" aria-hidden="true" />
+      </SdkButton>
+    </span>
+  ));
   return (
     <div
       className={cx('flex gap-2', wide ? 'flex-wrap items-center' : 'flex-col')}
@@ -310,13 +376,17 @@ export function EntityToolbar<T extends string>({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <Popover>
             <PopoverTrigger
+              ref={filterRef}
               type="button"
               data-testid={`${entity}-filter-trigger`}
               className={cx(
-                buttonClassName(summary ? 'secondary' : 'ghost', 'sm'),
+                buttonClassName(
+                  activeFilters.length > 0 ? 'secondary' : 'ghost',
+                  'sm',
+                ),
                 'px-2',
                 // The words start on the column, not the empty button.
-                !summary && !wide && '-ml-2',
+                activeFilters.length === 0 && !wide && '-ml-2',
               )}
             >
               <SlidersHorizontal className="size-3.5" aria-hidden="true" />
@@ -325,38 +395,16 @@ export function EntityToolbar<T extends string>({
             <PopoverContent
               align="start"
               sideOffset={6}
+              aria-label={`Filter ${entity}s`}
               data-testid={`${entity}-filter-popover`}
               className="glass-strong z-50 max-h-(--available-height) w-64 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-md p-2.5 outline-none"
             >
               <div className="space-y-2.5">{children}</div>
             </PopoverContent>
           </Popover>
-          {summary ? (
-            <span
-              data-testid={`${entity}-active-filter-pill`}
-              className={cx(
-                'inline-flex min-h-6 items-center gap-1 rounded-sm bg-raise pl-2 pr-1 text-caption text-text',
-                wide
-                  ? 'max-w-full'
-                  : upstream
-                    ? 'max-w-[11rem]'
-                    : 'max-w-[9.5rem]',
-              )}
-              title={summary}
-            >
-              <span className="truncate">{summary}</span>
-              <SdkButton
-                type="button"
-                aria-label="Clear active filters"
-                onClick={() => void onClear()}
-                className="touch-target inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0"
-              >
-                <X className="size-3" aria-hidden="true" />
-              </SdkButton>
-            </span>
-          ) : null}
+          {wide ? chips : null}
         </div>
-        <Popover>
+        <Popover open={sortOpen} onOpenChange={setSortOpen}>
           <PopoverTrigger
             type="button"
             data-testid={`${entity}-sort-trigger`}
@@ -373,16 +421,28 @@ export function EntityToolbar<T extends string>({
           <PopoverContent
             align="end"
             sideOffset={6}
+            aria-label={`Sort ${entity}s`}
             data-testid={`${entity}-sort-popover`}
             className={cx(
               'glass-strong z-50 max-w-[calc(100vw-2rem)] rounded-md p-1.5 outline-none',
               upstream ? 'w-48' : 'w-44',
             )}
           >
-            <Options {...sort} close />
+            <Options
+              title={`Sort ${entity}s`}
+              {...sort}
+              onPick={() => setSortOpen(false)}
+            />
           </PopoverContent>
         </Popover>
       </div>
+      {wide ? null : (
+        // The line is always there, so the first filter moves no row.
+        <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1">
+          {count}
+          {chips}
+        </div>
+      )}
     </div>
   );
 }
@@ -453,6 +513,7 @@ export function EntityList<T, F extends string, S extends string>({
   renderRow,
   selectedId,
   onSelect,
+  rowLink,
   empty,
   unavailable,
   skeletonTestId,
@@ -460,7 +521,8 @@ export function EntityList<T, F extends string, S extends string>({
   className,
 }: EntityListProps<T, F, S>) {
   const panes = useContext(SplitPaneContext);
-  const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+  const linkHref = useLinkHref();
+  const rowRefs = useRef(new Map<string, HTMLElement>());
   // Where the arrow keys are; the Tab stop falls back to the open row, then
   // to the first one.
   const [focusId, setFocusId] = useState<string | null>(null);
@@ -487,6 +549,43 @@ export function EntityList<T, F extends string, S extends string>({
     }
     open.current = selectedId && index >= 0 ? { id: selectedId, index } : null;
   }, [ids, selectedId]);
+
+  // A row opened from elsewhere (a link, Back, a new object) comes into view;
+  // one that was clicked is in view already.
+  const openedHere = useRef<string | null>(null);
+  const present = selectedId !== undefined && ids.includes(selectedId);
+  useLayoutEffect(() => {
+    if (!present || openedHere.current === selectedId) return;
+    openedHere.current = null;
+    rowRefs.current.get(selectedId)?.scrollIntoView?.({ block: 'nearest' });
+  }, [present, selectedId]);
+
+  const openRow = (id: string) => {
+    openedHere.current = id;
+    focusDetailTitle(id);
+    onSelect(id);
+  };
+
+  // From the search, Down steps into the rows and Enter opens the first one.
+  const onSearchKeyDown = (event: KeyboardEvent) => {
+    const { target, key } = event;
+    if (
+      !(target instanceof HTMLInputElement) ||
+      target.type !== 'search' ||
+      event.nativeEvent.isComposing
+    ) {
+      return;
+    }
+    const first = ids[0];
+    if (first === undefined || loading) return;
+    if (key === 'ArrowDown') {
+      event.preventDefault();
+      rowRefs.current.get(first)?.focus();
+    } else if (key === 'Enter' && target.value.trim() !== '') {
+      event.preventDefault();
+      openRow(first);
+    }
+  };
 
   const onRowKeyDown = (event: KeyboardEvent, id: string) => {
     const index = ids.indexOf(id);
@@ -550,35 +649,31 @@ export function EntityList<T, F extends string, S extends string>({
     const id = getId(item);
     const row = renderRow(item);
     const selected = id === selectedId;
-    const button = (
-      <SdkButton
-        ref={(node) => {
-          if (node) rowRefs.current.set(id, node);
-          else rowRefs.current.delete(id);
-        }}
-        type="button"
-        tabIndex={id === stopId ? 0 : -1}
-        onFocus={() => setFocusId(id)}
-        onBlur={(event) => {
-          const next = event.relatedTarget;
-          const list = event.currentTarget.closest('[data-entity-rows]');
-          if (!(next instanceof Node) || !list?.contains(next)) {
-            setFocusId(null);
-          }
-        }}
-        onKeyDown={(event) => onRowKeyDown(event, id)}
-        onClick={() => {
-          focusDetailTitle(id);
-          onSelect(id);
-        }}
-        aria-current={selected ? 'true' : undefined}
-        title={row.hint ? undefined : row.title}
-        data-entity-id={id}
-        className={cx(
-          ENTITY_LIST_ROW_CLASS,
-          'scroll-my-8 hover:bg-hover-bg focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
-        )}
-      >
+    const props = {
+      ref: (node: HTMLElement | null) => {
+        if (node) rowRefs.current.set(id, node);
+        else rowRefs.current.delete(id);
+      },
+      tabIndex: id === stopId ? 0 : -1,
+      onFocus: () => setFocusId(id),
+      onBlur: (event: FocusEvent<HTMLElement>) => {
+        const next = event.relatedTarget;
+        const list = event.currentTarget.closest('[data-entity-rows]');
+        if (!(next instanceof Node) || !list?.contains(next)) {
+          setFocusId(null);
+        }
+      },
+      onKeyDown: (event: KeyboardEvent) => onRowKeyDown(event, id),
+      'aria-current': selected ? ('true' as const) : undefined,
+      title: row.hint || row.title === row.name ? undefined : row.title,
+      'data-entity-id': id,
+      className: cx(
+        ENTITY_LIST_ROW_CLASS,
+        'scroll-my-8 hover:bg-hover-bg focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
+      ),
+    };
+    const content = (
+      <>
         {row.leading != null ? (
           <span className="flex h-5 shrink-0 items-center text-text-muted">
             {row.leading}
@@ -609,6 +704,26 @@ export function EntityList<T, F extends string, S extends string>({
         {row.srOnly != null ? (
           <span className="sr-only">{row.srOnly}</span>
         ) : null}
+      </>
+    );
+    const button = rowLink ? (
+      <a
+        {...props}
+        href={linkHref(rowLink(item))}
+        // A drag selects the text instead of moving the link.
+        draggable={false}
+        className={cx(props.className, 'select-text')}
+        onClick={(event) => {
+          if (wantsNewTab(event)) return;
+          event.preventDefault();
+          if (!hasSelectedText(event.currentTarget)) openRow(id);
+        }}
+      >
+        {content}
+      </a>
+    ) : (
+      <SdkButton {...props} type="button" onClick={() => openRow(id)}>
+        {content}
       </SdkButton>
     );
     return (
@@ -624,9 +739,22 @@ export function EntityList<T, F extends string, S extends string>({
     );
   };
 
+  const countText = (
+    <span
+      role="status"
+      data-testid="entity-list-result-line"
+      className="text-caption text-text-muted tabular-nums"
+    >
+      {narrowed
+        ? `Showing ${visible.length} of ${totalCount}`
+        : `${totalCount} ${noun}`}
+    </span>
+  );
+
   return (
     <aside
       aria-label={`${title} list`}
+      onKeyDown={onSearchKeyDown}
       className={cx(
         'flex min-h-0 flex-col overflow-y-auto',
         paneClass,
@@ -655,7 +783,9 @@ export function EntityList<T, F extends string, S extends string>({
         />
         {showToolbar ? (
           toolbarSlot !== undefined ? (
-            toolbarSlot
+            <ListCount.Provider value={countText}>
+              {toolbarSlot}
+            </ListCount.Provider>
           ) : (
             <Toolbar
               noun={noun}
@@ -665,15 +795,8 @@ export function EntityList<T, F extends string, S extends string>({
           )
         ) : null}
       </div>
-      {showToolbar && narrowed ? (
-        <div
-          className="shrink-0 px-4 py-1 text-caption text-text-muted md:px-6"
-          data-testid="entity-list-result-line"
-        >
-          <span role="status" className="tabular-nums">
-            Showing {visible.length} of {totalCount}
-          </span>
-        </div>
+      {showToolbar && narrowed && toolbarSlot === undefined ? (
+        <div className="shrink-0 px-4 py-1 md:px-6">{countText}</div>
       ) : null}
       <div
         className={cx(
@@ -691,7 +814,12 @@ export function EntityList<T, F extends string, S extends string>({
           <div className="px-3">{empty}</div>
         ) : visible.length === 0 ? (
           <div className="px-3" data-testid="entity-list-no-match">
-            <NoMatches noun={noun} query={query} onClear={clear} />
+            <NoMatches
+              noun={noun}
+              query={query}
+              filtered={toolbar.filtered}
+              onClear={clear}
+            />
           </div>
         ) : (
           <div data-entity-rows="">

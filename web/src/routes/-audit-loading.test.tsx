@@ -29,7 +29,10 @@ vi.mock('@tanstack/react-router', async () => ({
   Link: (await import('../lib/test-utils/router')).Link,
   useNavigate: () => navigate,
   // No entry counts as opened here, so closing writes to the URL.
-  useRouter: () => ({ history: { location: { state: {} } } }),
+  useRouter: () => ({
+    history: { location: { state: {} }, createHref: (href: string) => href },
+    buildLocation: () => ({ publicHref: '/audit' }),
+  }),
 }));
 
 const AuditComponent = AuditRoute.options.component as React.ComponentType;
@@ -269,7 +272,8 @@ test('the range presets end with All, and 6h counts back from now', async () => 
 
   fireEvent.click(within(group).getByRole('radio', { name: '6h' }));
   const since = Math.floor(NOW.getTime() / 1000) - 6 * 3600;
-  expect(currentSearch).toEqual({ since, until: undefined, range: '6h' });
+  // A fixed start would make a saved link show other hours than it says.
+  expect(currentSearch).toEqual({ range: '6h' });
   // The reader keeps their place.
   expect(navigate).toHaveBeenLastCalledWith(
     expect.objectContaining({ resetScroll: false }),
@@ -477,8 +481,8 @@ test('scrolling loads older entries once, keeps the list on failure and retries'
   expect(rows()).toEqual(previous);
 
   await act(async () => pending.resolve(unavailable()));
-  expect((await screen.findByRole('alert')).textContent).toBe(
-    'Could not load older entries.',
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    'Could not load older entries',
   );
   expect(rows()).toEqual(previous);
   expect(intersect).toBeUndefined();
@@ -653,4 +657,29 @@ test('an open entry is in the URL as its own step, and stepping stays in it', as
   expect(navigate).toHaveBeenLastCalledWith(
     expect.objectContaining({ replace: true }),
   );
+});
+
+test('a preset counts back from now, whatever start an old link carries', async () => {
+  answers = [auditPage([])];
+  const search = AuditRoute.options.validateSearch as unknown as {
+    parse: (search: Search) => Search;
+  };
+  renderAudit(search.parse({ range: '1h', since: 5 }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(params(0).since).toBe(String(NOW.getTime() / 1000 - 3600));
+});
+
+test('Refresh keeps the open entry', async () => {
+  answers = [
+    auditPage([{ id: 'a', action: 'config_draft_put' }]),
+    auditPage([{ id: 'a', action: 'config_draft_put' }]),
+  ];
+  renderAudit();
+  await waitFor(() => expect(rows()).toHaveLength(1));
+  fireEvent.click(rows()[0] as HTMLElement);
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(screen.getByTestId('audit-refresh'));
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(dialog.textContent).toContain('edited a settings draft');
+  expect(currentSearch).toEqual({ entry: 'a~961286400' });
 });

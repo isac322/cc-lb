@@ -546,12 +546,17 @@ test.describe('WarmupCard', () => {
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.getByTestId('warmup-plugin-select').click();
     await page.getByRole('option', { name: 'anthropic-shape-v2', exact: true }).click();
+    // The previous plugin has settings, which the change would lose.
+    const dialog = page.getByRole('alertdialog', { name: 'Use anthropic-shape-v2 instead of Unknown plugin previous-shape?' });
+    await expect(dialog).toContainText('The plugin’s saved settings.');
+    expect(patchBody).toBeUndefined();
+    await dialog.getByRole('button', { name: 'Replace plugin', exact: true }).click();
 
     await expect.poll(() => patchBody).toEqual({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config: {} } });
     expect(ifMatch).toBe(`W/"${specRevision}"`);
     await testInfo.attach('scenario-6-patch-body.json', { body: JSON.stringify(patchBody, null, 2), contentType: 'application/json' });
     await expect(page.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');
-    await expect(page.getByText(COPY.dialectPluginSaveSuccess)).toBeVisible();
+    await expect(page.getByText('Warm-up of oauth-healthy uses anthropic-shape-v2', { exact: true })).toBeVisible();
     await expect(page.getByText('with its own settings', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-6-plugin-save.png'), fullPage: true });
@@ -582,7 +587,7 @@ test.describe('WarmupCard', () => {
     await expect.poll(() => deleteUrl).toBe('/admin/v1/upstreams/oauth-healthy/warmup-dialect-plugin');
     expect(ifMatch).toBe(`W/"${specRevision}"`);
     await expect(page.getByTestId('warmup-plugin-select')).toContainText(COPY.defaultPluginOption);
-    await expect(page.getByText(COPY.dialectPluginClearSuccess)).toBeVisible();
+    await expect(page.getByText('Warm-up of oauth-healthy uses the default request', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-7-plugin-clear.png'), fullPage: true });
   });

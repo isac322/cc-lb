@@ -1,8 +1,16 @@
-import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import {
+  createFileRoute,
+  Link,
+  stripSearchParams,
+  useNavigate,
+} from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { parseConnectSearch } from '../components/connect/connectSearch';
+import {
+  type ConnectAddress,
+  parseConnectSearch,
+} from '../components/connect/connectSearch';
 import { ProviderEndpoints } from '../components/connect/ProviderEndpoints';
 import { LinkNotices, SetupProblem } from '../components/connect/SetupProblem';
 import { SetupText } from '../components/connect/SetupText';
@@ -19,9 +27,17 @@ import {
   SECTION_LINK_CLASS,
   Skeleton,
 } from '../components/ui/primitives';
+import { useOrdinaryPermission } from '../lib/authSession';
+import type { PreviewSearch } from '../lib/previewControls';
 
 export const Route = createFileRoute('/connect')({
   validateSearch: parseConnectSearch,
+  // Filters of other pages have no meaning in a link that is handed on.
+  search: {
+    middlewares: [
+      stripSearchParams<ConnectAddress & PreviewSearch>(['range', 'provider']),
+    ],
+  },
   component: ConnectPage,
 });
 
@@ -39,6 +55,8 @@ function ConnectPage() {
   );
   const optionsId = useId();
   const optionsRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLDivElement>(null);
+  const canIssue = useOrdinaryPermission()('principal_keys:issue');
   const [open, setOpen] = useState(false);
   // A wrong value opens the options, and fixing it does not close them.
   const invalid = setup.invalidField !== null;
@@ -60,7 +78,8 @@ function ConnectPage() {
           ) : (
             <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-body text-text-muted [overflow-wrap:anywhere]">
               <span>{signInSummary(setup)}</span>
-              {setup.authKind === 'static' &&
+              {canIssue &&
+              setup.authKind === 'static' &&
               !setup.undecided &&
               setup.problem !== 'keys-off' &&
               setup.problem !== 'principal-missing' ? (
@@ -78,11 +97,12 @@ function ConnectPage() {
             variant="ghost"
             className="-mr-3"
             aria-expanded={shown}
-            aria-controls={
-              shown ? `${optionsId} ${optionsId}-endpoints` : undefined
-            }
-            // A wrong value keeps its field in view.
-            onClick={() => setOpen(!shown || invalid)}
+            aria-controls={shown ? optionsId : undefined}
+            // A wrong value keeps the options open; it is where to go.
+            onClick={() => {
+              if (invalid) focusOption('[aria-invalid=true]');
+              else setOpen(!shown);
+            }}
             iconRight={
               <ChevronDown
                 aria-hidden="true"
@@ -124,25 +144,35 @@ function ConnectPage() {
                   });
                   focusOption('[role=radio][aria-checked=true]');
                 }}
+                onEnterOrigin={() => {
+                  flushSync(() => setOpen(true));
+                  focusOption('input[type=url]');
+                }}
               />
-              <LinkNotices setup={setup} />
+              <LinkNotices
+                setup={setup}
+                onDropValues={() => {
+                  flushSync(setup.dropLinkValues);
+                  textRef.current?.querySelector('button')?.focus();
+                }}
+              />
               {setup.input ? (
-                <SetupText
-                  input={setup.input}
-                  format={setup.format}
-                  invalidField={setup.invalidField}
-                  onInvalid={() => focusOption('[aria-invalid=true]')}
-                />
+                <div ref={textRef}>
+                  <SetupText
+                    input={setup.input}
+                    format={setup.format}
+                    invalidField={setup.invalidField}
+                    onInvalid={() => focusOption('[aria-invalid=true]')}
+                  />
+                </div>
               ) : null}
             </>
           )}
         </div>
         {/* Below the text, so that the open options keep it in view. */}
-        {shown ? (
-          <div id={`${optionsId}-endpoints`} className="mt-10">
-            <ProviderEndpoints
-              origin={setup.errors.origin ? '' : setup.origin}
-            />
+        {shown && setup.origin.trim() && !setup.errors.origin ? (
+          <div className="mt-10">
+            <ProviderEndpoints origin={setup.origin} />
           </div>
         ) : null}
       </div>

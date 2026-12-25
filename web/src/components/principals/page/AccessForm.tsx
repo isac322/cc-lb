@@ -42,6 +42,7 @@ export function AccessForm({
   error,
   saving,
   locked,
+  unchanged,
   onKeepMine,
   onCancel,
   onSubmit,
@@ -56,6 +57,8 @@ export function AccessForm({
   saving: boolean;
   /** Another write to this principal is in flight. */
   locked: boolean;
+  /** There is nothing to save yet. */
+  unchanged: boolean;
   onKeepMine: () => void;
   onCancel: () => void;
   onSubmit: () => void;
@@ -67,7 +70,7 @@ export function AccessForm({
       className="flex min-w-0 flex-col gap-4 pb-3"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!saving && !locked && !conflict) onSubmit();
+        if (!saving && !locked && !conflict && !unchanged) onSubmit();
       }}
     >
       {children}
@@ -93,8 +96,9 @@ export function AccessForm({
         <Button
           type="submit"
           variant="primary"
+          data-save=""
           loading={saving}
-          disabled={locked || conflict}
+          disabled={locked || conflict || unchanged}
         >
           {saving ? 'Saving...' : 'Save'}
         </Button>

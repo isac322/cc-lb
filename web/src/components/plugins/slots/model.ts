@@ -1,3 +1,4 @@
+import type { ProviderFamily } from '../../../lib/providers';
 import type {
   ChainSlot,
   PluginEntry,
@@ -85,4 +86,42 @@ export function usesSummary(references: readonly PluginReference[]): string {
 
 export function supportsSlot(plugin: PluginEntry, slot: ChainSlot): boolean {
   return Boolean(plugin.supported_slots?.includes(slot));
+}
+
+/** Whether it can change the warm-up requests of this provider's upstreams. */
+export function supportsWarmup(
+  plugin: PluginEntry,
+  provider: ProviderFamily,
+): boolean {
+  return (
+    supportsSlot(plugin, 'shape') && `shape_${provider}` in plugin.hook_metadata
+  );
+}
+
+/** Part of cc-lb itself: it has no file, so its size and hash mean nothing. */
+export function isShipped(plugin: PluginEntry): boolean {
+  return Boolean(plugin.is_builtin) && plugin.size_bytes === 0;
+}
+
+const REFERENCE_ORDER: PluginReference['kind'][] = [
+  'default_principal_plugin_chain',
+  'plugin_chain',
+  'upstream_warmup_dialect',
+];
+
+/** The defaults first, then principals and upstreams by name. */
+export function sortReferences(
+  references: readonly PluginReference[],
+): PluginReference[] {
+  const name = (reference: PluginReference) =>
+    reference.principal_name ??
+    reference.upstream_name ??
+    reference.principal_id ??
+    reference.upstream_id ??
+    '';
+  return [...references].sort(
+    (a, b) =>
+      REFERENCE_ORDER.indexOf(a.kind) - REFERENCE_ORDER.indexOf(b.kind) ||
+      name(a).localeCompare(name(b), undefined, { numeric: true }),
+  );
 }

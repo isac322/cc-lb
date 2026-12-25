@@ -1,15 +1,15 @@
-import { ChevronLeft, KeyRound } from 'lucide-react';
-import { type ReactNode, useContext } from 'react';
+import { KeyRound } from 'lucide-react';
+import type { ReactNode } from 'react';
 import {
   type FederationSigningKey,
   type FederationSigningKeyStatus,
   isPermissionDenied,
 } from '../../../lib/api';
 import { StatusSentence } from '../../kit/StatusSentence';
-import { DetailPane, DetailSection } from '../../ui/DetailPane';
-import { SplitPaneContext } from '../../ui/PageFrame';
+import { DetailHeader, DetailPane, DetailSection } from '../../ui/DetailPane';
+import { LoadFailure } from '../../ui/LoadFailure';
 import { PermissionState } from '../../ui/PermissionState';
-import { Button, EmptyState, Notice, StatusBadge } from '../../ui/primitives';
+import { Button, EmptyState, StatusBadge } from '../../ui/primitives';
 import { RelativeTime } from '../../ui/RelativeTime';
 import {
   EmptyValue,
@@ -19,7 +19,6 @@ import {
   TableHeadCell,
   TableRow,
 } from '../../ui/Table';
-import { errorText } from './errors';
 import { IdentityTable } from './IdentityTable';
 import { SectionSkeleton } from './IssuerDetail';
 import { CopyValue } from './parts';
@@ -40,33 +39,20 @@ export function PlainPane({
   onBack: () => void;
   children: ReactNode;
 }) {
-  const panes = useContext(SplitPaneContext);
   return (
     <DetailPane
       data-testid="federation-detail-scroll"
       header={
-        <header className="shrink-0 px-4 pt-4 pb-5 md:px-6 md:pt-6 lg:px-7">
-          {panes?.sideBySide ? null : (
-            <Button
-              variant="ghost"
-              className="-mt-2 mb-1 -ml-3 max-w-none !whitespace-nowrap"
-              iconLeft={<ChevronLeft strokeWidth={1.75} />}
-              onClick={onBack}
-            >
-              All identity providers
-            </Button>
-          )}
-          <div className="flex min-h-11 items-center lg:min-h-8">
-            <h2
-              tabIndex={-1}
-              data-detail-title={id}
-              className="rounded-xs text-title-page text-text outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-            >
-              {title}
-            </h2>
-          </div>
-          {status ? <div className="mt-1.5">{status}</div> : null}
-        </header>
+        <DetailHeader
+          backLabel="All identity providers"
+          onBack={onBack}
+          title={title}
+          titleId="federation-detail-title"
+          id={id}
+          idLabel={title}
+          statusSentence={status}
+          menu={false}
+        />
       }
     >
       {children}
@@ -133,15 +119,12 @@ export function SigningKeysDetail({
         {isPermissionDenied(keysQuery.error) ? (
           <PermissionState headingLevel={4} />
         ) : keysQuery.isError ? (
-          <Notice
-            tone="danger"
-            title="Could not load the signing keys"
-            action={
-              <Button onClick={() => void keysQuery.refetch()}>Retry</Button>
-            }
-          >
-            {errorText(keysQuery.error, 'The server did not answer.')}
-          </Notice>
+          <LoadFailure
+            what="the signing keys"
+            error={keysQuery.error}
+            onRetry={keysQuery.refetch}
+            retrying={keysQuery.isFetching}
+          />
         ) : !keys ? (
           <SectionSkeleton label="Loading signing keys" />
         ) : keys.length === 0 ? (

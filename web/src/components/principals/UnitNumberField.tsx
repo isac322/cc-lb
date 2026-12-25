@@ -43,7 +43,7 @@ export function inUnits(value: number, units: readonly Unit[]): string {
 
 /**
  * A number and the unit it is in, stored in whole base units. An emptied field
- * reports `emptyValue`.
+ * reports null; what is allowed is up to the caller, who passes `error`.
  */
 export function UnitNumberField({
   label,
@@ -53,8 +53,6 @@ export function UnitNumberField({
   onChange,
   units,
   min = 0,
-  max,
-  emptyValue = null,
   disabled = false,
 }: {
   label: string;
@@ -64,20 +62,14 @@ export function UnitNumberField({
   onChange: (value: number | null) => void;
   units?: readonly Unit[];
   min?: number;
-  max?: number;
-  /** What an emptied field means. */
-  emptyValue?: number | null;
   disabled?: boolean;
 }) {
   const id = useId();
   const [typed, setTyped] = useState<{ text: string; size: number } | null>(
     null,
   );
-  const normalize = (text: string, size: number) => {
-    if (text.trim() === '') return emptyValue;
-    const amount = Math.round(Number(text) * size);
-    return max === undefined ? amount : Math.min(max, Math.max(min, amount));
-  };
+  const normalize = (text: string, size: number) =>
+    text.trim() === '' ? null : Math.round(Number(text) * size);
   // What was typed stays on screen while it still means the stored value.
   const shown =
     typed && normalize(typed.text, typed.size) === value
@@ -113,9 +105,6 @@ export function UnitNumberField({
           aria-invalid={error ? true : undefined}
           aria-describedby={error || hint ? messageId : undefined}
           onChange={(event) => change(event.target.value, shown.size)}
-          onBlur={() => {
-            if (emptyValue !== null || max !== undefined) setTyped(null);
-          }}
           className={cx(INPUT_CLASS, 'min-w-0 flex-1 basis-24 tabular-nums')}
         />
         {units ? (

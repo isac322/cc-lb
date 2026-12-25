@@ -5,8 +5,14 @@ export function scrollParentOf(element: Element | null | undefined): Element {
     if (
       /auto|scroll/.test(getComputedStyle(box).overflowY) &&
       box.scrollHeight > box.clientHeight
-    )
+    ) {
       return box;
+    }
   }
   return document.scrollingElement ?? document.documentElement;
+}
+
+/** Brings `row` to the middle of the box it scrolls in. */
+export function centreRow(row: Element) {
+  row.scrollIntoView({ block: 'center', behavior: 'instant' });
 }

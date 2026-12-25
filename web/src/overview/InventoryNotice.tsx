@@ -1,4 +1,4 @@
-import { Button, Notice } from '../components/ui/primitives';
+import { LoadFailure } from '../components/ui/LoadFailure';
 import { isPermissionDenied } from '../lib/api';
 import { useUpstreams } from '../lib/queries';
 
@@ -10,12 +10,11 @@ export function InventoryNotice() {
   const { data, error, isError, refetch } = useUpstreams();
   if (!isError || isPermissionDenied(error)) return null;
   return (
-    <Notice
-      tone="danger"
-      title="Could not load upstreams"
-      action={<Button onClick={() => void refetch()}>Retry</Button>}
-    >
-      {data ? 'Last list that arrived.' : null}
-    </Notice>
+    <LoadFailure
+      what="upstreams"
+      error={error}
+      onRetry={() => void refetch()}
+      stale={data !== undefined}
+    />
   );
 }

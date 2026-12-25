@@ -42,7 +42,8 @@ export interface ImpactDialogProps {
   children?: ReactNode;
 }
 
-function ImpactList({
+/** What an action stops or loses, for a review outside the dialog too. */
+export function ImpactList({
   heading,
   items,
 }: {

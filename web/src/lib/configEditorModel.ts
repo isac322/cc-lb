@@ -53,6 +53,8 @@ export const CONFIG_EDITOR_CATEGORIES = [
       'bulkhead',
       'prompt_cache_shadow',
       'limit_reservation_ttl',
+      'openai_oauth_compat',
+      'subscription_quota',
     ],
   },
   {
@@ -60,20 +62,13 @@ export const CONFIG_EDITOR_CATEGORIES = [
     label: 'Identity & access',
     description:
       'Admin authentication, proxy keys, inbound federation (OIDC), upstream workload identity (WIF), and OAuth.',
-    roots: [
-      'admin',
-      'proxy_keys',
-      'federation',
-      'upstream_wif',
-      'oauth',
-      'openai_oauth_compat',
-    ],
+    roots: ['admin', 'proxy_keys', 'federation', 'upstream_wif', 'oauth'],
   },
   {
     id: 'quota',
-    label: 'Pricing & quotas',
-    description: 'Price catalog and subscription quota collection.',
-    roots: ['price_catalog', 'subscription_quota'],
+    label: 'Pricing',
+    description: 'Price catalog.',
+    roots: ['price_catalog'],
   },
   {
     id: 'runtime',
@@ -92,6 +87,8 @@ export type ConfigPathMatcher = string;
 export interface ConfigEditorDanger {
   path: ConfigPathMatcher;
   impact: string;
+  /** The value that has none of this impact. */
+  safe?: boolean;
 }
 
 export interface ConfigEditorSectionMetadata {
@@ -368,7 +365,7 @@ export const CONFIG_EDITOR_SECTIONS = [
   },
   {
     id: 'subscription-quota-freshness',
-    categoryId: 'quota',
+    categoryId: 'routing',
     label: 'Subscription quota freshness',
     description: 'How fresh subscription quota data must be for routing.',
     paths: ['subscription_quota.routing_max_staleness_secs'],
@@ -377,7 +374,7 @@ export const CONFIG_EDITOR_SECTIONS = [
   },
   {
     id: 'writer-pipeline',
-    categoryId: 'quota',
+    categoryId: 'routing',
     label: 'Writer pipeline',
     description: 'Batching for the subscription quota writer.',
     paths: ['subscription_quota.writer_*'],
@@ -395,10 +392,12 @@ export const CONFIG_EDITOR_SECTIONS = [
       {
         path: 'observability.log_redaction',
         impact: 'Secrets can end up in the logs.',
+        safe: true,
       },
       {
         path: 'observability.user_prompt_redaction',
         impact: 'Prompts end up in the logs.',
+        safe: true,
       },
     ],
   },
@@ -456,7 +455,7 @@ export const CONFIG_EDITOR_SECTIONS = [
   },
   {
     id: 'openai-oauth-compat',
-    categoryId: 'identity',
+    categoryId: 'routing',
     label: 'OpenAI API compatibility',
     description:
       'How public OpenAI API options are handled on ChatGPT subscription upstreams.',
@@ -476,6 +475,7 @@ export const CONFIG_EDITOR_SECTIONS = [
       {
         path: 'federation.allow_loopback_jwks_http',
         impact: 'For local testing only.',
+        safe: false,
       },
     ],
   },
@@ -576,6 +576,8 @@ export interface ConfigLeafClassification {
   advanced: boolean;
   dangerous: boolean;
   dangerImpact: string | null;
+  /** The value without the danger, when there is one. */
+  safeValue?: boolean;
   presentation: ConfigLeafPresentation;
   unit: ConfigLeafUnit | null;
 }
@@ -727,10 +729,12 @@ function matchClassification(
         'runtime')
       : (CONFIG_EDITOR_CATEGORIES.at(-1)?.id ?? 'runtime'));
   let dangerImpact: string | null = null;
+  let safeValue: boolean | undefined;
   for (const entry of CONFIG_EDITOR_SECTION_LIST) {
     for (const danger of entry.danger) {
       if (matchPathSegments(danger.path.split('.'), segments)) {
         dangerImpact = danger.impact;
+        safeValue = danger.safe;
         break;
       }
     }
@@ -755,6 +759,7 @@ function matchClassification(
     advanced,
     dangerous: dangerImpact !== null,
     dangerImpact,
+    ...(safeValue === undefined ? {} : { safeValue }),
     presentation,
     unit,
   };
@@ -770,8 +775,6 @@ export type ConfigScalarCheck =
     }
   | { kind: 'string'; required: boolean };
 
-const HOSTNAME_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-
 function isValidIpv6(host: string): boolean {
   if (!/^[0-9A-Fa-f:.]+$/.test(host) || !host.includes(':')) return false;
   try {
@@ -782,26 +785,23 @@ function isValidIpv6(host: string): boolean {
   }
 }
 
-function isValidHost(host: string): boolean {
-  if (/^[\d.]+$/.test(host)) {
-    const octets = host.split('.');
-    return (
-      octets.length === 4 &&
-      octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)
-    );
-  }
+function isValidIpv4(host: string): boolean {
+  const octets = host.split('.');
   return (
-    host.length <= 253 &&
-    host.split('.').every((label) => HOSTNAME_LABEL.test(label))
+    octets.length === 4 &&
+    octets.every(
+      (octet) => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255,
+    )
   );
 }
 
 const ADDRESS_FORMAT_MESSAGE =
-  'Enter host:port, e.g. 127.0.0.1:8080, [::1]:8080, or localhost:8080.';
+  'Enter an IP address and port, e.g. 127.0.0.1:8080 or [::1]:8080.';
 
 /**
- * Local check for a `host:port` socket address: IPv4, bracketed IPv6, or a
- * hostname, with a port in 1–65535. Returns an error message, or null.
+ * Local check for a socket address: IPv4 or bracketed IPv6 with a port in
+ * 1–65535. The server resolves no host names here. Returns an error message,
+ * or null.
  */
 function checkSocketAddress(input: string): string | null {
   let host: string;
@@ -817,7 +817,7 @@ function checkSocketAddress(input: string): string | null {
     if (separator <= 0) return ADDRESS_FORMAT_MESSAGE;
     host = input.slice(0, separator);
     port = input.slice(separator + 1);
-    if (!isValidHost(host)) return ADDRESS_FORMAT_MESSAGE;
+    if (!isValidIpv4(host)) return ADDRESS_FORMAT_MESSAGE;
   }
   if (!/^\d{1,5}$/.test(port)) return ADDRESS_FORMAT_MESSAGE;
   const portNumber = Number(port);
@@ -1891,7 +1891,7 @@ export interface ConfigSettingText {
   inverted?: true;
   /** Zero means something else than a very small value. */
   zero?: { label?: string; risk?: string };
-  /** Words for enum values. */
+  /** Words for enum values. A free text with options takes nothing else. */
   options?: Readonly<Record<string, string>>;
   /** The usual values of a free text, offered as a list before typing one. */
   choices?: {
@@ -1903,6 +1903,16 @@ export interface ConfigSettingText {
     risk: string;
   };
 }
+
+/** PostgreSQL's own words; cc-lb does not start with any other. */
+const TLS_MODE_OPTIONS = {
+  disable: 'disable',
+  allow: 'allow',
+  prefer: 'prefer',
+  require: 'require',
+  'verify-ca': 'verify-ca',
+  'verify-full': 'verify-full',
+} as const;
 
 const COMPAT_OPTIONS = {
   coerce: 'Change to a supported value',
@@ -2001,10 +2011,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   ['storage.pool.statement_timeout_secs', { name: 'Query timeout' }],
   [
     'storage.pool.sslmode',
-    {
-      name: 'Database TLS mode',
-      help: 'disable, allow, prefer, require, verify-ca or verify-full.',
-    },
+    { name: 'Database TLS mode', options: TLS_MODE_OPTIONS },
   ],
   [
     'storage.pool.pgbouncer_transaction_pooling',
@@ -2148,16 +2155,13 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   ['scheduler.separate_pool.statement_timeout_secs', { name: 'Query timeout' }],
   [
     'scheduler.separate_pool.sslmode',
-    {
-      name: 'Database TLS mode',
-      help: 'disable, allow, prefer, require, verify-ca or verify-full.',
-    },
+    { name: 'Database TLS mode', options: TLS_MODE_OPTIONS },
   ],
   ['upstream_affinity.ttl_days', { name: 'Remember the upstream for' }],
   [
     'upstream_affinity.unavailable_openai_reasoning_owner',
     {
-      name: 'When that OpenAI upstream is off',
+      name: "When a conversation's OpenAI upstream is off",
       help: "Only that upstream can open the conversation's encrypted reasoning.",
       options: {
         fail_closed: 'Refuse the request',
@@ -2168,7 +2172,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   [
     'upstream_affinity.unknown_openai_reasoning',
     {
-      name: 'When the OpenAI upstream is unknown',
+      name: "When a conversation's OpenAI upstream is unknown",
       help: 'For encrypted reasoning of unknown origin.',
       options: { fail_closed: 'Refuse the request', hybrid: 'Try to continue' },
     },
@@ -2236,7 +2240,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   ],
   [
     'admin.auth.providers.*.team_domain',
-    { name: 'Team domain', help: '<team>.cloudflareaccess.com' },
+    { name: 'Team domain', help: 'https://<team>.cloudflareaccess.com' },
   ],
   ['admin.auth.providers.*.audiences', { name: 'Audience tags' }],
   ['admin.auth.providers.*.header', { name: 'Token header' }],
@@ -2254,20 +2258,8 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     'federation.allow_loopback_jwks_http',
     { name: 'Allow plain HTTP keys from this host' },
   ],
-  [
-    'federation.issuers',
-    {
-      name: 'Identity providers in the file',
-      help: 'Added to the ones on the Federation page at startup.',
-    },
-  ],
-  [
-    'federation.rules',
-    {
-      name: 'Federation rules in the file',
-      help: 'Added to the ones on the Federation page at startup.',
-    },
-  ],
+  ['federation.issuers', { name: 'Identity providers in the file' }],
+  ['federation.rules', { name: 'Federation rules in the file' }],
   ['federation.issuers.**', { name: 'Identity providers in the file' }],
   ['federation.rules.**', { name: 'Federation rules in the file' }],
   [
@@ -2509,6 +2501,27 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     { name: 'Longest plugin error message' },
   ],
 ];
+
+/**
+ * Smallest values cc-lb can work with, where the schema and the server's own
+ * check accept less. First match wins.
+ */
+const CONFIG_MINIMUMS: readonly (readonly [ConfigPathMatcher, number])[] = [
+  ['scheduler.recurring_jobs.api_key_usage_poll.interval_secs', 60],
+  ['scheduler.recurring_jobs.*.interval_secs', 1],
+  ['scheduler.*_concurrency', 1],
+  ['scheduler.separate_pool.max_connections', 1],
+  ['scheduler.separate_pool.acquire_timeout_secs', 1],
+  ['storage.pool.max_connections', 1],
+  ['storage.pool.acquire_timeout_secs', 1],
+];
+
+export function configMinimum(path: string): number | undefined {
+  const segments = parseConfigPath(path);
+  return CONFIG_MINIMUMS.find(([pattern]) =>
+    matchPathSegments(pattern.split('.'), segments),
+  )?.[1];
+}
 
 const CONFIG_JOB_FIELD_NAMES: Readonly<Record<string, string>> = {
   enabled: 'on or off',

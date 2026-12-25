@@ -1,11 +1,21 @@
-import { cleanup, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Upstream } from '../../lib/queries';
 import * as queries from '../../lib/queries';
 import { idleMutation } from '../../lib/test-utils/hook-results';
 import { renderRouted } from '../../lib/test-utils/routed';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
+import { undoToast } from '../kit/undoToast';
 import { InlineNameEditor } from './InlineNameEditor';
+
+vi.mock('../kit/undoToast', () => ({ undoToast: vi.fn() }));
 
 vi.mock('../../lib/queries', async () => {
   const actual = (await vi.importActual('../../lib/queries')) as typeof queries;
@@ -132,10 +142,62 @@ describe('InlineNameEditor commit boundary', () => {
     await user.clear(input);
     await user.type(input, 'Do not save');
     await user.keyboard('{Escape}');
+    // Something changed, so it asks first, and asking does not save.
+    await user.click(
+      await screen.findByRole('button', { name: 'Discard changes' }),
+    );
+    await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
     await user.click(screen.getByRole('button', { name: 'Next control' }));
     expect(screen.queryByRole('textbox')).toBeNull();
 
     expect(mutateAsync).not.toHaveBeenCalled();
     expect(screen.getByText(upstream.name)).toBeDefined();
   });
+
+  test('Undo gives the old name back', async () => {
+    const renamed = { ...upstream, name: 'New name', spec_revision: 8 };
+    mutateAsync.mockImplementation(async () => renamed);
+    const user = createSdkUser();
+    renderRouted(<InlineNameEditor upstream={upstream} />);
+    await user.click(screen.getByText(upstream.name));
+    const input = screen.getByRole('textbox');
+    await user.clear(input);
+    await user.type(input, 'New name{Enter}');
+    await waitFor(() => expect(undoToast).toHaveBeenCalledTimes(1));
+    vi.mocked(undoToast).mock.lastCall?.[0].onUndo();
+    expect(mutateAsync).toHaveBeenLastCalledWith({
+      id: upstream.id,
+      body: { name: upstream.name },
+      spec_revision: 8,
+    });
+  });
+});
+
+test('leaving without a blur asks about a typed name', async () => {
+  const user = createSdkUser();
+  const history = createMemoryHistory({
+    initialEntries: ['/?selectedId=upstream-api-key'],
+  });
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () => <InlineNameEditor upstream={upstream} />,
+    }),
+    history,
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  await user.click(await screen.findByText(upstream.name));
+  await user.type(screen.getByRole('textbox'), ' typed');
+  // No blur comes first, as with the browser's Back button.
+  act(() => {
+    void router.navigate({ to: '/', search: { selectedId: 'other' } as never });
+  });
+  await screen.findByRole('button', { name: 'Keep editing' });
+  expect(router.state.location.search).toEqual({
+    selectedId: 'upstream-api-key',
+  });
+  expect(mutateAsync).not.toHaveBeenCalled();
 });

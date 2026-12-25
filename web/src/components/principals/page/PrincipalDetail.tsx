@@ -1,8 +1,8 @@
 import { getRouteApi, useLocation } from '@tanstack/react-router';
 import { Copy, FileClock, KeyRound, List, Power, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { failureText, reportFailure } from '../../../lib/errors';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
 import { useProviderScope } from '../../../lib/previewControls';
@@ -36,7 +36,7 @@ import {
   CacheKeepaliveUnavailable,
 } from '../cache-keepalive/CacheKeepaliveCard';
 import { routerPreferenceOf } from '../routing/model';
-import { saveErrorText } from './accessMutations';
+import { useRefreshOnConflict, useSingleWrite } from './accessMutations';
 import { CostSection } from './CostSection';
 import { KeysTab } from './KeysTab';
 import { KIND_LABEL, type PrincipalView } from './model';
@@ -101,6 +101,7 @@ export function PrincipalDetail({
   requestsRange,
   range,
   onBack,
+  onDeleted,
 }: {
   principal: Principal;
   view: PrincipalView;
@@ -113,6 +114,7 @@ export function PrincipalDetail({
   requestsRange: TimePreset;
   range: TimePreset;
   onBack: () => void;
+  onDeleted: () => void;
 }) {
   const can = useOrdinaryPermission();
   const canEdit = can('principals:update');
@@ -129,6 +131,8 @@ export function PrincipalDetail({
   const keys = usePrincipalKeys(principal.id);
   const identities = useFederationIdentities(principal.id);
   const toggle = useTogglePrincipal();
+  const once = useSingleWrite(principal.id);
+  const refresh = useRefreshOnConflict();
   const writing = usePrincipalWritePending(principal.id) > 0;
   const [dialog, setDialog] = useState<'off' | 'delete' | null>(null);
 
@@ -188,24 +192,33 @@ export function PrincipalDetail({
       : [];
 
   const setEnabled = (enabled: boolean, revision: number, undo: boolean) =>
-    toggle.mutate(
-      { id: principal.id, enabled, revision },
-      {
-        onSuccess: (saved) => {
-          setDialog(null);
-          if (!undo) return;
-          undoToast({
-            message: enabled
-              ? `${principal.name} is on`
-              : `${principal.name} is off`,
-            onUndo: () => setEnabled(!enabled, saved.revision, false),
-          });
+    once(() =>
+      toggle.mutate(
+        { id: principal.id, enabled, revision },
+        {
+          onSuccess: (saved) => {
+            setDialog(null);
+            if (!undo) return;
+            undoToast({
+              key: `principal:${principal.id}:enabled`,
+              message: enabled
+                ? `${principal.name} is on`
+                : `${principal.name} is off`,
+              onUndo: () => setEnabled(!enabled, saved.revision, false),
+            });
+          },
+          onError: (error) => {
+            refresh(error);
+            // Turning off shows the failure in its dialog.
+            if (enabled || !undo) {
+              reportFailure(
+                `${principal.name} was not turned ${enabled ? 'on' : 'off'}`,
+                error,
+              );
+            }
+          },
         },
-        onError: (error) => {
-          // Turning off shows the failure in its dialog.
-          if (enabled || !undo) toast.error(saveErrorText(error));
-        },
-      },
+      ),
     );
 
   const noEdit = 'Your role cannot change principals.';
@@ -386,7 +399,9 @@ export function PrincipalDetail({
         requests={requests}
         range={requestsRange}
         pending={toggle.isPending}
-        error={toggle.error ? saveErrorText(toggle.error) : undefined}
+        error={
+          toggle.error ? failureText('Not turned off', toggle.error) : undefined
+        }
         onCancel={() => {
           setDialog(null);
           toggle.reset();
@@ -402,7 +417,7 @@ export function PrincipalDetail({
         onTurnOff={
           canEdit && principal.enabled ? () => setDialog('off') : undefined
         }
-        onDeleted={onBack}
+        onDeleted={onDeleted}
       />
     </DetailPane>
   );

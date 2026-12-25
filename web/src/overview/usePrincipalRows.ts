@@ -61,6 +61,7 @@ export function usePrincipalRows(
     isPending: !results && !usage.isError,
     /** Principals that exist, with or without requests. */
     known: names.size,
+    error: usage.error,
     refetch: () => void usage.refetch(),
   };
 }

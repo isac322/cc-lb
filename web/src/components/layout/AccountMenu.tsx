@@ -1,11 +1,12 @@
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   Popover,
   PopoverContent,
   PopoverTitle,
   PopoverTrigger,
 } from '@ui-sdk/react/popover';
-import { ChevronRight, KeyRound } from 'lucide-react';
+import { ChevronRight, KeyRound, LogOut } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import {
   type AdminSession,
@@ -16,6 +17,7 @@ import { ThemeToggle } from '../ThemeToggle';
 import { cx } from '../ui/primitives';
 import { CONNECTION_COPY, type Connection } from './connection';
 import { PAGE_TITLE_SELECTOR } from './pageTitle';
+import { useSignOut } from './signOut';
 
 const SESSION_KIND: Record<
   Exclude<AdminSession['kind'], 'break_glass'>,
@@ -51,6 +53,7 @@ export function AccountMenu({
   version: string | null;
 }) {
   const session = useAuthSessionContext();
+  const signOut = useSignOut();
   const { effective: locale } = useLocale();
   const { effective: timezone } = useTimezone();
   const [open, setOpen] = useState(false);
@@ -152,6 +155,22 @@ export function AccountMenu({
             </Row>
           ) : null}
         </div>
+        {signOut ? (
+          <div className="mt-1.5 border-t border-subtle pt-1.5">
+            <SdkButton
+              type="button"
+              onClick={signOut}
+              className="flex min-h-11 w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-body-sm text-text transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 lg:min-h-9"
+            >
+              <LogOut
+                className="size-4 shrink-0 text-text-faint"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              Sign out
+            </SdkButton>
+          </div>
+        ) : null}
       </PopoverContent>
     </Popover>
   );

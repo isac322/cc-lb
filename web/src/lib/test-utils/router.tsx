@@ -36,3 +36,6 @@ export const useBlocker = () => ({
   proceed: undefined,
   reset: undefined,
 });
+
+/** No history to add entries to. */
+export const useRouter = () => undefined;
