@@ -94,8 +94,8 @@ pub async fn run_metadata_refresh(
 
 /// First write of a metadata refresh: the upstream's subscription record.
 /// A read that did not return the account keeps the stored one. `false` means
-/// that the credential or the record changed since `oauth_token_generation`
-/// was read: nothing was written, and the rest must not be written either.
+/// that a newer read is stored, or that the credential or the record changed
+/// meanwhile: nothing was written, and the rest must not be written either.
 pub async fn store_subscription_metadata<S>(
     storage: &S,
     oauth_token_generation: u64,
@@ -110,6 +110,12 @@ where
         .get_upstream_subscription_metadata(record.upstream_id)
         .await
         .map_err(storage_error)?;
+    if stored
+        .as_ref()
+        .is_some_and(|stored| stored.observed_at_unix_millis > record.observed_at_unix_millis)
+    {
+        return Ok(false);
+    }
     if record.account_email.is_none()
         && let Some(stored) = stored.as_ref()
     {
@@ -133,7 +139,6 @@ where
 
 /// Second write of a metadata refresh: the organization record, when the
 /// fetch produced one. Runs only after [`store_subscription_metadata`] wrote.
-/// Without a profile it updates the overage grant and keeps the rest.
 pub async fn store_organization_metadata<S>(
     storage: &S,
     records: &MetadataRefreshRecords,
@@ -141,35 +146,13 @@ pub async fn store_organization_metadata<S>(
 where
     S: OrganizationMetadataStore + ?Sized,
 {
-    let storage_error = |error: StorageError| MetadataRefreshError::Storage(error.to_string());
-    let Some(fetched) = records.organization_metadata_record.as_ref() else {
-        return Ok(());
-    };
-    let stored = if fetched.raw_profile.is_none() {
+    if let Some(record) = records.organization_metadata_record.as_ref() {
         storage
-            .get_organization_metadata(&fetched.organization_uuid)
+            .put_organization_metadata(record)
             .await
-            .map_err(storage_error)?
-    } else {
-        None
-    };
-    let merged = stored.map(|stored| {
-        let fetched = fetched.clone();
-        OrganizationMetadataRecord {
-            overage_credit_amount_minor_units: fetched.overage_credit_amount_minor_units,
-            overage_credit_currency: fetched.overage_credit_currency,
-            overage_credit_granted: fetched.overage_credit_granted,
-            overage_credit_eligible: fetched.overage_credit_eligible,
-            observed_at_unix_millis: fetched.observed_at_unix_millis,
-            last_error: fetched.last_error,
-            raw_overage_grant: fetched.raw_overage_grant,
-            ..stored
-        }
-    });
-    storage
-        .put_organization_metadata(merged.as_ref().unwrap_or(fetched))
-        .await
-        .map_err(storage_error)
+            .map_err(|error| MetadataRefreshError::Storage(error.to_string()))?;
+    }
+    Ok(())
 }
 
 pub async fn fetch_metadata_only(

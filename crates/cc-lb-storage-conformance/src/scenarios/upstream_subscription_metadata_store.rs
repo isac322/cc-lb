@@ -1,14 +1,16 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
+use async_trait::async_trait;
 use cc_lb_aead::{AeadService, EncryptedOAuthTokens, OAuthTokenBundle};
 use cc_lb_control::subscription_metadata_hook::{
     MetadataRefreshRecords, store_organization_metadata, store_subscription_metadata,
 };
 use cc_lb_storage_api::{
-    OAuthTokensCreate, OrganizationMetadataRecord, OrganizationMetadataStore, UpstreamCreate,
-    UpstreamKind, UpstreamRecord, UpstreamStore, UpstreamSubscriptionMetadataRecord,
-    UpstreamSubscriptionMetadataStore, UpstreamUpdate,
+    OAuthTokensCreate, OrganizationMetadataRecord, OrganizationMetadataStore, StorageResult,
+    UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStore,
+    UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+    UpstreamSubscriptionPlanInputs, UpstreamUpdate,
 };
 use uuid::Uuid;
 
@@ -28,6 +30,7 @@ where
     plan_inputs_read_the_requested_accounts(Arc::clone(&backend)).await?;
     account_email_falls_back_only_for_a_sole_member(Arc::clone(&backend)).await?;
     refresh_keeps_the_account_until_a_new_sign_in(Arc::clone(&backend)).await?;
+    interleaved_refreshes_keep_the_newer_account(Arc::clone(&backend)).await?;
     missing_returns_none(backend).await
 }
 
@@ -269,6 +272,8 @@ scenario!(
             .store_oauth_tokens(id, upstream.revision, claude_tokens(id)?, false)
             .await?;
         ensure!(shown_email(storage.as_ref(), id).await?.is_none());
+        let mut read = read;
+        read.subscription_metadata_record.observed_at_unix_millis = 300;
         ensure!(
             !store_subscription_metadata(storage.as_ref(), generation, &read).await?,
             "a read with the replaced credential must not be stored"
@@ -284,6 +289,122 @@ scenario!(
         Ok(())
     }
 );
+
+scenario!(
+    interleaved_refreshes_keep_the_newer_account,
+    |storage| async move {
+        let refresh = |id, observed_at_unix_millis, email: Option<&str>| {
+            let mut metadata = record(id, Some("org-own"));
+            metadata.observed_at_unix_millis = observed_at_unix_millis;
+            metadata.account_email = email.map(str::to_owned);
+            MetadataRefreshRecords {
+                subscription_metadata_record: metadata,
+                organization_metadata_record: None,
+            }
+        };
+        // The newer refresh stores between the older one's read and write,
+        // with a row to compare and without one.
+        for (id, has_row) in [(501, true), (502, false)] {
+            let id = upstream_id(id);
+            let generation = create_claude(storage.as_ref(), id)
+                .await?
+                .oauth_token_generation;
+            if has_row {
+                let first = refresh(id, 100, Some("first@example.test"));
+                ensure!(store_subscription_metadata(storage.as_ref(), generation, &first).await?);
+            }
+            let newer = refresh(id, 300, Some("newer@example.test"));
+            let interleaved = Interleaved {
+                storage: storage.as_ref(),
+                generation,
+                during_read: Mutex::new(Some(newer.clone())),
+            };
+            ensure!(
+                !store_subscription_metadata(&interleaved, generation, &refresh(id, 200, None))
+                    .await?,
+                "a merge over a replaced row must not be stored"
+            );
+            // An older one that only starts to store now reads the newer row.
+            let late = refresh(id, 200, Some("late@example.test"));
+            ensure!(!store_subscription_metadata(storage.as_ref(), generation, &late).await?);
+            ensure!(
+                storage.get_upstream_subscription_metadata(id).await?
+                    == Some(newer.subscription_metadata_record)
+            );
+        }
+        Ok(())
+    }
+);
+
+/// Stores another refresh right after the first read of a row.
+struct Interleaved<'a, S> {
+    storage: &'a S,
+    generation: u64,
+    during_read: Mutex<Option<MetadataRefreshRecords>>,
+}
+
+#[async_trait]
+impl<S: UpstreamSubscriptionMetadataStore> UpstreamSubscriptionMetadataStore
+    for Interleaved<'_, S>
+{
+    async fn put_upstream_subscription_metadata(
+        &self,
+        record: &UpstreamSubscriptionMetadataRecord,
+    ) -> StorageResult<()> {
+        self.storage
+            .put_upstream_subscription_metadata(record)
+            .await
+    }
+
+    async fn compare_and_put_upstream_subscription_metadata(
+        &self,
+        record: &UpstreamSubscriptionMetadataRecord,
+        expected_oauth_token_generation: u64,
+        expected_metadata: Option<&UpstreamSubscriptionMetadataRecord>,
+    ) -> StorageResult<bool> {
+        self.storage
+            .compare_and_put_upstream_subscription_metadata(
+                record,
+                expected_oauth_token_generation,
+                expected_metadata,
+            )
+            .await
+    }
+
+    async fn get_upstream_subscription_metadata(
+        &self,
+        upstream_id: Uuid,
+    ) -> StorageResult<Option<UpstreamSubscriptionMetadataRecord>> {
+        let read = self
+            .storage
+            .get_upstream_subscription_metadata(upstream_id)
+            .await?;
+        let other = self.during_read.lock().expect("one refresh").take();
+        if let Some(other) = other {
+            let stored = store_subscription_metadata(self.storage, self.generation, &other)
+                .await
+                .expect("the other refresh");
+            assert!(stored, "the other refresh is stored in between");
+        }
+        Ok(read)
+    }
+
+    async fn list_upstream_subscription_metadata(
+        &self,
+    ) -> StorageResult<Vec<UpstreamSubscriptionMetadataRecord>> {
+        self.storage.list_upstream_subscription_metadata().await
+    }
+
+    async fn list_upstream_subscription_plan_inputs(
+        &self,
+        anthropic_ids: &[Uuid],
+        identity_ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamSubscriptionPlanInputs>> {
+        self.storage
+            .list_upstream_subscription_plan_inputs(anthropic_ids, identity_ids)
+            .await
+    }
+}
 
 scenario!(missing_returns_none, |storage| async move {
     ensure!(

@@ -11,32 +11,38 @@ impl OrganizationMetadataStore for PostgresStorage {
         record: &OrganizationMetadataRecord,
     ) -> StorageResult<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
-        sqlx::query(
-            "INSERT INTO organization_metadata_v1 \
+        let written = sqlx::query(
+            "INSERT INTO organization_metadata_v1 AS stored \
              (organization_uuid, organization_name, organization_type, rate_limit_tier, seat_tier, has_extra_usage_enabled, \
               billing_type, subscription_created_at_unix_secs, account_email, account_display_name, account_uuid, \
               overage_credit_amount_minor_units, overage_credit_currency, overage_credit_granted, overage_credit_eligible, \
               observed_at_unix_millis, last_error, raw_profile, raw_overage_grant) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
              ON CONFLICT (organization_uuid) DO UPDATE SET \
-              organization_name = EXCLUDED.organization_name, \
-              organization_type = EXCLUDED.organization_type, \
-              rate_limit_tier = EXCLUDED.rate_limit_tier, \
-              seat_tier = EXCLUDED.seat_tier, \
-              has_extra_usage_enabled = EXCLUDED.has_extra_usage_enabled, \
-              billing_type = EXCLUDED.billing_type, \
-              subscription_created_at_unix_secs = EXCLUDED.subscription_created_at_unix_secs, \
-              account_email = EXCLUDED.account_email, \
-              account_display_name = EXCLUDED.account_display_name, \
-              account_uuid = EXCLUDED.account_uuid, \
+              (organization_name, organization_type, rate_limit_tier, seat_tier, \
+               has_extra_usage_enabled, billing_type, subscription_created_at_unix_secs, \
+               account_email, account_display_name, account_uuid, raw_profile) = ( \
+                  SELECT EXCLUDED.organization_name, EXCLUDED.organization_type, \
+                         EXCLUDED.rate_limit_tier, EXCLUDED.seat_tier, \
+                         EXCLUDED.has_extra_usage_enabled, EXCLUDED.billing_type, \
+                         EXCLUDED.subscription_created_at_unix_secs, EXCLUDED.account_email, \
+                         EXCLUDED.account_display_name, EXCLUDED.account_uuid, EXCLUDED.raw_profile \
+                  WHERE EXCLUDED.raw_profile IS NOT NULL \
+                  UNION ALL \
+                  SELECT stored.organization_name, stored.organization_type, \
+                         stored.rate_limit_tier, stored.seat_tier, \
+                         stored.has_extra_usage_enabled, stored.billing_type, \
+                         stored.subscription_created_at_unix_secs, stored.account_email, \
+                         stored.account_display_name, stored.account_uuid, stored.raw_profile \
+                  WHERE EXCLUDED.raw_profile IS NULL), \
               overage_credit_amount_minor_units = EXCLUDED.overage_credit_amount_minor_units, \
               overage_credit_currency = EXCLUDED.overage_credit_currency, \
               overage_credit_granted = EXCLUDED.overage_credit_granted, \
               overage_credit_eligible = EXCLUDED.overage_credit_eligible, \
               observed_at_unix_millis = EXCLUDED.observed_at_unix_millis, \
               last_error = EXCLUDED.last_error, \
-              raw_profile = EXCLUDED.raw_profile, \
-              raw_overage_grant = EXCLUDED.raw_overage_grant",
+              raw_overage_grant = EXCLUDED.raw_overage_grant \
+             WHERE stored.observed_at_unix_millis <= EXCLUDED.observed_at_unix_millis",
         )
         .bind(&record.organization_uuid)
         .bind(&record.organization_name)
@@ -60,6 +66,9 @@ impl OrganizationMetadataStore for PostgresStorage {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        if written.rows_affected() == 0 {
+            return Ok(());
+        }
         let candidate_payload = format!("organization_metadata:{}", record.organization_uuid);
         let notify_payload = if candidate_payload.len() <= 100 {
             candidate_payload.as_str()
