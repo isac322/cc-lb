@@ -1592,6 +1592,7 @@ impl SchedulerDispatch {
             observed_at_unix_millis: i64::try_from(observed_at_unix_millis).unwrap_or(i64::MAX),
             last_error: None,
             raw_roles: None,
+            account_email: None,
             raw_bootstrap: Some(bootstrap.to_string()),
         };
         #[cfg(test)]

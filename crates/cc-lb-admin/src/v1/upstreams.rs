@@ -527,6 +527,9 @@ pub(super) struct UpstreamResponse {
     /// Inventory only: absent without account access, null for an unknown plan.
     #[serde(skip_serializing_if = "Option::is_none")]
     subscription_plan: Option<Option<SubscriptionPlanProjection>>,
+    /// Inventory only: absent without account access or for an unknown email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_email: Option<String>,
     /// API-key upstreams with a details row only.
     #[serde(skip_serializing_if = "Option::is_none")]
     api_key_access: Option<ApiKeyAccessResponse>,
@@ -1423,9 +1426,18 @@ async fn list_upstreams(
                 projection_now.and_then(|now| oauth_inventory_credential(&state, record, now))
             {
                 response.oauth_reconnect = Some(reconnect);
-                response.subscription_plan = Some(plan_inputs.as_mut().and_then(|rows| {
-                    subscription_plan_projection(record, bundle.as_ref(), rows.remove(&record.id))
-                }));
+                let (plan, account_email) = plan_inputs
+                    .as_mut()
+                    .map(|rows| {
+                        subscription_account_projection(
+                            record,
+                            bundle.as_ref(),
+                            rows.remove(&record.id),
+                        )
+                    })
+                    .unwrap_or_default();
+                response.subscription_plan = Some(plan);
+                response.account_email = account_email.filter(|email| !email.trim().is_empty());
             }
             response
         })
@@ -1476,38 +1488,43 @@ async fn subscription_plan_inputs(
     }
 }
 
-fn subscription_plan_projection(
+/// The plan and the account email, from the same sources as the account detail.
+fn subscription_account_projection(
     upstream: &UpstreamRecord,
     bundle: Option<&OAuthTokenBundle>,
     inputs: Option<UpstreamSubscriptionPlanInputs>,
-) -> Option<SubscriptionPlanProjection> {
+) -> (Option<SubscriptionPlanProjection>, Option<String>) {
     if upstream.kind == UpstreamKind::AnthropicOauth {
-        let inputs = inputs?;
-        if inputs.organization_type.is_none() && inputs.rate_limit_tier.is_none() {
-            return None;
-        }
-        return Some(SubscriptionPlanProjection {
-            plan: None,
-            plan_name: None,
-            organization_metadata: Some(OrganizationPlanProjection {
-                organization_type: inputs.organization_type,
-                rate_limit_tier: inputs.rate_limit_tier,
-            }),
-        });
+        let Some(inputs) = inputs else {
+            return (None, None);
+        };
+        let plan = (inputs.organization_type.is_some() || inputs.rate_limit_tier.is_some())
+            .then_some(SubscriptionPlanProjection {
+                plan: None,
+                plan_name: None,
+                organization_metadata: Some(OrganizationPlanProjection {
+                    organization_type: inputs.organization_type,
+                    rate_limit_tier: inputs.rate_limit_tier,
+                }),
+            });
+        return (plan, inputs.account_email);
     }
-
+    let Some(bundle) = bundle else {
+        return (None, None);
+    };
     let identity = provider_account_identity_from_bootstrap(
         upstream,
-        bundle?,
+        bundle,
         inputs.as_ref().and_then(|row| row.raw_bootstrap.as_deref()),
     );
-    (identity.plan.is_some() || identity.plan_name.is_some()).then_some(
+    let plan = (identity.plan.is_some() || identity.plan_name.is_some()).then_some(
         SubscriptionPlanProjection {
             plan: identity.plan,
             plan_name: identity.plan_name,
             organization_metadata: None,
         },
-    )
+    );
+    (plan, identity.account_email)
 }
 
 #[derive(Deserialize)]
@@ -1646,7 +1663,7 @@ where
     // One deadline covers the fetch and both metadata writes, as before the
     // writes were split around the post-commit boundary.
     let deadline = tokio::time::Instant::now() + METADATA_REFRESH_TIMEOUT;
-    let records = tokio::time::timeout_at(deadline, async {
+    let (written, records) = tokio::time::timeout_at(deadline, async {
         let records = fetch(
             upstream_id,
             bundle.access_token,
@@ -1654,9 +1671,9 @@ where
             state.clock.clone(),
         )
         .await;
-        store_subscription_metadata(storage.as_ref(), &records)
+        store_subscription_metadata(storage.as_ref(), upstream.oauth_token_generation, &records)
             .await
-            .map(|()| records)
+            .map(|written| (written, records))
     })
     .await
     .map_err(|_| UpstreamError::MetadataRefreshTimeout)?
@@ -1668,10 +1685,14 @@ where
     // audit and the response read outlive a dropped request.
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        match tokio::time::timeout_at(
-            deadline,
-            store_organization_metadata(storage.as_ref(), &records),
-        )
+        match tokio::time::timeout_at(deadline, async {
+            // The credential or the record changed meanwhile: what is stored
+            // is newer than this read.
+            if !written {
+                return Ok(());
+            }
+            store_organization_metadata(storage.as_ref(), &records).await
+        })
         .await
         {
             Ok(Ok(())) => {}
@@ -4528,16 +4549,37 @@ async fn subscription_metadata_response(
     storage: &dyn Storage,
     upstream_id: Uuid,
 ) -> Result<SubscriptionMetadataResponse, UpstreamError> {
-    let subscription_metadata = storage
+    let mut subscription_metadata = storage
         .get_upstream_subscription_metadata(upstream_id)
         .await?;
-    let organization_metadata = match subscription_metadata
+    let mut organization_metadata = match subscription_metadata
         .as_ref()
         .and_then(|metadata| metadata.organization_uuid.as_deref())
     {
         Some(organization_uuid) => storage.get_organization_metadata(organization_uuid).await?,
         None => None,
     };
+    // Members of one organization share its row, which names the account read
+    // last. Never present another member's account as this upstream's.
+    if let Some(organization) = organization_metadata.as_mut() {
+        let own_email = storage
+            .list_upstream_subscription_plan_inputs(&[upstream_id], &[])
+            .await?
+            .pop()
+            .and_then(|inputs| inputs.account_email);
+        if own_email.is_none() || organization.account_email != own_email {
+            organization.account_email = own_email;
+            organization.account_display_name = None;
+            organization.account_uuid = None;
+            organization.raw_profile = None;
+        }
+    }
+    if let Some(metadata) = subscription_metadata.as_mut() {
+        metadata.account_email = metadata
+            .account_email
+            .take()
+            .filter(|email| !email.is_empty());
+    }
     Ok(SubscriptionMetadataResponse {
         upstream_id: upstream_id.to_string(),
         // Provider display identity is attached only after binding it to the
@@ -4684,6 +4726,7 @@ pub(super) fn upstream_response(
         },
         oauth_reconnect: None,
         subscription_plan: None,
+        account_email: None,
         api_key_access,
         key_hint,
         openai_org_id: details.and_then(|d| d.openai_org_id.clone()),
@@ -6537,6 +6580,7 @@ mod tests {
                             observed_at_unix_millis: i64::try_from(now * 1000).unwrap(),
                             last_error: None,
                             raw_roles: None,
+                            account_email: None,
                             raw_bootstrap: None,
                         },
                         organization_metadata_record: None,

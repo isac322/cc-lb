@@ -7013,6 +7013,7 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
                     observed_at_unix_millis: 1_700_000_000_000,
                     last_error: None,
                     raw_roles: None,
+                    account_email: None,
                     raw_bootstrap: Some(
                         r#"{"oauth_account":{"account_id":"acct-team","plan":"team"}}"#.to_owned(),
                     ),

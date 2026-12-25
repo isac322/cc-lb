@@ -1,17 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  type FederationIssuer,
-  type FederationRule,
-  isPermissionDenied,
-} from '../../lib/api';
+import type { ConnectIssuer, ConnectRule } from '../../lib/api';
 import { resolveDefaultProxyOrigin } from '../../lib/proxyOrigin';
-import {
-  useFederationConnect,
-  useFederationIssuers,
-  useFederationRules,
-  usePrincipals,
-  useStatus,
-} from '../../lib/queries';
+import { useConnectOffer } from '../../lib/queries';
 import {
   inferAuthModeForIssuer,
   type UserAuthMode,
@@ -101,21 +91,21 @@ function fromHome(path: string): string {
 
 /** What is missing for the chosen sign-in. */
 export type ConnectProblem =
-  | 'federation-denied'
-  | 'address-denied'
   | 'not-loaded'
+  | 'federation-off'
   | 'federation-missing'
   | 'rule-missing'
   | 'keys-off'
   | 'principal-missing';
 /** Without these the setup cannot work, so there is no text to copy. */
 const WITHOUT_SETUP: readonly (ConnectProblem | null)[] = [
-  'federation-denied',
-  'address-denied',
+  'federation-off',
   'federation-missing',
   'rule-missing',
   'keys-off',
 ];
+
+const NOTHING: readonly never[] = [];
 
 export type ConnectField =
   'origin' | 'cfAppUrl' | 'clientId' | 'tokenFile' | 'profile' | 'configPath';
@@ -184,6 +174,8 @@ export interface ConnectSetup {
   selectAuth: (auth: ConnectAuthKind) => void;
   loading: boolean;
   problem: ConnectProblem | null;
+  /** False while it is switched off in the config file. */
+  federationEnabled: boolean;
   /** Why `not-loaded`. */
   error: unknown;
   retry: () => void;
@@ -219,10 +211,10 @@ export interface ConnectSetup {
   dropUnusable: () => void;
   format: SetupFormat;
   setFormat: (format: SetupFormat) => void;
-  issuers: readonly FederationIssuer[];
-  issuer: FederationIssuer | null;
+  issuers: readonly ConnectIssuer[];
+  issuer: ConnectIssuer | null;
   selectIssuer: (id: string) => void;
-  issuerRules: readonly FederationRule[];
+  issuerRules: readonly ConnectRule[];
   /** Empty: the server picks the rule. */
   ruleId: string;
   setRuleId: (id: string) => void;
@@ -253,12 +245,8 @@ export function useConnectSetup(
   /** Writes changed choices to the address. */
   onChange: (change: ConnectSearch) => void,
 ): ConnectSetup {
-  const status = useStatus();
-  const issuersQuery = useFederationIssuers();
-  const rulesQuery = useFederationRules();
-  // If it cannot be read, Connect works as if nobody had set it.
-  const connectQuery = useFederationConnect();
-  const principalsQuery = usePrincipals();
+  // What was read before a failed refresh still counts.
+  const { data: offer, isPending: loading, error, refetch } = useConnectOffer();
 
   const { search, unusable } = useMemo(
     () => readConnectAddress(address),
@@ -299,55 +287,29 @@ export function useConnectSetup(
   const configPath = choices.config ?? DEFAULT_CONFIG_PATH;
 
   // Empty while the server's address is not known: it is never guessed.
-  const defaultOrigin = status.data
-    ? resolveDefaultProxyOrigin(status.data.public_proxy_url)
+  const defaultOrigin = offer
+    ? resolveDefaultProxyOrigin(offer.public_proxy_url)
     : '';
   const origin = choices.origin ?? defaultOrigin;
 
-  const keysDisabled = status.data?.proxy_keys_disabled === true;
-  const connect = connectQuery.data;
-  const issuers = useMemo(
-    () =>
-      (issuersQuery.data?.issuers ?? []).filter(
-        (issuer) =>
-          issuer.enabled && !connect?.hidden_issuer_ids.includes(issuer.id),
-      ),
-    [issuersQuery.data, connect],
-  );
-  const rules = useMemo(
-    () => (rulesQuery.data?.rules ?? []).filter((rule) => rule.enabled),
-    [rulesQuery.data],
-  );
-  // What was read before a failed refresh still counts.
-  const federationError =
-    (issuersQuery.isError && !issuersQuery.data) ||
-    (rulesQuery.isError && !rulesQuery.data);
-  // A role that may not read federation still gets the static key.
-  const failed = (query: { data: unknown; isError: boolean; error: unknown }) =>
-    query.isError && !query.data && !isPermissionDenied(query.error);
-  const statusFailed = failed(status);
-  const notLoaded = statusFailed || failed(issuersQuery) || failed(rulesQuery);
-  const federationPending =
-    !federationError &&
-    (issuersQuery.isPending || rulesQuery.isPending || connectQuery.isPending);
+  const keysDisabled = offer?.proxy_keys_disabled === true;
+  const issuers = offer?.issuers ?? NOTHING;
+  const rules = offer?.rules ?? NOTHING;
   // The admin's default counts only while somebody can sign in through it.
   const working = issuers.filter((candidate) =>
     rules.some((rule) => rule.issuer_id === candidate.id),
   );
   const workingIssuer =
-    working.find((candidate) => candidate.id === connect?.default_issuer_id) ??
+    working.find((candidate) => candidate.id === offer?.default_issuer_id) ??
     working[0] ??
     null;
 
   const authKind =
-    pickedAuth ??
-    (keysDisabled || (!federationError && workingIssuer)
-      ? 'federation'
-      : 'static');
+    pickedAuth ?? (keysDisabled || workingIssuer ? 'federation' : 'static');
   const named = issuers.find((candidate) => candidate.id === choices.issuer);
   // What a link chose for a provider that is gone does not fit another one.
   const issuerGone =
-    issuersQuery.data !== undefined &&
+    offer !== undefined &&
     !named &&
     (choices.issuer !== undefined || unusable.includes('issuer'));
   const own: ConnectSearch = issuerGone ? {} : choices;
@@ -383,7 +345,7 @@ export function useConnectSetup(
   };
   const hasAddress =
     Boolean(origin.trim()) && (!inUse.access_url || Boolean(cfAppUrl.trim()));
-  const addressUnknown = !status.data && !hasAddress;
+  const addressUnknown = !offer && !hasAddress;
   const errors: ConnectSetup['errors'] = {
     origin: addressUnknown ? null : originError(origin, authKind),
     profile:
@@ -405,39 +367,24 @@ export function useConnectSetup(
     tokenFile: inUse.token_file ? charsError(assertionFile) : null,
   };
 
-  const loading =
-    status.isPending ||
-    (federationPending &&
-      (authKind === 'federation' || pickedAuth === undefined));
-  const undecided = pickedAuth === undefined && (loading || notLoaded);
+  const undecided = pickedAuth === undefined && !offer;
   const problem = ((): ConnectProblem | null => {
     if (loading) return null;
-    if (undecided) return 'not-loaded';
+    if (!offer) return 'not-loaded';
     if (authKind === 'static') {
-      if (statusFailed) return 'not-loaded';
       if (keysDisabled) return 'keys-off';
-      if (addressUnknown) return 'address-denied';
-      return principalsQuery.data?.principals.length === 0
-        ? 'principal-missing'
-        : null;
+      return offer.has_principals ? null : 'principal-missing';
     }
-    if (
-      isPermissionDenied(issuersQuery.error) ||
-      isPermissionDenied(rulesQuery.error)
-    ) {
-      return 'federation-denied';
-    }
-    if (notLoaded) return 'not-loaded';
+    if (!offer.federation_enabled) return 'federation-off';
     if (!workingIssuer) return 'federation-missing';
-    if (issuerRules.length === 0) return 'rule-missing';
-    return addressUnknown ? 'address-denied' : null;
+    return issuerRules.length === 0 ? 'rule-missing' : null;
   })();
+  // A proxy key needs only an address, and the reader may know that one.
   const hasSetup =
     !loading &&
-    !undecided &&
-    !addressUnknown &&
-    !(authKind === 'federation' && federationError) &&
-    !WITHOUT_SETUP.includes(problem);
+    (offer
+      ? !WITHOUT_SETUP.includes(problem)
+      : pickedAuth === 'static' && hasAddress);
   const fields: readonly ConnectField[] = [
     'origin',
     'cfAppUrl',
@@ -470,18 +417,13 @@ export function useConnectSetup(
     : null;
 
   // The address names the setup on screen, so that it says the same to someone
-  // whose role or last tool would lead to another one.
-  const settled =
-    input !== null &&
-    ![status, issuersQuery, rulesQuery, connectQuery].some(
-      ({ isPending }) => isPending,
-    );
+  // whose last tool, or a later default, would lead to another one.
   const unnamed = (key: ConnectKey) =>
     address[key] === undefined && choices[key] === undefined;
   const toolToName = unnamed('tool') ? client : undefined;
-  const authToName = settled && unnamed('auth') ? authKind : undefined;
+  const authToName = input && unnamed('auth') ? authKind : undefined;
   const issuerToName =
-    settled && authKind === 'federation' && unnamed('issuer')
+    input && authKind === 'federation' && unnamed('issuer')
       ? issuer?.id
       : undefined;
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when something has no name yet.
@@ -579,12 +521,10 @@ export function useConnectSetup(
     },
     loading,
     problem,
-    error: [status, issuersQuery, rulesQuery].find(failed)?.error,
+    federationEnabled: offer?.federation_enabled === true,
+    error,
     retry() {
-      void status.refetch();
-      void issuersQuery.refetch();
-      void rulesQuery.refetch();
-      void connectQuery.refetch();
+      void refetch();
     },
     input,
     errors,
@@ -625,8 +565,8 @@ export function useConnectSetup(
       name: CHOICE_NAMES[field],
       value: values[field],
     })),
-    linkAddress: status.data !== undefined && linksAddress,
-    canDropLinkValues: status.data !== undefined || !linksAddress,
+    linkAddress: offer !== undefined && linksAddress,
+    canDropLinkValues: offer !== undefined || !linksAddress,
     dropLinkValues() {
       choose(Object.fromEntries(fromLink.map((field) => [field, undefined])));
     },

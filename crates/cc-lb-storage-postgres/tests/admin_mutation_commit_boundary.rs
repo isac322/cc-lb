@@ -869,6 +869,7 @@ async fn upstream_and_plan_metadata_emit_notifications(
             observed_at_unix_millis: 1_900_000_011,
             last_error: None,
             raw_roles: Some("{}".to_owned()),
+            account_email: None,
             raw_bootstrap: Some("{}".to_owned()),
         },
     )

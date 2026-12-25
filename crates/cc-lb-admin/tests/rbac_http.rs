@@ -213,6 +213,162 @@ fn has(value: &Value, permission: &str) -> bool {
 }
 
 #[tokio::test]
+async fn connect_answers_every_role_with_only_what_it_offers() {
+    const CONNECT: &str = "/admin/v1/connect";
+    let fixture = RbacTest::new().await;
+    let manager = fixture.manager().await;
+    let auditor = fixture.human("auditor");
+    let role = fixture
+        .create(None, "audit-only", &["audit_logs:read"])
+        .await;
+    fixture
+        .assign(&fixture.session(Some(&auditor)).await, &role, false)
+        .await;
+    let viewer = fixture.human("viewer");
+    fixture
+        .assign(
+            &fixture.session(Some(&viewer)).await,
+            &fixture.role(VIEWER).await,
+            false,
+        )
+        .await;
+
+    for (id, enabled) in [("open", true), ("off", false), ("hidden", true)] {
+        let (status, _, body) = fixture
+            .request(
+                None,
+                "POST",
+                "/admin/v1/federation/issuers",
+                None,
+                Some(json!({
+                    "id": id,
+                    "name": format!("{id}-name"),
+                    "issuer_url": format!("https://{id}.example.com"),
+                    "inline_jwks": "{\"keys\":[]}",
+                    "proxy_header": format!("x-{id}-jwt"),
+                    "fallback_subject_claim": "common_name",
+                    "audiences": ["cc-lb"],
+                    "enabled": enabled
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    for (id, issuer, enabled) in [
+        ("open-rule", "open", true),
+        ("open-rule-off", "open", false),
+        ("off-rule", "off", true),
+        ("hidden-rule", "hidden", true),
+    ] {
+        let (status, _, body) = fixture
+            .request(
+                None,
+                "POST",
+                "/admin/v1/federation/rules",
+                None,
+                Some(json!({
+                    "id": id,
+                    "issuer_id": issuer,
+                    "name": format!("{id}-name"),
+                    "match_claims": { "email_domain": "example.com" },
+                    "mapping_mode": "jit_human",
+                    "jit_template": { "name_prefix": "fed-" },
+                    "token_ttl_secs": 600,
+                    "enabled": enabled
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, _, body) = fixture
+        .request(
+            None,
+            "PUT",
+            "/admin/v1/federation/connect",
+            Some(0),
+            Some(json!({ "default_issuer_id": "open", "hidden_issuer_ids": ["hidden"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    fixture.enter_enforce(&manager).await;
+
+    for denied in [
+        "/admin/v1/status",
+        "/admin/v1/principals",
+        "/admin/v1/federation/issuers",
+        "/admin/v1/federation/rules",
+        "/admin/v1/federation/connect",
+    ] {
+        let (status, _, _) = fixture
+            .request(Some(&auditor), "GET", denied, None, None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    }
+    let mut expected = json!({
+        "proxy_keys_disabled": false,
+        "federation_enabled": true,
+        "has_principals": false,
+        "default_issuer_id": "open",
+        "issuers": [{
+            "id": "open",
+            "name": "open-name",
+            "issuer_url": "https://open.example.com",
+            "proxy_header": "x-open-jwt",
+            "audiences": ["cc-lb"]
+        }],
+        "rules": [{
+            "id": "open-rule",
+            "issuer_id": "open",
+            "name": "open-rule-name",
+            "mapping_mode": "jit_human",
+            "token_ttl_secs": 600
+        }]
+    });
+    for reader in [Some(auditor.as_str()), Some(viewer.as_str()), None] {
+        let (status, _, body) = fixture.request(reader, "GET", CONNECT, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, expected);
+    }
+    let (status, _, _) = fixture.server.client.get_without_auth(CONNECT).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = fixture
+        .request(
+            None,
+            "POST",
+            "/admin/v1/principals",
+            None,
+            Some(json!({
+                "name": "first",
+                "kind": "machine",
+                "allowed_models": [],
+                "default_limits": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // The default is not named once it is switched off.
+    let (status, _, body) = fixture
+        .request(
+            None,
+            "PATCH",
+            "/admin/v1/federation/issuers/open",
+            Some(0),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    expected["has_principals"] = json!(true);
+    expected["default_issuer_id"] = json!(null);
+    expected["issuers"] = json!([]);
+    expected["rules"] = json!([]);
+    let (_, _, body) = fixture
+        .request(Some(&auditor), "GET", CONNECT, None, None)
+        .await;
+    assert_eq!(body, expected);
+}
+
+#[tokio::test]
 async fn anthropic_wif_principal_names_require_account_access() {
     use cc_lb_storage_api::{
         ApiKeyOrgCapability, ApiKeyUsagePollOutcome, UpstreamApiKeyStore, UpstreamKind,
@@ -456,6 +612,7 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
                     observed_at_unix_millis: 42,
                     last_error: None,
                     raw_roles: Some("synthetic-roles".to_owned()),
+                    account_email: Some("member@example.test".to_owned()),
                     raw_bootstrap: None,
                 })
                 .await
@@ -527,7 +684,9 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
             .expect("inventory")
             .iter()
             .all(|row| {
-                row.get("oauth_reconnect").is_none() && row.get("subscription_plan").is_none()
+                row.get("oauth_reconnect").is_none()
+                    && row.get("subscription_plan").is_none()
+                    && row.get("account_email").is_none()
             })
     );
     let yearly_uri = format!("{INVENTORY}/{}", rows.first().expect("yearly case").0);
@@ -644,6 +803,12 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
             .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(detail["status"], expected);
+        assert_eq!(
+            row.get("account_email"),
+            (expected == "active")
+                .then(|| json!("member@example.test"))
+                .as_ref(),
+        );
         if expected == "wrong_kind" {
             assert!(row.get("oauth_reconnect").is_none());
             assert!(row.get("subscription_plan").is_none());
@@ -970,6 +1135,15 @@ async fn m_off_head_edge_modes_do_not_weaken_control_plane_or_route_map() {
                     StatusCode::FORBIDDEN
                 } else {
                     StatusCode::OK
+                },
+            ),
+            (
+                "GET",
+                "/admin/v1/config/history/1",
+                if mode == "enforce" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NOT_FOUND
                 },
             ),
             (

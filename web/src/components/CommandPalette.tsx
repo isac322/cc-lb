@@ -750,6 +750,7 @@ function PaletteBody({
               upstream.credential_mode === 'wif' ? 'wif' : '',
               upstream.wif_config?.identity_id ?? '',
               upstream.vertex?.project_id ?? '',
+              (mayReadAccount && upstream.account_email) || '',
               upstream.id,
             ],
             icon: <ProviderLogo provider={provider} size={16} />,

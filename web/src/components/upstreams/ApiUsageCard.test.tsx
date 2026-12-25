@@ -502,6 +502,46 @@ describe('credit grant', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  test.each([
+    [
+      'credit_spent_above_total',
+      'Already spent (USD)',
+      'Cannot be above the total.',
+    ],
+    [
+      'credit_expiry_not_after_start',
+      'Expires (UTC)',
+      'Must be after the start.',
+    ],
+  ])('a server refusal %s stands at its field', async (error, label, words) => {
+    const fetchMock = vi.fn(async () =>
+      Response.json(
+        { error, detail: 'In the words of the server.' },
+        { status: 400 },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    renderCard({
+      creditGrant: GRANT,
+      upstream: { id: 'u1', name: 'openai-main' },
+      canEditBudget: true,
+    });
+    fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
+    const total = screen.getByLabelText('Grant total (USD)');
+    fireEvent.change(total, { target: { value: '300' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save grant' }));
+
+    await screen.findByText(words);
+    expect(document.activeElement).toBe(screen.getByLabelText(label));
+    expect(screen.queryByText(/In the words of the server/)).toBeNull();
+
+    // It goes with the next change, and saving can be tried again.
+    fireEvent.change(total, { target: { value: '400' } });
+    expect(screen.queryByText(words)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save grant' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  });
+
   test('Cancel gives focus back to Edit', async () => {
     renderCard({
       creditGrant: GRANT,

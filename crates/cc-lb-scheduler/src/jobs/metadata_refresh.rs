@@ -173,7 +173,7 @@ impl MetadataRefreshRunner for CoreMetadataRefreshRunner {
         cc_lb_control::subscription_metadata_hook::run_metadata_refresh(
             self.storage.clone(),
             &self.client,
-            upstream.id,
+            upstream,
             &access_token,
             &user_agent,
             &self.cancel,

@@ -524,6 +524,17 @@ async function installMockAdminApi(page: Page) {
     if (/^\/admin\/v1\/principals\/[^/]+\/router-terminal$/.test(p)) {
       return json({ mode: 'default', plugin_id: null });
     }
+    if (p === '/admin/v1/connect') {
+      return json({
+        public_proxy_url: 'https://cc-lb.runbear.io',
+        proxy_keys_disabled: false,
+        has_principals: true,
+        federation_enabled: true,
+        default_issuer_id: null,
+        issuers,
+        rules,
+      });
+    }
     if (p === '/admin/v1/federation/issuers') return json({ issuers });
     if (p === '/admin/v1/federation/connect') {
       return json({ default_issuer_id: null, hidden_issuer_ids: [], revision: 0 });

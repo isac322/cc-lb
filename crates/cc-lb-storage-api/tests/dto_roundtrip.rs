@@ -178,10 +178,12 @@ fn dto_roundtrip_preserves_representative_storage_domain_shapes() {
         HistoryEntry {
             revision: 8,
             applied_at_unix_secs: 1_716_000_005,
+            has_config: false,
         },
         json!({
             "revision": 8,
-            "applied_at_unix_secs": 1_716_000_005
+            "applied_at_unix_secs": 1_716_000_005,
+            "has_config": false
         }),
     );
 

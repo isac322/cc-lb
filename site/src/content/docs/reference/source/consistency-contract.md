@@ -182,7 +182,7 @@ discards entries when the upstream disappears or changes identity.
 Code: `crates/cc-lb-admin/src/settings.rs`, `crates/cc-lb-admin/src/routes.rs`, `crates/cc-lb-server/src/signal.rs`.
 
 - `GET /admin/v1/config/editor` hides invalid drafts more than 24 hours old without changing the draft row or its revision. The editor read is still audited.
-- `GET /admin/v1/config/history` returns only revision numbers and timestamps. The editor and history both require `config:read`; downloading restored TOML requires `config:export`.
+- `GET /admin/v1/config/history` returns revision numbers, timestamps, and whether the contents were stored; `GET /admin/v1/config/history/{revision}` returns the redacted contents. The editor and history both require `config:read`; downloading restored TOML requires `config:export`.
 - `PUT /admin/v1/config/draft` checks `expected_revision`, stores the draft in the database, and returns the new revision. It replaces an expired draft in the same write. A stale revision returns 409. The running configuration does not change.
 - `POST /admin/v1/config/draft/validate` stores the validation report for that revision. An invalid draft still returns 200, with the report marked invalid. Validate and save discard a matching expired draft and return 409 with the new revision.
 - `POST /admin/v1/config/save` requires the revision to be validated and the on-disk fingerprint to match, then rewrites the file with `atomic_replace`. It then clears the draft and appends a history entry. If clearing the draft or writing history fails, it logs the error and still reports success, because the file is the source of truth.

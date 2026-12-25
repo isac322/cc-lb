@@ -57,6 +57,7 @@ export function upstreamStatesOf(
     limitsPending: false,
     limitsError: false,
     limitsDenied: false,
+    awaited: { shared: false, billing: new Set() },
     billing: { pending: [], failed: [], denied: [], retry: () => {} },
   };
 }

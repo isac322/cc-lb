@@ -22,7 +22,7 @@ Keep the existing `AdminIdentity` boundary and credential arbitration. Missing, 
 
 RBAC reads and mutations enforce their own policy in **every** mode. Disabled actors, kind mismatches, storage errors and unreadable policy fail closed regardless of mode. Public health and readiness, the metrics listener, proxy token exchange, principal usage endpoints outside the admin router, and other proxy routes are outside this policy.
 
-`GET /admin/v1/auth/session` is the sole authenticated, permission-free admin route. It returns the verified identity, grants resolved from the current primary read, mode, catalog version, the caller's enrollment ID and etag when present, and the settings etag for transitions. The etags are compare-and-set (CAS) preconditions only, not grant validators. The session response is not cacheable.
+`GET /admin/v1/auth/session` and `GET /admin/v1/connect` are the only authenticated, permission-free admin routes. The second gives the Connect page what a person needs to set up their own tool: the public proxy URL, whether proxy keys are off, whether a principal exists, whether federation is on, and the sign-ins on offer, without claims, target principals, or hidden and disabled issuers. The first returns the verified identity, grants resolved from the current primary read, mode, catalog version, the caller's enrollment ID and etag when present, and the settings etag for transitions. The etags are compare-and-set (CAS) preconditions only, not grant validators. The session response is not cacheable.
 
 ### 2. Catalog and route boundaries
 
@@ -99,9 +99,9 @@ Paths are relative to `/admin/v1`. The baseline has 99 routes: the session excep
 
 | Decision | Methods and paths |
 |---|---|
-| Session exception | `GET /auth/session` |
+| Session exception | `GET /auth/session`, **new** `GET /connect` |
 | `audit_logs:read` | `GET /audit` |
-| `config:read` | `GET /config/editor`, `GET /config/history` |
+| `config:read` | `GET /config/editor`, `GET /config/history`, `GET /config/history/{revision}` |
 | `config:update` | `PUT /config/draft`, `POST /config/draft/validate`, `POST /config/save` |
 | `config:export` | `POST /config/draft/download` |
 | `usage:read` | `GET /dashboard/summary`, `GET /dashboard/usage`, `GET /upstreams/{id}/usage` |
@@ -149,7 +149,7 @@ Paths are relative to `/admin/v1`. The baseline has 99 routes: the session excep
 
 #### Required data boundaries and splits
 
-- Config history returns revision and timestamp only. The editor redacts file secrets, including `oauth.antigravity.client_secret`, using the storage URL sentinel treatment. Expired-draft removal moves off the editor GET to a draft write or a startup sweep. Draft download restores file secrets and requires `config:export`, not `config:update` or `resources:export`. Inventory export retains arbitrary plugin chain config for backup, uses `oauth_credentials_present` only on upstream rows, and returns neither wasm nor key plaintext.
+- The config history list returns revision, timestamp and `has_config`. `GET /admin/v1/config/history/{revision}` returns that version's file configuration to `config:read`, stored and returned with the same secrets redacted as in the editor. The editor redacts file secrets, including `oauth.antigravity.client_secret`, using the storage URL sentinel treatment. Expired-draft removal moves off the editor GET to a draft write or a startup sweep. Draft download restores file secrets and requires `config:export`, not `config:update` or `resources:export`. Inventory export retains arbitrary plugin chain config for backup, uses `oauth_credentials_present` only on upstream rows, and returns neither wasm nor key plaintext.
 - Ordinary upstream create, PUT and PATCH reject `api_key_value`, Google credentials, imported OAuth bundles, `base_url`, and `clear_base_url`, even if present as `null`. The destination is part of the credential boundary, including on an empty upstream. Install a credential and its destination in one write through the credential routes, or set or clear the override through `PUT /upstreams/{id}/destination` with `If-Match`. Regional Vertex project and location remain ordinary settings; without an override they select a Google endpoint. Empty upstreams use `upstreams:create`; creating from an OAuth draft requires only `upstream_credentials:update` because the row and token are inseparable. OAuth start returns bearer-class `state_token` and device `user_code` under that credential permission.
 - Account reads may expose email, account ID, plan or raw profile. Decrypting a token to obtain an account ID is not a provider call and does not make a metadata GET a probe. Remove `actor` from limit-reset claim history for everyone; retain outcomes and keep actor attribution on the audit route. Upstream usage stays on `usage:read`. Stored preflight, workspaces and metadata refresh are separate from pasted-key preflight; warmup and reset claim do not additionally require `upstreams:probe_stored`. Metadata refresh must not refresh or persist a token: a stale token returns `409`. Metadata GET does not acquire the refresh call. Remove `raw_summary` and `raw_fallback` from quota latest for all callers. Any later provider-document route would use `upstreams:read_account`, not a new raw quota permission.
 - Stop persisting Vertex `client_email`, `client_id` and `target_email` as `key_hint`; omit raw principal identifiers and `principal_hint` from upstream list and detail for all callers. On list, detail and both warmup GETs, expose only dialect plugin registry ID, wire version and `config_set`. Omit the warmup provider `error_detail` and keep the outcome enum. Return only the remediation code in `api_key_access.last_error`. A PATCH can replace dialect config or omit it to leave it unchanged. Any later readback goes on a GET under `plugin_chains:read`. Chain reads themselves retain arbitrary config; principal and default chain writes share `plugin_chains:update`.

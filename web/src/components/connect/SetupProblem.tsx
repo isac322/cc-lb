@@ -67,37 +67,26 @@ export function LinkNotices({
 export function SetupProblem({
   setup,
   onUseFederation,
-  onEnterOrigin,
 }: {
   setup: ConnectSetup;
   onUseFederation: () => void;
-  onEnterOrigin: () => void;
 }) {
   switch (setup.problem) {
     case null:
       return null;
-    case 'federation-denied':
-      return (
-        <Notice tone="warning" title="Permission required">
-          Your role cannot read identity providers.
-        </Notice>
-      );
-    case 'address-denied':
-      return (
-        <Notice
-          tone="warning"
-          title="Permission required"
-          action={<Button onClick={onEnterOrigin}>Enter proxy origin</Button>}
-        >
-          Your role cannot read the proxy address.
-        </Notice>
-      );
     case 'not-loaded':
       return (
         <LoadFailure
           what="sign-in settings"
           error={setup.error}
           onRetry={setup.retry}
+        />
+      );
+    case 'federation-off':
+      return (
+        <Notice
+          tone="warning"
+          title="Federation is turned off in the config file."
         />
       );
     case 'federation-missing':
@@ -139,7 +128,9 @@ export function SetupProblem({
           title="Static proxy keys are disabled"
           action={
             <div className="flex flex-wrap items-center gap-2">
-              <Button onClick={onUseFederation}>Use Federation</Button>
+              {setup.federationEnabled ? (
+                <Button onClick={onUseFederation}>Use Federation</Button>
+              ) : null}
               <Link
                 to="/settings"
                 search={{
@@ -159,8 +150,8 @@ export function SetupProblem({
           <code className="font-mono text-data">
             proxy_keys.disabled = true
           </code>
-          ). Existing keys are preserved without being revoked. Use Federation
-          to connect tools.
+          ). Existing keys are preserved without being revoked.
+          {setup.federationEnabled ? ' Use Federation to connect tools.' : null}
         </Notice>
       );
     case 'principal-missing':

@@ -16,7 +16,11 @@ import { getAdminToken, setAdminToken } from '../lib/auth';
 import { AuthSessionProvider } from '../lib/authSession';
 import { UpstreamStatesProvider } from '../lib/hooks/useUpstreamStates';
 import { sessionWith } from '../lib/test-utils/sessionPolicy';
-import { Answer, fakeServer } from '../lib/test-utils/upstreamsPage';
+import {
+  Answer,
+  fakeServer,
+  upstreamOf,
+} from '../lib/test-utils/upstreamsPage';
 import { CommandPalette } from './CommandPalette';
 
 const SCHEMA = JSON.parse(
@@ -137,6 +141,44 @@ describe('choosing a principal for an action', () => {
       );
     },
   );
+});
+
+describe('upstreams in the command palette', () => {
+  const seed = () =>
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'team-a', {
+          account_email: 'Ada.Lovelace@example.test',
+        }),
+        upstreamOf('openai_oauth', 'team-b', {
+          account_email: 'grace@example.test',
+        }),
+      ],
+    });
+
+  it.each(['ada.lovelace@example.test', 'lovelace'])(
+    'finds one by its account email: %s',
+    async (query) => {
+      seed();
+      await openPalette(query);
+      await screen.findByRole('option', { name: /team-a/ });
+      expect(screen.queryByRole('option', { name: /team-b/ })).toBeNull();
+    },
+  );
+
+  it('does not match an email the role may not read', async () => {
+    seed();
+    await openPalette('team-a', {
+      session: sessionWith(['upstreams:read']),
+    });
+    await screen.findByRole('option', { name: /team-a/ });
+    const input = screen.getByRole('combobox');
+    await userEvent.clear(input);
+    await userEvent.type(input, 'lovelace');
+    await waitFor(() =>
+      expect(screen.queryByRole('option', { name: /team-a/ })).toBeNull(),
+    );
+  });
 });
 
 describe('settings in the command palette', () => {

@@ -1,8 +1,8 @@
 import type {
-  FederationIssuer,
+  ConnectIssuer,
+  ConnectRule,
   FederationJitTemplate,
   FederationMappingMode,
-  FederationRule,
 } from '../../lib/api';
 import { accountHost, consoleSteps } from './consoleSteps';
 
@@ -22,8 +22,8 @@ export interface UserOnboardingInput {
   authMode: UserAuthMode;
   profileName?: string;
   configPath?: string;
-  issuer?: FederationIssuer | null;
-  rule?: FederationRule | null;
+  issuer?: ConnectIssuer | null;
+  rule?: ConnectRule | null;
   cfAppUrl?: string;
   oidcClientId?: string;
   assertionFilePath?: string;
@@ -522,7 +522,7 @@ function shellConfigPathExpr(configPath: string): string {
 }
 
 export function inferAuthModeForIssuer(
-  issuer?: FederationIssuer | null,
+  issuer?: ConnectIssuer | null,
 ): UserAuthMode {
   if (!issuer) return 'cloudflare_access';
   if (issuer.proxy_header?.trim()) return 'proxy_header';

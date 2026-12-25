@@ -3,6 +3,7 @@
 
 import { Input } from '@ui-sdk/react/input';
 import { useState } from 'react';
+import { ApiError } from '../../lib/api';
 import { HelpIcon } from '../ui/HelpIcon';
 import { Button, Field, INPUT_SM_CLASS } from '../ui/primitives';
 
@@ -30,6 +31,22 @@ export function grantMicros(text: string): number {
     : Number.NaN;
 }
 
+const SPENT_ABOVE_TOTAL = 'Cannot be above the total.';
+const EXPIRY_NOT_AFTER_START = 'Must be after the start.';
+
+/** What the server refused, at its field; null for any other failure. */
+export function refusedCreditGrant(error: unknown): CreditGrantErrors | null {
+  if (!(error instanceof ApiError)) return null;
+  switch (error.code) {
+    case 'credit_spent_above_total':
+      return { spent: SPENT_ABOVE_TOTAL };
+    case 'credit_expiry_not_after_start':
+      return { expires: EXPIRY_NOT_AFTER_START };
+    default:
+      return null;
+  }
+}
+
 export function checkCreditGrant(
   draft: CreditGrantDraft,
   /** The saved start, which the server keeps when none is sent. */
@@ -40,7 +57,7 @@ export function checkCreditGrant(
   if (!(total > 0)) errors.total = 'Enter an amount above 0.';
   const spent = grantMicros(draft.spent || '0');
   if (Number.isNaN(spent)) errors.spent = 'Enter 0 or more.';
-  else if (spent > total) errors.spent = 'Cannot be above the total.';
+  else if (spent > total) errors.spent = SPENT_ABOVE_TOTAL;
   const start = draft.start ? utcMidnight(draft.start) : null;
   if (draft.start && start === null) errors.start = 'Enter a valid date.';
   if (draft.expires) {
@@ -48,7 +65,7 @@ export function checkCreditGrant(
     // Without a date the server keeps the saved start, or starts now.
     const from = start ?? keptStart ?? Date.now() / 1000;
     if (expires === null) errors.expires = 'Enter a valid date.';
-    else if (expires <= from) errors.expires = 'Must be after the start.';
+    else if (expires <= from) errors.expires = EXPIRY_NOT_AFTER_START;
   }
   return errors;
 }

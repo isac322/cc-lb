@@ -221,6 +221,31 @@ describe('list', () => {
     await screen.findByText(/No upstreams match/);
   });
 
+  test('finds an upstream by its account email, whole or in part', async () => {
+    fakeServer({
+      upstreams: [
+        upstreamOf('anthropic_oauth', 'team-a', {
+          account_email: 'Ada.Lovelace@example.test',
+        }),
+        upstreamOf('openai_oauth', 'team-b', {
+          account_email: 'grace@example.test',
+        }),
+        ...padding(),
+      ],
+    });
+    for (const query of ['ada.lovelace@example.test', 'lovelace']) {
+      await renderUpstreams(`?q=${query}`);
+      await row('team-a');
+      expect(screen.queryByText('team-b')).toBeNull();
+      cleanup();
+    }
+
+    await renderUpstreams('?q=lovelace', {
+      permissions: ['upstreams:read', 'quotas:read'],
+    });
+    await screen.findByText(/No upstreams match/);
+  });
+
   test('older ?filter= links and the nearly-full filter pick the same rows as today', async () => {
     fakeServer({
       upstreams: [

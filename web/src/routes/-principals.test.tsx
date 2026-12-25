@@ -559,7 +559,8 @@ describe('list and address', () => {
   ])('?selectedId=p-ada%s opens %s', async (query, label) => {
     await openPage(`/principals?selectedId=p-ada${query}`);
     await shown('ada');
-    expect(tab()).toBe(label);
+    // A blank stands for a count of keys that is not there.
+    expect(tab()?.trim()).toBe(label);
   });
 
   test('the link from a capped request opens the caps editor, every time', async () => {

@@ -187,6 +187,7 @@ pub fn metadata_record(
         observed_at_unix_millis: i64::try_from(observed_at_unix_millis).unwrap_or(i64::MAX),
         last_error: None,
         raw_roles: None,
+        account_email: None,
         raw_bootstrap: serde_json::to_string(&bootstrap).ok(),
     };
     (record, bootstrap.oauth_account)

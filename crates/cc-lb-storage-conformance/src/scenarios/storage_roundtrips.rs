@@ -237,9 +237,14 @@ where
         let history = HistoryEntry {
             revision,
             applied_at_unix_secs: 1_800_400_010,
+            has_config: true,
         };
         storage
-            .append_config_history(history.revision, history.applied_at_unix_secs)
+            .append_config_history(
+                history.revision,
+                history.applied_at_unix_secs,
+                &json!({ "timeouts": { "upstream_total_secs": 30 } }),
+            )
             .await?;
 
         let listed = storage.list_config_history(10).await?;

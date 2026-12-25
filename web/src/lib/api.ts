@@ -1078,6 +1078,15 @@ export interface ConfigFileSavedResponse {
 export interface ConfigHistoryItem {
   revision: number;
   saved_at_unix_secs: number;
+  /** Its contents can be opened. Older servers never stored them. */
+  has_config?: boolean;
+}
+
+/** A saved config file. Its secrets are the same marker as in the editor. */
+export interface ConfigVersionResponse {
+  revision: number;
+  saved_at_unix_secs: number;
+  config: Record<string, unknown>;
 }
 
 export interface ConfigHistoryResponse {
@@ -2075,6 +2084,8 @@ export const UpstreamSchema = z.object({
   openai_project_id: z.string().nullable().optional(),
   /** Inventory only, omitted without permission to read OAuth account status. */
   oauth_reconnect: OAuthReconnectProjectionSchema.optional(),
+  /** Inventory only, omitted when unknown or without permission to read accounts. */
+  account_email: z.string().nullable().optional(),
   /** Inventory only. Null means no known plan; omission also covers older servers. */
   subscription_plan: z
     .object({
@@ -2810,6 +2821,30 @@ export function updateFederationConnect(
   body: FederationConnectBody,
 ): Promise<FederationConnect> {
   return putJson('/admin/v1/federation/connect', body, { ifMatch: revision });
+}
+
+export type ConnectIssuer = Pick<
+  FederationIssuer,
+  'id' | 'name' | 'issuer_url' | 'proxy_header' | 'audiences'
+>;
+export type ConnectRule = Pick<
+  FederationRule,
+  'id' | 'issuer_id' | 'name' | 'mapping_mode' | 'token_ttl_secs'
+>;
+
+/**
+ * What the Connect page needs, for every role. Holds only the providers and
+ * rules it may offer: none while federation is switched off in the config.
+ */
+export interface ConnectOffer {
+  public_proxy_url?: string | null;
+  proxy_keys_disabled: boolean;
+  has_principals: boolean;
+  /** The switch in the config file. */
+  federation_enabled: boolean;
+  default_issuer_id: string | null;
+  issuers: ConnectIssuer[];
+  rules: ConnectRule[];
 }
 
 export function listFederationRules(

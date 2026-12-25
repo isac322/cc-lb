@@ -28,6 +28,8 @@ import {
   type ConfigFileSavedResponse,
   type ConfigHistoryResponse,
   type ConfigValidationReport,
+  type ConfigVersionResponse,
+  type ConnectOffer,
   type CreateFederationIssuerInput,
   type CreateFederationRuleInput,
   type CredentialMode,
@@ -431,6 +433,8 @@ export const qk = {
   upstreamSubscriptionMetadataAll: UPSTREAM_SUBSCRIPTION_METADATA_KEY,
   configEditor: ['config', 'editor'] as const,
   configHistory: ['config', 'history'] as const,
+  configVersion: (revision: number | null) =>
+    ['config', 'version', revision] as const,
   subscriptionQuotaLatest: (params: Record<string, any>) =>
     ['subscription-quota', 'latest', params] as const,
   subscriptionQuotaSeries: (params: Record<string, any>) =>
@@ -461,6 +465,8 @@ export const qk = {
       horizon,
       rowFingerprint,
     ] as const,
+  /** Made from principals, issuers, rules and the Connect choice. */
+  connect: ['connect'] as const,
   federationIssuers: ['federation', 'issuers'] as const,
   federationConnect: ['federation', 'connect'] as const,
   federationRules: (issuerId?: string) =>
@@ -1061,6 +1067,18 @@ export function useConfigHistory() {
     meta: { inlineError: true },
     queryFn: () =>
       getJson<ConfigHistoryResponse>('/admin/v1/config/history?limit=20'),
+  });
+}
+
+/** One saved version; it never changes once it is written. */
+export function useConfigVersion(revision: number | null) {
+  return usePermittedQuery('config:read', {
+    queryKey: qk.configVersion(revision),
+    meta: { inlineError: true },
+    enabled: revision !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: () =>
+      getJson<ConfigVersionResponse>(`/admin/v1/config/history/${revision}`),
   });
 }
 
@@ -2045,7 +2063,11 @@ export function useCreatePrincipal() {
       allowed_upstreams?: string[];
       default_limits?: PrincipalDefaultLimit[];
     }) => postJson<Principal, typeof body>('/admin/v1/principals', body),
-    onSuccess: () => qc.invalidateQueries({ queryKey: qk.principals }),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: qk.principals }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
     meta: { inlineError: true },
   });
 }
@@ -2069,6 +2091,7 @@ export function useDeletePrincipal() {
       deleteJson(`/admin/v1/principals/${id}`, { ifMatch: revision }),
     onSuccess: (_d, vars) => {
       qc.invalidateQueries({ queryKey: qk.principals });
+      qc.invalidateQueries({ queryKey: qk.connect });
       qc.invalidateQueries({ queryKey: qk.status });
       qc.invalidateQueries({ queryKey: ['plugin-chain', vars.id] });
     },
@@ -3145,6 +3168,16 @@ export type {
   UpdateFederationRuleInput,
 } from './api';
 
+/** Every role may read this, so no permission is asked for. */
+export function useConnectOffer() {
+  return useQuery({
+    queryKey: qk.connect,
+    meta: { inlineError: true },
+    queryFn: ({ signal }) =>
+      getJson<ConnectOffer>('/admin/v1/connect', { signal }),
+  });
+}
+
 export function useFederationIssuers() {
   return usePermittedQuery('federation_issuers:read', {
     queryKey: qk.federationIssuers,
@@ -3175,6 +3208,7 @@ export function useUpdateFederationConnect() {
       // A read that began before the save would put the old choice back.
       await qc.cancelQueries({ queryKey: qk.federationConnect });
       qc.setQueryData(qk.federationConnect, saved);
+      await qc.invalidateQueries({ queryKey: qk.connect });
     },
   });
 }
@@ -3212,7 +3246,10 @@ export function useCreateFederationIssuer() {
       createFederationIssuer(body),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 
@@ -3231,6 +3268,7 @@ export function useUpdateFederationIssuer() {
     meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
+        qc.invalidateQueries({ queryKey: qk.connect }),
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
         qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
       ]),
@@ -3245,6 +3283,7 @@ export function useDeleteFederationIssuer() {
     meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
+        qc.invalidateQueries({ queryKey: qk.connect }),
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
         qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
         qc.invalidateQueries({ queryKey: qk.federationConnect }),
@@ -3258,7 +3297,10 @@ export function useCreateFederationRule() {
     mutationFn: (body: CreateFederationRuleInput) => createFederationRule(body),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 
@@ -3276,7 +3318,10 @@ export function useUpdateFederationRule() {
     }) => updateFederationRule(id, revision, body),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 
@@ -3287,7 +3332,10 @@ export function useDeleteFederationRule() {
       deleteFederationRule(id, revision),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 

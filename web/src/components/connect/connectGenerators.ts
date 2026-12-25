@@ -1,4 +1,4 @@
-import type { FederationIssuer, FederationRule } from '../../lib/api';
+import type { ConnectIssuer, ConnectRule } from '../../lib/api';
 import {
   buildAuthCliConfigToml,
   buildInstallCommands,
@@ -26,8 +26,8 @@ export interface ConnectGeneratorInput {
     authMode: UserAuthMode;
     profileName: string;
     configPath: string;
-    issuer: FederationIssuer | null;
-    rule: FederationRule | null;
+    issuer: ConnectIssuer | null;
+    rule: ConnectRule | null;
     cfAppUrl: string;
     oidcClientId: string;
     assertionFilePath: string;
@@ -192,7 +192,7 @@ function buildStaticKeyPrepSteps(
       '- Authentication: Static proxy key (`sk-cclb-...` stored at `"$HOME/.config/cc-lb/proxy-key"`, mode `0600`)',
     ],
     setupSteps: [
-      `1. Check whether \`"$HOME/.config/cc-lb/proxy-key"\` exists as a non-symlink, non-empty regular file (\`chmod 600\`). If missing or empty, **STOP here** without asking for the secret in chat; instruct me to:\n   - Issue a proxy key at \`${adminUrl}/principals\` (create a principal first if none exists)\n   - Run this exact command in a terminal so the key is saved with \`0600\` and never echoed:\n     \`umask 077 && mkdir -p "$HOME/.config/cc-lb" && read -rsp 'Paste cc-lb proxy key: ' K && echo && printf '%s' "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K\``,
+      `1. Check whether \`"$HOME/.config/cc-lb/proxy-key"\` exists as a non-symlink, non-empty regular file (\`chmod 600\`). If missing or empty, **STOP here** without asking for the secret in chat; instruct me to:\n   - Issue a proxy key at \`${adminUrl}/principals\` (create a principal first if none exists)\n   - Run this exact command in a terminal so the key is saved with \`0600\` and never echoed:\n     \`umask 077 && mkdir -p "$HOME/.config/cc-lb" && printf 'Paste cc-lb proxy key: ' && read -rs K && echo && printf '%s' "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K\``,
     ],
   };
 }
@@ -959,7 +959,7 @@ export function buildConnectManualSnippets(
       subtitle: 'Reads key once without echoing into shell history.',
       code: [
         'umask 077 && mkdir -p "$HOME/.config/cc-lb"',
-        'read -rsp "Paste cc-lb proxy key: " K && echo && printf "%s" "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K',
+        'printf "Paste cc-lb proxy key: " && read -rs K && echo && printf "%s" "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K',
       ].join('\n'),
     });
   }

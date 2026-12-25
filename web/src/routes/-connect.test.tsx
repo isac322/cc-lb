@@ -20,11 +20,7 @@ import {
   type ConnectGeneratorInput,
 } from '../components/connect/connectGenerators';
 import { parseConnectSearch } from '../components/connect/connectSearch';
-import {
-  ApiError,
-  type FederationIssuer,
-  type FederationRule,
-} from '../lib/api';
+import type { ConnectIssuer, ConnectOffer, ConnectRule } from '../lib/api';
 import { AuthSessionProvider } from '../lib/authSession';
 import * as queries from '../lib/queries';
 import { createSdkUser, focusSdk } from '../lib/test-utils/ui-sdk';
@@ -67,11 +63,7 @@ vi.mock('../lib/queries', async () => {
   const actual = await vi.importActual<typeof queries>('../lib/queries');
   return {
     ...actual,
-    useFederationConnect: vi.fn(),
-    useFederationIssuers: vi.fn(),
-    useFederationRules: vi.fn(),
-    usePrincipals: vi.fn(),
-    useStatus: vi.fn(),
+    useConnectOffer: vi.fn(),
   };
 });
 
@@ -81,67 +73,38 @@ const queryClient = new QueryClient({
 
 const ConnectComponent = Route.options.component as React.ComponentType;
 
-const ISSUER: FederationIssuer = {
+const ISSUER: ConnectIssuer = {
   id: 'fdis_1',
   name: 'google-corp',
   issuer_url: 'https://accounts.google.com',
-  jwks_uri: null,
-  inline_jwks: null,
   audiences: ['client-123.apps.googleusercontent.com'],
-  enabled: true,
-  seeded_by_config: false,
-  revision: 1,
-  created_at_unix_secs: 1700000000,
-  updated_at_unix_secs: 1700000000,
 };
 
-const RULE: FederationRule = {
+const RULE: ConnectRule = {
   id: 'fdrl_1',
   issuer_id: 'fdis_1',
   name: 'eng-jit',
-  match_claims: { email_domain: 'company.com' },
   mapping_mode: 'jit_human',
-  target_principal_id: null,
-  jit_template: {
-    name_prefix: 'fed-',
-    allowed_models: [],
-    allowed_upstreams: [],
-    default_limits: [],
-  },
   token_ttl_secs: 900,
-  enabled: true,
-  seeded_by_config: false,
-  revision: 1,
-  created_at_unix_secs: 1700000000,
-  updated_at_unix_secs: 1700000000,
 };
 
-const RETIRED_ISSUER: FederationIssuer = {
-  ...ISSUER,
-  id: 'fdis_retired',
-  name: 'retired-okta',
-  issuer_url: 'https://retired.okta.example',
-  enabled: false,
-};
-const ACCESS_ISSUER: FederationIssuer = {
+const ACCESS_ISSUER: ConnectIssuer = {
   ...ISSUER,
   id: 'fdis_access',
   name: 'cloudflare-warp',
   issuer_url: 'https://acme.cloudflareaccess.com',
 };
-const ACCESS_RULE: FederationRule = {
+const ACCESS_RULE: ConnectRule = {
   ...RULE,
   id: 'fdrl_access',
   issuer_id: 'fdis_access',
 };
-const HEADER_ISSUER: FederationIssuer = {
+const HEADER_ISSUER: ConnectIssuer = {
   ...ACCESS_ISSUER,
   proxy_header: 'cf-access-jwt-assertion',
 };
 
-const refetchStatus = vi.fn();
-const refetchIssuers = vi.fn();
-const refetchRules = vi.fn();
+const refetch = vi.fn();
 
 function loaded(data: unknown) {
   return {
@@ -171,51 +134,32 @@ function failed(error: Error) {
   };
 }
 
-function mockIssuers(result: object) {
-  vi.mocked(queries.useFederationIssuers).mockReturnValue({
-    refetch: refetchIssuers,
+function mockRead(result: object) {
+  vi.mocked(queries.useConnectOffer).mockReturnValue({
+    refetch,
     ...result,
   } as never);
 }
 
-function mockRules(result: object) {
-  vi.mocked(queries.useFederationRules).mockReturnValue({
-    refetch: refetchRules,
-    ...result,
-  } as never);
+const NO_FEDERATION: ConnectOffer = {
+  public_proxy_url: 'https://proxy.example.com/',
+  proxy_keys_disabled: false,
+  has_principals: true,
+  federation_enabled: true,
+  default_issuer_id: null,
+  issuers: [],
+  rules: [],
+};
+let offered = NO_FEDERATION;
+
+/** Changes what the server answers. */
+function mockOffer(change: Partial<ConnectOffer>) {
+  offered = { ...offered, ...change };
+  mockRead(loaded(offered));
 }
 
-function mockFederation(issuers: FederationIssuer[], rules: FederationRule[]) {
-  mockIssuers(loaded({ issuers }));
-  mockRules(loaded({ rules }));
-}
-
-function mockConnect(result: object) {
-  vi.mocked(queries.useFederationConnect).mockReturnValue({
-    refetch: vi.fn(),
-    ...result,
-  } as never);
-}
-
-function choice(defaultId: string | null, hidden: string[] = []) {
-  return loaded({
-    default_issuer_id: defaultId,
-    hidden_issuer_ids: hidden,
-    revision: 0,
-  });
-}
-
-function mockStatus(status: object) {
-  vi.mocked(queries.useStatus).mockReturnValue({
-    refetch: refetchStatus,
-    ...loaded({ uptime_secs: 120, ...status }),
-  } as never);
-}
-
-function mockPrincipals(principals: object[]) {
-  vi.mocked(queries.usePrincipals).mockReturnValue(
-    loaded({ principals }) as never,
-  );
+function mockFederation(issuers: ConnectIssuer[], rules: ConnectRule[]) {
+  mockOffer({ issuers, rules });
 }
 
 function page() {
@@ -295,10 +239,7 @@ beforeEach(() => {
   routeMocks.search = {};
   writeText.mockResolvedValue(undefined);
   installClipboard();
-  mockFederation([], []);
-  mockConnect(choice(null));
-  mockPrincipals([{ id: 'p_1', name: 'default', enabled: true }]);
-  mockStatus({ public_proxy_url: 'https://proxy.example.com/' });
+  mockOffer(NO_FEDERATION);
 });
 
 afterEach(() => {
@@ -308,7 +249,7 @@ afterEach(() => {
 
 test('an issuer with a proxy header needs no helper, and the page never names one', () => {
   mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
-  mockPrincipals([]);
+  mockOffer({ has_principals: false });
   const { container } = renderConnect();
 
   expect(shownText()).toBe(
@@ -342,16 +283,16 @@ test('Cloudflare Access without a proxy header signs in at the proxy address', (
   ).toBe('https://proxy.example.com');
 });
 
-test('the first enabled issuer with an enabled rule is used, workloads too', () => {
+test('the first issuer with a rule is used, workloads too', () => {
   const unmapped = { ...ISSUER, id: 'fdis_no_rule', name: 'unmapped-issuer' };
-  const github: FederationIssuer = {
+  const github: ConnectIssuer = {
     ...ISSUER,
     id: 'fdis_github',
     name: 'github-ci',
     issuer_url: 'https://token.actions.githubusercontent.com',
   };
   mockFederation(
-    [RETIRED_ISSUER, unmapped, github, ISSUER],
+    [unmapped, github, ISSUER],
     [{ ...RULE, id: 'fdrl_github', issuer_id: 'fdis_github' }, RULE],
   );
   renderConnect();
@@ -363,9 +304,9 @@ test('the first enabled issuer with an enabled rule is used, workloads too', () 
 });
 
 test('starts with the default issuer, unless nobody can sign in through it', () => {
-  mockConnect(choice(ACCESS_ISSUER.id));
+  mockOffer({ default_issuer_id: ACCESS_ISSUER.id });
   const startsWith = (
-    issuer: FederationIssuer,
+    issuer: ConnectIssuer,
     authMode: 'oidc' | 'cloudflare_access',
   ) =>
     expect(shownText()).toBe(
@@ -375,56 +316,68 @@ test('starts with the default issuer, unless nobody can sign in through it', () 
   renderConnect();
   startsWith(ACCESS_ISSUER, 'cloudflare_access');
 
-  mockFederation(
-    [ISSUER, { ...ACCESS_ISSUER, enabled: false }],
-    [RULE, ACCESS_RULE],
-  );
-  cleanup();
-  renderConnect();
-  startsWith(ISSUER, 'oidc');
-
-  mockFederation(
-    [ISSUER, ACCESS_ISSUER],
-    [RULE, { ...ACCESS_RULE, enabled: false }],
-  );
+  mockFederation([ISSUER, ACCESS_ISSUER], [RULE]);
   cleanup();
   renderConnect();
   startsWith(ISSUER, 'oidc');
 });
 
-test('waits for the default, and does without it when it cannot be read', () => {
-  mockFederation([ACCESS_ISSUER, ISSUER], [ACCESS_RULE, RULE]);
-  mockConnect(LOADING);
-  const view = renderConnect();
-  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
-
-  mockConnect(failed(new Error('boom')));
-  view.rerender(page());
-  expect(shownText()).toBe(
-    buildConnectAgentPrompt(
-      defaults({ authMode: 'cloudflare_access', issuer: ACCESS_ISSUER }),
-    ),
-  );
-});
-
-test('a hidden issuer is neither picked nor listed', async () => {
-  const user = createUser();
-  mockConnect(choice(null, [ACCESS_ISSUER.id]));
-  mockFederation([ACCESS_ISSUER, ISSUER], [ACCESS_RULE, RULE]);
-  const view = renderConnect();
-  expect(shownText()).toBe(
-    buildConnectAgentPrompt(defaults({ issuer: ISSUER })),
-  );
-  openOptions();
-  await user.click(screen.getByRole('combobox', { name: 'Identity provider' }));
-  await screen.findByRole('option', { name: 'google-corp' });
-  expect(screen.queryByRole('option', { name: 'cloudflare-warp' })).toBeNull();
-  view.unmount();
-
-  // All hidden is the same as no federation at all.
-  mockFederation([ACCESS_ISSUER], [ACCESS_RULE]);
-  renderConnect();
-  expect(shownText('Claude Code prompt')).toContain('.config/cc-lb/proxy-key');
+test('a link opens the same prompt for someone who may read nothing else', async () => {
+  const { useConnectOffer } =
+    await vi.importActual<typeof queries>('../lib/queries');
+  vi.mocked(queries.useConnectOffer).mockImplementation(useConnectOffer);
+  const answer = {
+    ...NO_FEDERATION,
+    issuers: [HEADER_ISSUER, ISSUER],
+    rules: [ACCESS_RULE, RULE],
+  };
+  const asked = new Set<string>();
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const { pathname } = new URL(url, window.location.origin);
+    asked.add(pathname);
+    return pathname === '/admin/v1/connect'
+      ? Response.json(answer)
+      : Response.json({ error: 'forbidden' }, { status: 403 });
+  });
+  Object.assign(Route, {
+    useSearch: () =>
+      parseConnectSearch(
+        defaultParseSearch('?tool=codex&auth=federation&issuer=fdis_1'),
+      ),
+  });
+  const opened = async (permissions: string[]) => {
+    cleanup();
+    queryClient.clear();
+    render(
+      <AuthSessionProvider
+        session={{ mode: 'enforce', permissions } as never}
+        refreshSession={async () => {}}
+      >
+        {page()}
+      </AuthSessionProvider>,
+    );
+    await screen.findByRole('button', { name: 'Copy prompt' });
+    return shownText();
+  };
+  try {
+    const admin = await opened([
+      'status:read',
+      'principals:read',
+      'federation_issuers:read',
+      'federation_rules:read',
+    ]);
+    expect(admin).toBe(
+      buildConnectAgentPrompt({
+        ...defaults({ issuer: ISSUER }),
+        client: 'codex',
+      }),
+    );
+    expect(await opened([])).toBe(admin);
+    expect([...asked]).toEqual(['/admin/v1/connect']);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 test('without federation it sets up a proxy key, and Federation says what is missing', async () => {
@@ -447,6 +400,23 @@ test('without federation it sets up a proxy key, and Federation says what is mis
   expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
 });
 
+test('says that Federation is turned off, without a way to add a provider', () => {
+  mockOffer({ federation_enabled: false });
+  renderConnect();
+  expect(shownText('Claude Code prompt')).toContain('.config/cc-lb/proxy-key');
+
+  openOptions();
+  fireEvent.click(screen.getByRole('radio', { name: 'Federation' }));
+  expect(
+    screen.getByText('Federation is turned off in the config file.'),
+  ).toBeDefined();
+  expect(screen.queryByText('Federation is not configured yet')).toBeNull();
+  expect(
+    screen.queryByRole('link', { name: 'Configure Federation' }),
+  ).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+});
+
 test('copies the text that is on the page', async () => {
   renderConnect();
   const text = shownText();
@@ -465,7 +435,7 @@ test('selects the text when the clipboard is blocked', async () => {
 
 test('a wrong proxy origin is marked at its field with the options open', () => {
   mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
-  mockStatus({ public_proxy_url: 'http://192.168.1.50:8080' });
+  mockOffer({ public_proxy_url: 'http://192.168.1.50:8080' });
   renderConnect();
 
   const origin = screen.getByLabelText<HTMLInputElement>('Proxy origin');
@@ -618,7 +588,7 @@ test('the endpoint list has every provider', () => {
   }
 });
 
-test('lists only enabled issuers and rules, and drops a choice that gets turned off', async () => {
+test('drops a choice that gets turned off', async () => {
   const user = createUser();
   const second = {
     ...ISSUER,
@@ -632,28 +602,15 @@ test('lists only enabled issuers and rules, and drops a choice that gets turned 
     issuer_id: 'fdis_second',
     name: 'second-rule',
   };
-  const offRule = { ...RULE, id: 'fdrl_off', name: 'eng-off', enabled: false };
-  mockFederation([RETIRED_ISSUER, ISSUER, second], [offRule, RULE, secondRule]);
+  mockFederation([ISSUER, second], [RULE, secondRule]);
   const view = renderConnect();
   openOptions();
-
-  await user.click(screen.getByRole('combobox', { name: 'Mapping rule' }));
-  await screen.findByRole('option', { name: 'eng-jit (jit_human)' });
-  expect(screen.queryByRole('option', { name: /eng-off/ })).toBeNull();
-  await user.keyboard('{Escape}');
-
-  await user.click(screen.getByRole('combobox', { name: 'Identity provider' }));
-  await screen.findByRole('option', { name: 'google-corp' });
-  expect(screen.queryByRole('option', { name: 'retired-okta' })).toBeNull();
-  await user.click(await screen.findByRole('option', { name: 'second-idp' }));
+  await choose(user, 'Identity provider', 'second-idp');
   await choose(user, 'Mapping rule', 'second-rule (jit_human)');
   expect(shownText()).toContain('second-idp');
   expect(shownText()).toContain('fdrl_second');
 
-  mockFederation(
-    [RETIRED_ISSUER, ISSUER, { ...second, enabled: false }],
-    [offRule, RULE, { ...secondRule, enabled: false }],
-  );
+  mockFederation([ISSUER], [RULE]);
   view.rerender(page());
   expect(shownText()).toBe(
     buildConnectAgentPrompt(defaults({ issuer: ISSUER })),
@@ -683,12 +640,13 @@ test('an issuer without a rule has no text to copy and no header mode', async ()
 
 test('defaults to Federation and blocks a proxy key when keys are disabled', () => {
   mockFederation([ISSUER], [RULE]);
-  mockStatus({ proxy_keys_disabled: true });
+  mockOffer({ proxy_keys_disabled: true });
   renderConnect();
   expect(screen.getByText('google-corp, browser SSO')).toBeDefined();
   openOptions();
   fireEvent.click(screen.getByRole('radio', { name: 'Static proxy key' }));
   expect(screen.getByText('Static proxy keys are disabled')).toBeDefined();
+  expect(screen.getByText(/Use Federation to connect tools\./)).toBeDefined();
   expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
   fireEvent.click(button('Use Federation'));
   expect(button('Copy prompt')).toBeDefined();
@@ -697,97 +655,77 @@ test('defaults to Federation and blocks a proxy key when keys are disabled', () 
   );
 });
 
+test('does not advise Federation for disabled keys while it is off too', () => {
+  mockOffer({ proxy_keys_disabled: true, federation_enabled: false });
+  routeMocks.search = { auth: 'static' };
+  renderConnect();
+  expect(screen.getByText('Static proxy keys are disabled')).toBeDefined();
+  expect(screen.queryByText(/Use Federation/)).toBeNull();
+  expect(screen.getByRole('link', { name: 'Open Settings' })).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+});
+
 test('a proxy key without a principal is said before the prompt', () => {
-  mockPrincipals([]);
+  mockOffer({ has_principals: false });
   renderConnect();
   expect(screen.getByText('No principal exists yet')).toBeDefined();
   expect(button('Copy prompt')).toBeDefined();
 });
 
-test('offers nothing to copy until the rules are read', () => {
-  mockIssuers(loaded({ issuers: [ISSUER] }));
-  mockRules(LOADING);
+test('offers nothing to copy until the settings are read', () => {
+  mockRead(LOADING);
   const view = renderConnect();
   expect(screen.getByText('Loading sign-in settings')).toBeDefined();
   expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
-  mockRules(loaded({ rules: [RULE] }));
+  mockFederation([ISSUER], [RULE]);
   view.rerender(page());
   expect(shownText()).toContain('google-corp');
 });
 
 test('a failed read offers Retry and is not shown as unconfigured', () => {
-  routeMocks.search = { auth: 'federation' };
-  mockIssuers(failed(new Error('boom')));
-  mockRules(loaded({ rules: [] }));
-  const view = renderConnect();
-  expect(screen.queryByText('Federation is not configured yet')).toBeNull();
-  expect(screen.getByText('Could not load sign-in settings')).toBeDefined();
-  fireEvent.click(button('Retry'));
-  expect(refetchIssuers).toHaveBeenCalledTimes(1);
-  expect(refetchRules).toHaveBeenCalledTimes(1);
-
-  mockIssuers(failed(new ApiError(403, 'forbidden', null, 'forbidden')));
-  view.rerender(page());
-  expect(screen.getByText('Permission required')).toBeDefined();
-  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  mockRead(failed(new Error('boom')));
+  for (const mode of ['', '&mode=oidc']) {
+    openLink(`?auth=federation&issuer=fdis_1${mode}`);
+    expect(screen.queryByText('Federation is not configured yet')).toBeNull();
+    expect(screen.getByText('Could not load sign-in settings')).toBeDefined();
+    expect(document.querySelector('pre')).toBeNull();
+    // Nothing is known about what the link names.
+    expect(screen.queryByText(/link/i)).toBeNull();
+  }
 });
 
-test.each(['issuers', 'rules', 'status'] as const)(
-  'does not guess a sign-in or an address while the %s cannot be read',
-  (part) => {
-    mockFederation([ISSUER], [RULE]);
-    const broken = failed(new Error('boom'));
-    if (part === 'issuers') mockIssuers(broken);
-    else if (part === 'rules') mockRules(broken);
-    else
-      vi.mocked(queries.useStatus).mockReturnValue({
-        refetch: refetchStatus,
-        ...broken,
-      } as never);
-    renderConnect();
-    expect(screen.getByText('Could not load sign-in settings')).toBeDefined();
-    expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
-    expect(screen.queryByText('Static proxy key')).toBeNull();
-    fireEvent.click(button('Retry'));
-    expect(refetchStatus).toHaveBeenCalledTimes(1);
+test('does not guess a sign-in or an address while nothing can be read', () => {
+  mockRead(failed(new Error('boom')));
+  renderConnect();
+  expect(screen.getByText('Could not load sign-in settings')).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+  expect(screen.queryByText('Static proxy key')).toBeNull();
+  fireEvent.click(button('Retry'));
+  expect(refetch).toHaveBeenCalledTimes(1);
 
-    // Choosing is still possible.
-    openOptions();
-    for (const radio of ['Federation', 'Static proxy key'])
-      expect(
-        screen.getByRole('radio', { name: radio }).getAttribute('aria-checked'),
-      ).toBe('false');
-    fireEvent.click(screen.getByRole('radio', { name: 'Static proxy key' }));
-    if (part === 'status') {
-      // The address is never guessed, but the reader may know it.
-      expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
-      const origin = screen.getByLabelText<HTMLInputElement>('Proxy origin');
-      expect(origin.value).toBe('');
-      expect(origin.getAttribute('aria-invalid')).toBeNull();
-      fireEvent.change(origin, { target: { value: 'https://llm.example' } });
-      expect(shownText()).toContain('https://llm.example/anthropic');
-    }
-    expect(button('Copy prompt')).toBeDefined();
-  },
-);
+  // Choosing is still possible.
+  openOptions();
+  for (const radio of ['Federation', 'Static proxy key'])
+    expect(
+      screen.getByRole('radio', { name: radio }).getAttribute('aria-checked'),
+    ).toBe('false');
+  fireEvent.click(screen.getByRole('radio', { name: 'Static proxy key' }));
+  // The address is never guessed, but the reader may know it.
+  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+  const origin = screen.getByLabelText<HTMLInputElement>('Proxy origin');
+  expect(origin.value).toBe('');
+  expect(origin.getAttribute('aria-invalid')).toBeNull();
+  fireEvent.change(origin, { target: { value: 'https://llm.example' } });
+  expect(shownText()).toContain('https://llm.example/anthropic');
+  expect(button('Copy prompt')).toBeDefined();
+});
 
 test('a failed refresh keeps the setup that was read', () => {
   mockFederation([ISSUER], [RULE]);
-  mockIssuers({
-    ...failed(new Error('boom')),
-    data: { issuers: [ISSUER] },
-  });
+  mockRead({ ...failed(new Error('boom')), data: offered });
   renderConnect();
   expect(shownText()).toContain('google-corp');
   expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
-});
-
-test('a role that may not read federation still gets the static key', () => {
-  const denied = failed(new ApiError(403, 'forbidden', null, 'forbidden'));
-  mockIssuers(denied);
-  mockRules(denied);
-  renderConnect();
-  expect(shownText()).toContain('.config/cc-lb/proxy-key');
 });
 
 test('leads to issuing a key with the options closed', () => {
@@ -876,7 +814,7 @@ test('a link names its tool and sign-in, whatever the default is later', async (
   await choose(user, 'Federation auth mode', 'Workload token file (OIDC)');
   const prompt = shownText();
   const link = sharedLink();
-  mockConnect(choice(ACCESS_ISSUER.id));
+  mockOffer({ default_issuer_id: ACCESS_ISSUER.id });
   openLink(link);
   expect(shownText()).toBe(prompt);
 });
@@ -925,8 +863,6 @@ test('a link to a removed identity provider says so', () => {
     ),
   ).toBeDefined();
 });
-
-const DENIED = failed(new ApiError(403, 'forbidden', null, 'forbidden'));
 
 /** Everything there is to copy, in both formats. */
 function everyText(): string {
@@ -978,39 +914,6 @@ test.each([
   },
   20_000,
 );
-
-test('a role that cannot read identity providers gets no other setup and no false notice', () => {
-  mockIssuers(DENIED);
-  mockRules(DENIED);
-  mockConnect(DENIED);
-  for (const mode of ['', '&mode=oidc']) {
-    openLink(`?auth=federation&issuer=fdis_1${mode}`);
-    expect(screen.getByText('Permission required')).toBeDefined();
-    expect(
-      screen.getByText('Your role cannot read identity providers.'),
-    ).toBeDefined();
-    expect(document.querySelector('pre')).toBeNull();
-    expect(screen.queryByText(/link/i)).toBeNull();
-    expect(screen.queryByRole('button', { name: /^Copy/ })).toBeNull();
-  }
-});
-
-test('a role that cannot read the status gets no guessed proxy address', () => {
-  vi.mocked(queries.useStatus).mockReturnValue({
-    refetch: refetchStatus,
-    ...DENIED,
-  } as never);
-  openLink('?auth=static');
-  expect(
-    screen.getByText('Your role cannot read the proxy address.'),
-  ).toBeDefined();
-  expect(document.querySelector('pre')).toBeNull();
-  fireEvent.click(button('Enter proxy origin'));
-  const origin = screen.getByLabelText('Proxy origin');
-  expect(document.activeElement).toBe(origin);
-  fireEvent.change(origin, { target: { value: 'https://llm.example.com' } });
-  expect(shownText()).toContain('https://llm.example.com/anthropic');
-});
 
 test.each([
   [
@@ -1167,7 +1070,7 @@ test('a role that cannot issue keys is not sent to do so', () => {
   Object.assign(Route, { useSearch: () => ({ auth: 'static' }) });
   render(
     <AuthSessionProvider
-      session={{ mode: 'enforce', permissions: ['status:read'] } as never}
+      session={{ mode: 'enforce', permissions: [] } as never}
       refreshSession={async () => {}}
     >
       {page()}
@@ -1184,24 +1087,17 @@ describe('the address names the setup on screen', () => {
     mockFederation([HEADER_ISSUER, ISSUER], [ACCESS_RULE, RULE]),
   );
 
-  test('a link nobody touched still tells a role without access what is missing', () => {
+  test('a link nobody touched names the setup it shows', () => {
     openLink('');
     expect(shownText()).toContain('Direct IAP proxy header');
     const link = sharedLink();
     expect(link).toBe('?tool=claude&auth=federation&issuer=fdis_access');
     for (const [options] of routeMocks.navigate.mock.calls)
       expect(options.replace).toBe(true);
-
-    mockIssuers(DENIED);
-    mockRules(DENIED);
-    mockConnect(DENIED);
-    openLink(link);
-    expect(screen.getByText('Permission required')).toBeDefined();
-    expect(document.querySelector('pre')).toBeNull();
   });
 
   test('a bare address starts from the default of the server again', () => {
-    mockConnect(choice(ISSUER.id));
+    mockOffer({ default_issuer_id: ISSUER.id });
     openLink('?tool=codex&auth=static&profile=work');
     cleanup();
     const view = renderConnect();
@@ -1215,9 +1111,8 @@ describe('the address names the setup on screen', () => {
   test.each([
     ['loading', LOADING],
     ['failed', failed(new Error('boom'))],
-  ])('names no sign-in while the reads are %s', (_state, result) => {
-    mockIssuers(result);
-    mockRules(result);
+  ])('names no sign-in while the read is %s', (_state, result) => {
+    mockRead(result);
     openLink('');
     expect(sharedLink()).toBe('?tool=claude');
   });
@@ -1244,10 +1139,7 @@ test('pressing the shown tool answers a link with an unknown one', () => {
 });
 
 test('makes no claim about an address it cannot compare', () => {
-  vi.mocked(queries.useStatus).mockReturnValue({
-    refetch: refetchStatus,
-    ...DENIED,
-  } as never);
+  mockRead(failed(new Error('boom')));
   openLink('?tool=claude&auth=static&origin=https%3A%2F%2Fllm.example.com');
   expect(screen.getByRole('definition').textContent).toBe(
     'https://llm.example.com',
@@ -1286,33 +1178,16 @@ test('a path with a space works here, and its field says that links leave it out
   ).toBeDefined();
 });
 
-describe('a setup that rests on a fallback is named too', () => {
-  const link = '?tool=claude&auth=static';
+test('a static key link stays one after a provider is added', () => {
+  openLink('');
+  const text = shownText();
+  expect(text).toContain('Static proxy key');
+  const link = sharedLink();
+  expect(link).toBe('?tool=claude&auth=static');
 
-  test('the static key of a role without access opens as such for an admin', () => {
-    mockIssuers(DENIED);
-    mockRules(DENIED);
-    mockConnect(DENIED);
-    openLink('');
-    const text = shownText();
-    expect(text).toContain('Static proxy key');
-    expect(sharedLink()).toBe(link);
-
-    mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
-    mockConnect(choice(null));
-    openLink(link);
-    expect(shownText()).toBe(text);
-  });
-
-  test('the first provider, when the chosen default cannot be read', () => {
-    mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
-    mockConnect(failed(new Error('boom')));
-    openLink('');
-    expect(shownText()).toContain('Direct IAP proxy header');
-    expect(sharedLink()).toBe(
-      '?tool=claude&auth=federation&issuer=fdis_access',
-    );
-  });
+  mockFederation([HEADER_ISSUER], [ACCESS_RULE]);
+  openLink(link);
+  expect(shownText()).toBe(text);
 });
 
 test('a config path in the home folder is one that the quoted commands find', async () => {

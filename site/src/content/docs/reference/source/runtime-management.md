@@ -36,7 +36,7 @@ Admin RBAC governs the admin API, not proxy principals or proxy keys. Authentica
 | `shadow` | Allow the same requests and record `shadow_would_deny` on a best-effort basis when a grant is missing. |
 | `enforce` | Require the route's permission. Missing grants return `403`. |
 
-RBAC management routes check permissions in every mode. Disabled actors and identity kind mismatches are denied even in off and shadow. `GET /admin/v1/auth/session` reports the current identity, grants, and mode without requiring a route grant.
+RBAC management routes check permissions in every mode. Disabled actors and identity kind mismatches are denied even in off and shadow. `GET /admin/v1/auth/session` reports the current identity, grants, and mode without requiring a route grant. `GET /admin/v1/connect`, which feeds the Connect page, also needs none.
 
 #### Assign roles and enable enforcement
 
@@ -1468,7 +1468,8 @@ Importing a credential does not make other clients eligible. The upstream still 
 
 `GET /admin/v1/upstreams` returns `subscription_plan` on subscription rows
 when the caller has `upstreams:read_account`. A `null` value means the plan
-is unavailable. The list reads stored data without contacting the provider.
+is unavailable. The same callers receive `account_email` when it is known.
+The list reads stored data without contacting the provider.
 Use the account detail endpoint for identity, organization and billing data.
 
 `GET /admin/v1/upstreams/{id}/subscription-metadata` and OAuth status responses
@@ -1587,6 +1588,7 @@ The federation REST endpoints are mounted under `/admin/v1/federation`:
 
 - `GET` / `POST /admin/v1/federation/issuers`, `GET` / `PATCH` / `DELETE /admin/v1/federation/issuers/{id}`
 - `GET` / `PUT /admin/v1/federation/connect` (which issuers the Connect page starts with and leaves out)
+- `GET /admin/v1/connect` (outside that prefix; what the Connect page needs, readable by every signed-in role: the public proxy URL, whether proxy keys are off, whether a principal exists, whether federation is on (`federation_enabled`), the default issuer, and the enabled, not hidden issuers with their enabled rules, without claims or target principals; no issuers or rules when `federation.enabled = false`)
 - `GET` / `POST /admin/v1/federation/rules`, `GET` / `PATCH` / `DELETE /admin/v1/federation/rules/{id}`
 - `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`
 - `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire`
@@ -1601,7 +1603,11 @@ All mutating federation routes use `If-Match` / `expected_revision` optimistic c
 marker also hides `storage.url` and `storage.pool.listener_url`.
 
 Validation, download, and save resolve the marker from the current file.
-`GET /admin/v1/config/history` returns only revision numbers and timestamps.
+`GET /admin/v1/config/history` lists revision numbers, timestamps, and `has_config`.
+`GET /admin/v1/config/history/{revision}` returns that saved file with the same
+marker in place of secrets, which are never stored in the history. It answers
+404 `config_version_not_found` for an unknown revision and 409
+`config_version_not_stored` for a version saved before contents were kept.
 To change the Antigravity client secret, send
 `antigravity_client_secret_replacement` with `POST /admin/v1/config/draft/validate`,
 then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.

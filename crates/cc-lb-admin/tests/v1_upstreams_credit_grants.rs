@@ -2,7 +2,7 @@ use axum::http::StatusCode;
 use cc_lb_storage_api::{
     ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyUsagePollOutcome, OAuthTokensCreate,
     Provider, ProviderProjectSource, ProviderReportState, UpstreamApiKeyStore, UpstreamCreate,
-    UpstreamKind, UpstreamStore,
+    UpstreamCreditGrantWrite, UpstreamKind, UpstreamStore,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -237,6 +237,144 @@ async fn credit_grant_crud_usage_math_billing_stop_and_reported_repoll_regressio
         )
         .await;
     assert_eq!(del_org_again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn credit_grant_refuses_overspent_and_already_expired_values() {
+    let harness = spawn_api_key_harness().await;
+    let storage = harness.storage.as_ref();
+    let now = HARNESS_NOW_UNIX_SECS;
+    let id = Uuid::new_v4();
+    UpstreamStore::create(
+        storage,
+        UpstreamCreate {
+            id,
+            name: "Credit rules".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: None,
+            api_key_ciphertext: Some(vec![1, 2, 3, 4]),
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .expect("create upstream");
+    let path = format!("/admin/v1/upstreams/{id}/credit-grant");
+    let overspent = "credit_spent_above_total";
+    let expired = "credit_expiry_not_after_start";
+
+    // Nothing is stored yet, so an omitted start means now.
+    for (body, code) in [
+        (
+            json!({"total_amount_usd_micros": 100, "baseline_spent_usd_micros": 101}),
+            overspent,
+        ),
+        (
+            json!({
+                "total_amount_usd_micros": 100,
+                "tracking_start_unix_secs": now,
+                "expires_at_unix_secs": now - 1,
+            }),
+            expired,
+        ),
+        (
+            json!({
+                "total_amount_usd_micros": 100,
+                "tracking_start_unix_secs": now,
+                "expires_at_unix_secs": now,
+            }),
+            expired,
+        ),
+        (
+            json!({"total_amount_usd_micros": 100, "expires_at_unix_secs": now}),
+            expired,
+        ),
+    ] {
+        let refused = harness.request("PUT", &path, Some(body), None).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["error"], code);
+        assert!(
+            storage
+                .get_upstream_credit_grant(id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // All spent and a one-second life are the last accepted values.
+    let edge = harness
+        .request(
+            "PUT",
+            &path,
+            Some(json!({
+                "total_amount_usd_micros": 100,
+                "baseline_spent_usd_micros": 100,
+                "tracking_start_unix_secs": now,
+                "expires_at_unix_secs": now + 1,
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(edge.status, StatusCode::OK, "{}", edge.body);
+    let stored = storage.get_upstream_credit_grant(id).await.unwrap();
+
+    // Each date is checked against the stored other one.
+    for body in [
+        json!({"total_amount_usd_micros": 200, "tracking_start_unix_secs": now + 1}),
+        json!({"total_amount_usd_micros": 200, "expires_at_unix_secs": now}),
+    ] {
+        let refused = harness.request("PUT", &path, Some(body), None).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["error"], expired);
+        assert_eq!(storage.get_upstream_credit_grant(id).await.unwrap(), stored);
+    }
+
+    // Values from before these rules stay readable, correctable and removable.
+    let legacy = UpstreamCreditGrantWrite {
+        upstream_id: id,
+        total_amount_usd_micros: 100,
+        baseline_spent_usd_micros: 300,
+        tracking_start_unix_secs: now,
+        expires_at_unix_secs: Some(now - 10),
+        label: None,
+        updated_at_unix_secs: now,
+    };
+    storage.upsert_upstream_credit_grant(&legacy).await.unwrap();
+    let usage = harness
+        .request(
+            "GET",
+            &format!("/admin/v1/upstreams/{id}/usage?range=24h"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(usage.status, StatusCode::OK, "{}", usage.body);
+    let grant = &usage.body["credit_grant"];
+    assert_eq!(grant["baseline_spent_usd_micros"], 300);
+    assert_eq!(grant["estimated_remaining_usd_micros"], 0);
+    let corrected = harness
+        .request(
+            "PUT",
+            &path,
+            Some(json!({
+                "total_amount_usd_micros": 300,
+                "baseline_spent_usd_micros": 300,
+                "expires_at_unix_secs": null,
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(corrected.status, StatusCode::OK, "{}", corrected.body);
+    storage.upsert_upstream_credit_grant(&legacy).await.unwrap();
+    let removed = harness.request("DELETE", &path, None, None).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

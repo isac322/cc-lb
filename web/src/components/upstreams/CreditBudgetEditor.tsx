@@ -11,9 +11,11 @@ import { Button, Notice } from '../ui/primitives';
 import { useSingleFlight } from './connect/saving';
 import {
   type CreditGrantDraft,
+  type CreditGrantErrors,
   CreditGrantFields,
   checkCreditGrant,
   grantMicros,
+  refusedCreditGrant,
   utcMidnight,
 } from './creditGrantForm';
 
@@ -58,6 +60,8 @@ export function CreditBudgetEditor({
   const [tried, setTried] = useState(false);
   const once = useSingleFlight();
   const [failure, setFailure] = useState<string | null>(null);
+  // What the server refused, until the draft changes.
+  const [refused, setRefused] = useState<CreditGrantErrors | null>(null);
   const formId = useId();
   const dirty = (Object.keys(initial) as (keyof CreditGrantDraft)[]).some(
     (key) => draft[key] !== initial[key],
@@ -97,15 +101,18 @@ export function CreditBudgetEditor({
       },
     });
 
+  const showInvalid = (invalid: CreditGrantErrors) => {
+    const [first] = Object.keys(invalid);
+    if (!first) return false;
+    setTried(true);
+    document.getElementById(`${formId}-${first}`)?.focus();
+    return true;
+  };
+
   const submit = async () => {
-    if (busy) return;
-    const [invalid] = Object.keys(errors);
-    if (invalid) {
-      setTried(true);
-      document.getElementById(`${formId}-${invalid}`)?.focus();
-      return;
-    }
+    if (busy || showInvalid(errors)) return;
     setFailure(null);
+    setRefused(null);
     const start =
       opened && draft.start === initial.start
         ? opened.tracking_start_unix_secs
@@ -132,7 +139,13 @@ export function CreditBudgetEditor({
       offerUndo(`Credit grant for ${upstreamName} saved`);
       onClose();
     } catch (error) {
-      setFailure(failureText('The grant was not saved', error));
+      const invalid = refusedCreditGrant(error);
+      if (invalid) {
+        setRefused(invalid);
+        showInvalid(invalid);
+      } else {
+        setFailure(failureText('The grant was not saved', error));
+      }
     }
   };
   const clear = async () => {
@@ -164,13 +177,14 @@ export function CreditBudgetEditor({
       <CreditGrantFields
         id={formId}
         draft={draft}
-        errors={errors}
+        errors={{ ...errors, ...refused }}
         showErrors={tried}
         busy={busy}
         autoFocus
-        onChange={(change) =>
-          setDraft((previous) => ({ ...previous, ...change }))
-        }
+        onChange={(change) => {
+          setRefused(null);
+          setDraft((previous) => ({ ...previous, ...change }));
+        }}
       />
       {failure ? (
         <Notice tone="danger" role="alert">

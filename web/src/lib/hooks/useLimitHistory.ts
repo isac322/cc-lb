@@ -156,6 +156,8 @@ export interface PoolHistory extends HistoryData {
   provider: ProviderFamily;
   /** Every pool window now, in reading order. */
   current: PoolLimit[];
+  /** How many windows such a pool can have; known before any reading. */
+  windowCount: number;
   weighting: 'plan' | 'equal' | null;
 }
 
@@ -240,6 +242,7 @@ function useProviderPool(
       end,
       series,
       current,
+      windowCount: keys.length,
       weighting: data?.weighting ?? null,
       isPending: enabled && data === undefined && !isError,
       isError,

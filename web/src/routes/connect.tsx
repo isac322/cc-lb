@@ -152,10 +152,6 @@ function ConnectPage() {
                   });
                   focusOption('[role=radio][aria-checked=true]');
                 }}
-                onEnterOrigin={() => {
-                  flushSync(() => setOpen(true));
-                  focusOption('input[type=url]');
-                }}
               />
               <LinkNotices
                 setup={setup}

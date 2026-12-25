@@ -108,6 +108,7 @@ export function upstreamSearchText(
     upstream.wif_principal?.organization?.name,
     upstream.wif_principal?.service_account?.name,
     upstreamTypeWords(upstream, mayReadAccount),
+    mayReadAccount ? upstream.account_email : null,
     ...(upstream.links ?? []).map((link) => link.peer_name),
     // Its state, in the words of the row and the filter.
     state.off ? 'Off, turned off' : null,

@@ -14,6 +14,7 @@ import {
   type UpstreamKeyUsageResponse,
 } from '../api';
 import { useOrdinaryPermission } from '../authSession';
+import { isAwaited } from '../isAwaited';
 import type { LimitReadingHistory } from '../limitVerdict';
 import { useNumbers } from '../numbers';
 import { useOAuthReconnectNudges } from '../oauthReconnect';
@@ -52,6 +53,8 @@ export interface UpstreamStates {
   limitsError: boolean;
   limitsDenied: boolean;
   billing: BillingChecks;
+  /** First answers on their way: the shared reads, and billing by upstream. */
+  awaited: { shared: boolean; billing: ReadonlySet<string> };
 }
 
 /** Upstreams whose billing may have stopped without the console knowing. */
@@ -103,19 +106,29 @@ function combineBilling(
     error: Error | null;
     isError: boolean;
     errorUpdateCount: number;
+    isLoading: boolean;
+    failureCount: number;
   }[],
-): { stop: BillingStop | undefined; answer: BillingAnswer }[] {
-  return results.map(({ data, error, isError, errorUpdateCount }) => ({
-    stop: data ?? undefined,
-    answer: isPermissionDenied(error)
-      ? 'denied'
-      : // A failed first read turns pending again on every later attempt.
-        isError || (data === undefined && errorUpdateCount > 0)
-        ? 'failed'
-        : data === undefined
-          ? 'pending'
-          : 'known',
-  }));
+): {
+  stop: BillingStop | undefined;
+  answer: BillingAnswer;
+  awaited: boolean;
+}[] {
+  return results.map((result) => {
+    const { data, error, isError, errorUpdateCount } = result;
+    return {
+      stop: data ?? undefined,
+      awaited: isAwaited(result),
+      answer: isPermissionDenied(error)
+        ? 'denied'
+        : // A failed first read turns pending again on every later attempt.
+          isError || (data === undefined && errorUpdateCount > 0)
+          ? 'failed'
+          : data === undefined
+            ? 'pending'
+            : 'known',
+    };
+  });
 }
 
 /**
@@ -152,13 +165,21 @@ function useBilling(upstreams: readonly Upstream[] | undefined) {
   });
   return useMemo(() => {
     const stops = new Map<string, BillingStop>();
+    const awaited = new Set<string>();
     const unknown: Record<Exclude<BillingAnswer, 'known'>, Upstream[]> = {
       pending: [],
       failed: [],
       denied: [],
     };
     billed.forEach((upstream, index) => {
-      const { stop, answer } = answers[index] ?? { answer: 'pending' };
+      const {
+        stop,
+        answer,
+        awaited: waits,
+      } = answers[index] ?? {
+        answer: 'pending',
+      };
+      if (waits) awaited.add(upstream.id);
       if (stop) stops.set(upstream.id, stop);
       const known = allowed ? answer : 'denied';
       if (known !== 'known') unknown[known].push(upstream);
@@ -171,7 +192,7 @@ function useBilling(upstreams: readonly Upstream[] | undefined) {
         }
       },
     };
-    return { stops, checks };
+    return { stops, checks, awaited };
   }, [billed, answers, allowed, client]);
 }
 
@@ -218,7 +239,12 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
   });
   const status = useStatus();
   const { nudges } = useOAuthReconnectNudges(upstreams, inventory.error);
-  const { stops, checks: billing } = useBilling(upstreams);
+  const {
+    stops,
+    checks: billing,
+    awaited: billingAwaited,
+  } = useBilling(upstreams);
+  const sharedAwaited = [inventory, status, latest].some(isAwaited);
 
   const [browserNow, setBrowserNow] = useState(() => Date.now());
   useEffect(() => {
@@ -302,6 +328,7 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
       limitsError: latest.isError && !limitsDenied,
       limitsDenied,
       billing,
+      awaited: { shared: sharedAwaited, billing: billingAwaited },
     };
   }, [
     upstreams,
@@ -316,6 +343,8 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     nudges,
     stops,
     billing,
+    sharedAwaited,
+    billingAwaited,
     history,
     canReconnect,
     canCheck,

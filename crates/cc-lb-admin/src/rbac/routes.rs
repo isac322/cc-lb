@@ -53,8 +53,9 @@ pub(crate) const UPSTREAM_ACCOUNT_READ: &str = "upstreams:read_account";
 #[derive(Clone, Copy)]
 pub(crate) struct GrantedProjection(pub &'static str);
 
-const ORDINARY_ROUTES: [Route; 119] = [
+const ORDINARY_ROUTES: [Route; 121] = [
     route!(GET "/auth/session", RouteRule::Session),
+    route!(GET "/connect", RouteRule::Session),
     route!(GET "/audit" => "audit_logs:read"),
     route!(GET "/config/editor" => "config:read"),
     route!(PUT "/config/draft" => "config:update"),
@@ -62,6 +63,7 @@ const ORDINARY_ROUTES: [Route; 119] = [
     route!(POST "/config/save" => "config:update"),
     route!(POST "/config/draft/download" => "config:export"),
     route!(GET "/config/history" => "config:read"),
+    route!(GET "/config/history/{revision}" => "config:read"),
     route!(GET "/dashboard/summary" => "usage:read"),
     route!(GET "/dashboard/usage" => "usage:read"),
     route!(GET "/events/recent" => "request_events:list"),
@@ -378,9 +380,10 @@ mod tests {
                     RouteRule::Management(names) => {
                         assert!(names.iter().all(|name| CATALOG.permission(name).is_some()))
                     }
-                    RouteRule::Session => {
-                        assert_eq!((method, path), ("GET", "/admin/v1/auth/session"))
-                    }
+                    RouteRule::Session => assert!(matches!(
+                        (method, path),
+                        ("GET", "/admin/v1/auth/session" | "/admin/v1/connect")
+                    )),
                     RouteRule::ModeTransition => {
                         assert!(
                             MANAGER

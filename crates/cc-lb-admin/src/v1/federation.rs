@@ -940,7 +940,7 @@ fn not_found(code: &'static str) -> axum::response::Response {
     error_response(StatusCode::NOT_FOUND, code)
 }
 
-fn storage_unavailable() -> axum::response::Response {
+pub(super) fn storage_unavailable() -> axum::response::Response {
     error_response(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
 }
 
@@ -976,7 +976,7 @@ fn storage_mutation_error(error: StorageError) -> axum::response::Response {
     storage_error(error)
 }
 
-fn storage_error(error: StorageError) -> axum::response::Response {
+pub(super) fn storage_error(error: StorageError) -> axum::response::Response {
     match error {
         StorageError::InvalidInput { field, reason } => (
             StatusCode::BAD_REQUEST,

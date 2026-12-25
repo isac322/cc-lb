@@ -384,6 +384,7 @@ impl XaiSubscriptionObservation {
             },
             last_error: None,
             raw_roles: None,
+            account_email: None,
             raw_bootstrap: serde_json::to_string(&bootstrap).ok(),
         };
         (record, bootstrap.oauth_account)

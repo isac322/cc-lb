@@ -431,6 +431,57 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
 }
 
 #[tokio::test]
+async fn connect_offers_no_provider_while_federation_is_off() {
+    let mut config = cc_lb_config::Config::default();
+    config.federation.enabled = false;
+    config.proxy_keys.disabled = true;
+    config.listener.public_proxy_url = Some("https://llm.example.com/".into());
+    let server = admin_test_common::spawn_admin_server_with_config(config).await;
+    let (status, _, issuer) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/issuers",
+            json!({
+                "id": "one",
+                "name": "one",
+                "issuer_url": "https://one.example.com",
+                "audiences": ["cc-lb"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{issuer}");
+    let (status, _, rule) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/rules",
+            json!({
+                "issuer_id": "one",
+                "name": "one",
+                "match_claims": { "email_domain": "example.com" },
+                "mapping_mode": "jit_human",
+                "jit_template": {}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{rule}");
+
+    let (status, _, body) = server.client.get("/admin/v1/connect").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "public_proxy_url": "https://llm.example.com",
+            "proxy_keys_disabled": true,
+            "federation_enabled": false,
+            "has_principals": false,
+            "default_issuer_id": null,
+            "issuers": [],
+            "rules": []
+        })
+    );
+}
+
+#[tokio::test]
 async fn connect_choice_is_validated_revisioned_and_audited() {
     const URI: &str = "/admin/v1/federation/connect";
     let server = admin_test_common::spawn_admin_server().await;
