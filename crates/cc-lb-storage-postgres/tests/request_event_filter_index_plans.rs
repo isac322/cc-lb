@@ -181,6 +181,76 @@ async fn check_error_filters(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// The unfiltered histogram of a long history must not read table rows: they
+/// are wide, and the Logs page counts every one of them.
+#[tokio::test]
+async fn histogram_counts_from_its_index_alone() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: isolated Postgres URL not set");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let result = check_histogram_index(&fixture.pool).await;
+    fixture.drop_schema().await?;
+    result
+}
+
+async fn check_histogram_index(pool: &PgPool) -> Result<()> {
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    storage.initialize().await?;
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (ts, event_id, list_ts_ms, list_event_key, list_status, event_kind, upstream_request_id) \
+         SELECT to_timestamp(1700000000 + g), g::text, (1700000000 + g) * 1000::bigint, g::text, \
+                200, 'messages', repeat('x', 600) \
+         FROM generate_series(1, 20000) g",
+    )
+    .execute(pool)
+    .await?;
+    for index in &BACKGROUND_INDEXES {
+        ensure!(build(&pool.connect_options(), index).await?);
+    }
+    let vacuum_scale: Option<String> = sqlx::query_scalar(
+        "SELECT o.option_value FROM pg_class c, pg_options_to_table(c.reloptions) o \
+         WHERE c.oid = 'request_events_v1'::regclass \
+           AND o.option_name = 'autovacuum_vacuum_insert_scale_factor'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    ensure!(
+        vacuum_scale.as_deref() == Some("0.01"),
+        "recent rows would wait for a vacuum: {vacuum_scale:?}"
+    );
+    sqlx::query("ANALYZE request_events_v1")
+        .execute(pool)
+        .await?;
+    // What a vacuum records. A real one depends on the transactions that other
+    // tests hold open on this server.
+    sqlx::query(
+        "UPDATE pg_class SET relallvisible = relpages WHERE oid = 'request_events_v1'::regclass",
+    )
+    .execute(pool)
+    .await?;
+    let plan = explain_request_event_histogram(
+        &storage,
+        &RequestEventHistogramQuery {
+            since_unix_secs: 1_700_000_000,
+            until_unix_secs: 1_700_020_000,
+            bucket_ms: 600_000,
+            bucket_count: 34,
+            ..Default::default()
+        },
+    )
+    .await?
+    .context("histogram produced no plan")?;
+    let text = plan.to_string();
+    ensure!(
+        text.contains("Index Only Scan") && text.contains("request_events_v1_histogram_idx"),
+        "the histogram must read only its index: {plan}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn request_event_provider_scope_uses_ordered_cursor_probes() -> Result<()> {
     let Some(url) = postgres_url() else {

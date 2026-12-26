@@ -415,6 +415,14 @@ fn request_event_audio_round_trip_and_filter_postgres() {
 }
 
 #[test]
+fn request_event_histogram_splits_failures_postgres() {
+    run_postgres_scenario(
+        "request_event_histogram_splits_failures",
+        request_event_list::request_event_histogram_splits_failures,
+    );
+}
+
+#[test]
 fn request_event_unrouted_rows_follow_ingress_provider_postgres() {
     run_postgres_scenario(
         "request_event_unrouted_rows_follow_ingress_provider",

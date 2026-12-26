@@ -219,6 +219,12 @@ pub struct RequestEventHistogramBucket {
     pub bucket_start_unix_secs: u64,
     pub total_count: u64,
     pub error_count: u64,
+    /// Rows where `list_status` is 4xx.
+    pub client_error_count: u64,
+    /// Rows where `list_status` is 5xx.
+    pub server_error_count: u64,
+    /// Rows the `errors_only` filter matches: 4xx, 5xx and any `error_code`.
+    pub failed_count: u64,
 }
 
 #[cfg(test)]

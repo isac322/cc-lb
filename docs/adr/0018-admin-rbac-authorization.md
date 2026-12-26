@@ -105,7 +105,7 @@ Paths are relative to `/admin/v1`. The baseline has 99 routes: the session excep
 | `config:update` | `PUT /config/draft`, `POST /config/draft/validate`, `POST /config/save` |
 | `config:export` | `POST /config/draft/download` |
 | `usage:read` | `GET /dashboard/summary`, `GET /dashboard/usage`, `GET /upstreams/{id}/usage` |
-| `request_events:list` | `GET /events/recent`, `GET /events/histogram` |
+| `request_events:list` | `GET /events/recent`, `GET /events/histogram`, `GET /events/oldest` |
 | `request_events:get` | `GET /events/detail`, `GET /events/delta`, `GET /events/stream` |
 | `quotas:read` | `GET /subscription-quotas/latest`, `GET /subscription-quotas/series`, `GET /subscription-quotas/credit-history`, `GET /subscription-quotas/aggregate`, `GET /subscription-quotas/pool-history` |
 | `upstreams:read` | `GET /upstreams`, `GET /upstreams/{id}`, `GET /upstreams/{id}/warmup`, `GET /upstreams/{id}/warmup/attempts` |

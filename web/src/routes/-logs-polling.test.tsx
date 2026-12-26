@@ -18,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type * as RequestEventsTableModule from '../components/ui/RequestEventsTable';
 import type { EventsHistogramPayload, RecentEventsPayload } from '../lib/api';
 import * as queries from '../lib/queries';
-import { useEventsHistogram } from '../lib/queries';
+import { useEventsHistogram, useOldestRequest } from '../lib/queries';
 import { createSdkUser } from '../lib/test-utils/ui-sdk';
 import type { LiveEventMap } from '../lib/upsertReducer';
 import { Route } from './logs';
@@ -99,15 +99,14 @@ vi.mock('../lib/queries', async () => {
         queryFn: async () => routeState.nextPage,
       }),
     ),
-    useEventsHistogram: vi.fn(
-      (filters: Record<string, string | undefined>, _range, options) => {
-        // The probe for the oldest request is not scoped to the filters.
-        if (options?.poll !== false || Object.keys(filters).length > 0) {
-          routeState.histogramCalls.push(filters);
-        }
-        return routeState.histogram;
-      },
-    ),
+    useEventsHistogram: vi.fn((filters: Record<string, string | undefined>) => {
+      routeState.histogramCalls.push(filters);
+      return routeState.histogram;
+    }),
+    useOldestRequest: vi.fn(() => ({
+      data: { ts_ms: null },
+      isPending: false,
+    })),
     usePrincipalNameMap: () => new Map(),
     useRecentEventsPage: (
       filters: Record<string, string | undefined>,
@@ -350,6 +349,9 @@ describe('logs polling surfaces', () => {
           bucket_start_unix_secs: 1_700_000_000,
           total_count: 4,
           error_count: 1,
+          client_error_count: 0,
+          server_error_count: 1,
+          failed_count: 1,
         },
       ],
       bucket_count: 1,
@@ -404,6 +406,9 @@ describe('logs polling surfaces', () => {
           bucket_start_unix_secs: start - (39 - index) * 21_600,
           total_count: 534,
           error_count: 0,
+          client_error_count: 0,
+          server_error_count: 0,
+          failed_count: 0,
         })),
         bucket_count: 40,
         bucket_ms: 21_600_000,
@@ -1231,6 +1236,9 @@ describe('logs polling surfaces', () => {
   test('keeps the histogram bars when a strip selection is committed', async () => {
     const nowSecs = Math.floor(Date.now() / 1000);
     vi.mocked(useEventsHistogram).mockImplementation(useRealEventsHistogram);
+    vi.mocked(useOldestRequest).mockImplementation(
+      actualQueries.useOldestRequest,
+    );
     routeState.recent = {
       data: pageFromEvents([
         {
@@ -1251,6 +1259,11 @@ describe('logs polling surfaces', () => {
       'fetch',
       vi.fn((input: RequestInfo | URL) => {
         const url = new URL(String(input), 'http://localhost');
+        if (url.pathname === '/admin/v1/events/oldest') {
+          return Promise.resolve(
+            Response.json({ ts_ms: Date.UTC(2026, 8, 5, 13) }),
+          );
+        }
         if (url.pathname !== '/admin/v1/events/histogram') {
           return new Promise<Response>(() => {});
         }
@@ -1268,8 +1281,11 @@ describe('logs polling surfaces', () => {
           Response.json({
             buckets: Array.from({ length: count }, (_, index) => ({
               bucket_start_unix_secs: since + (index * bucketMs) / 1000,
-              total_count: index < count - 3 ? 0 : 4,
-              error_count: 0,
+              total_count: index < count - 3 ? 0 : 9,
+              error_count: index < count - 3 ? 0 : 3,
+              client_error_count: index < count - 3 ? 0 : 3,
+              server_error_count: index < count - 3 ? 0 : 2,
+              failed_count: index < count - 3 ? 0 : 6,
             })),
             bucket_count: count,
             bucket_ms: bucketMs,
@@ -1278,15 +1294,18 @@ describe('logs polling surfaces', () => {
       }),
     );
     const view = renderLogs();
-    // One daily request finds the first day, then the strip loads its bars.
+    // The strip starts on the first day, and one request fills it: wide
+    // histories make every further count expensive.
     await waitFor(() =>
       expect(screen.queryByTestId('time-range-strip-loading')).toBeNull(),
     );
-    const [probe, bars] = histogramUrls;
-    expect(probe.searchParams.get('bucket_ms')).toBe('86400000');
-    expect(Number(bars.searchParams.get('since_unix_secs'))).toBe(
+    expect(histogramUrls).toHaveLength(1);
+    expect(Number(histogramUrls[0].searchParams.get('since_unix_secs'))).toBe(
       Date.UTC(2026, 8, 5) / 1000,
     );
+    expect(histogramUrls[0].searchParams.has('status_class')).toBe(false);
+    expect(document.body.textContent).toContain('4xx responses 9');
+    expect(document.body.textContent).toContain('5xx responses 6');
 
     answers = false;
     const loaded = histogramUrls.length;
