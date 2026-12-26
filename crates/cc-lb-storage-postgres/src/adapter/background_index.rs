@@ -40,11 +40,14 @@ pub const BACKGROUND_INDEXES: [BackgroundIndex; 3] = [
         insert_vacuum_scale: None,
     },
     // Counts requests over time without reading the wide table rows. Holds
-    // every column the unfiltered histogram reads.
+    // every column the histogram reads with the request log's default event
+    // kinds, and with a principal or upstream filter: a busy one owns much of
+    // the table.
     BackgroundIndex {
         name: "request_events_v1_histogram_idx",
         table: "request_events_v1",
-        definition: "(list_ts_ms) INCLUDE (ts, list_status, error_code, source_kind)",
+        definition: "(list_ts_ms) INCLUDE (ts, list_status, error_code, source_kind, \
+                     event_kind, audio_activity, principal_id, upstream_id)",
         insert_vacuum_scale: Some("0.01"),
     },
 ];
@@ -126,6 +129,9 @@ async fn build_on(conn: &mut PgConnection, index: &BackgroundIndex) -> StorageRe
 }
 
 /// Keeps a value the operator has set on the table.
+///
+/// Autovacuum settings take the same `SHARE UPDATE EXCLUSIVE` lock as the
+/// concurrent build, so reads and inserts continue.
 async fn set_insert_vacuum_scale(
     conn: &mut PgConnection,
     table: &str,

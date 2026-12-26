@@ -777,7 +777,8 @@ export function useOldestRequest(enabled: boolean) {
     // The chart falls back to a week.
     meta: { inlineError: true },
     enabled,
-    staleTime: Infinity,
+    // Retention moves the start, and a new store has none yet.
+    refetchInterval: 300_000,
   });
 }
 

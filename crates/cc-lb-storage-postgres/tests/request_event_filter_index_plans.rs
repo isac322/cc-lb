@@ -181,8 +181,8 @@ async fn check_error_filters(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-/// The unfiltered histogram of a long history must not read table rows: they
-/// are wide, and the Logs page counts every one of them.
+/// The Logs page counts its whole history by default. That must not read table
+/// rows, which are wide.
 #[tokio::test]
 async fn histogram_counts_from_its_index_alone() -> Result<()> {
     let Some(url) = postgres_url() else {
@@ -200,9 +200,10 @@ async fn check_histogram_index(pool: &PgPool) -> Result<()> {
     storage.initialize().await?;
     sqlx::query(
         "INSERT INTO request_events_v1 \
-         (ts, event_id, list_ts_ms, list_event_key, list_status, event_kind, upstream_request_id) \
+         (ts, event_id, list_ts_ms, list_event_key, list_status, event_kind, principal_id, \
+          upstream_request_id) \
          SELECT to_timestamp(1700000000 + g), g::text, (1700000000 + g) * 1000::bigint, g::text, \
-                200, 'messages', repeat('x', 600) \
+                200, 'messages', 'principal-' || g % 2, repeat('x', 600) \
          FROM generate_series(1, 20000) g",
     )
     .execute(pool)
@@ -231,23 +232,32 @@ async fn check_histogram_index(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-    let plan = explain_request_event_histogram(
-        &storage,
-        &RequestEventHistogramQuery {
-            since_unix_secs: 1_700_000_000,
-            until_unix_secs: 1_700_020_000,
-            bucket_ms: 600_000,
-            bucket_count: 34,
-            ..Default::default()
-        },
-    )
-    .await?
-    .context("histogram produced no plan")?;
-    let text = plan.to_string();
-    ensure!(
-        text.contains("Index Only Scan") && text.contains("request_events_v1_histogram_idx"),
-        "the histogram must read only its index: {plan}"
-    );
+    for principal_id in [None, Some("principal-1".to_owned())] {
+        let plan = explain_request_event_histogram(
+            &storage,
+            &RequestEventHistogramQuery {
+                since_unix_secs: 1_700_000_000,
+                until_unix_secs: 1_700_020_000,
+                bucket_ms: 600_000,
+                bucket_count: 34,
+                filters: RequestEventStreamFilters {
+                    principal_id,
+                    // `Audio` also reads `audio_activity`, as the page's
+                    // default does.
+                    event_kinds: Some(vec![RequestEventKind::Messages, RequestEventKind::Audio]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?
+        .context("histogram produced no plan")?;
+        let text = plan.to_string();
+        ensure!(
+            text.contains("Index Only Scan") && text.contains("request_events_v1_histogram_idx"),
+            "the histogram must read only its index: {plan}"
+        );
+    }
     Ok(())
 }
 
