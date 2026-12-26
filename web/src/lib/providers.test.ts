@@ -265,7 +265,7 @@ describe('provider capability and display truth', () => {
     },
   );
   test.each(['muse_api_key', 'muse_oauth'] as const)(
-    'limits %s to quota, routing and history on the Meta endpoint',
+    'limits %s to quota, routing, history and warm-up on the Meta endpoint',
     (kind) => {
       const subscription = kind === 'muse_oauth';
       expect(providerOf(kind)).toBe('muse');
@@ -276,14 +276,14 @@ describe('provider capability and display truth', () => {
         routingQuota: subscription,
         quotaHistory: subscription,
         limitReset: false,
-        warmup: false,
+        warmup: subscription,
         cacheKeepalive: false,
         anthropicBillingNotice: false,
       });
     },
   );
   test('exposes warmup for OAuth upstreams but not API keys', () => {
-    for (const family of ['anthropic', 'openai', 'gemini'] as const) {
+    for (const family of ['anthropic', 'openai', 'gemini', 'muse'] as const) {
       expect(capabilitiesOf(`${family}_oauth`).warmup).toBe(true);
       expect(capabilitiesOf(`${family}_api_key`).warmup).toBe(false);
     }

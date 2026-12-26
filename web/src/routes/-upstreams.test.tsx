@@ -561,6 +561,24 @@ describe('failed writes', () => {
     ).toBe(true);
   });
 
+  test.each([
+    ['muse_oauth', { enabled: true }],
+    ['anthropic_oauth', { enabled: true, warmup_enabled: true }],
+  ] as const)('turning on %s sends %o', async (kind, body) => {
+    const server = fakeServer({
+      upstreams: [
+        upstreamOf(kind, 'main', { enabled: false, warmup_enabled: false }),
+      ],
+    });
+    await renderUpstreams('?selectedId=id-main');
+    fireEvent.click(await screen.findByRole('switch', { name: 'Use main' }));
+    await waitFor(() =>
+      expect(
+        server.requests.find(({ method }) => method === 'PATCH')?.body,
+      ).toEqual(body),
+    );
+  });
+
   test('a warm-up failure leads with what was not changed', async () => {
     const toastError = vi.spyOn(toast, 'error');
     fakeServer({
@@ -1055,7 +1073,7 @@ describe('limits', () => {
       within(connection).getByRole('button', { name: 'Reconnect' }),
     ).toBeDefined();
     expect(within(connection).queryByText('Refresh token')).toBeNull();
-    expect(screen.queryByText('Warm-up')).toBeNull();
+    expect(screen.getByRole('switch', { name: 'Warm-up' })).toBeDefined();
   });
 
   test('an inactive Muse plan is neither exhaustion nor a rejected sign-in', async () => {

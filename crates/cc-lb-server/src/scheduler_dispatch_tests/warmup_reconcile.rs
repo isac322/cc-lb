@@ -141,6 +141,97 @@ async fn pending_warmup_rows(
 }
 
 #[tokio::test]
+async fn muse_schedule_follows_the_cached_five_hour_and_weekly_windows() {
+    use cc_lb_scheduler::retry::JobOutcome;
+    use cc_lb_storage_api::WarmupAttemptListFilters;
+
+    let now = now_unix_secs();
+    let weekly_reset = now + 86_400;
+    // Five-hour reading, weekly use, and the run time the lane should end up with.
+    let cases = [
+        ("idle", (Some(0.0), None), 0.4, now),
+        (
+            "running",
+            (Some(0.0), Some(now + FIVE_HOURS_SECS)),
+            0.4,
+            now + FIVE_HOURS_SECS,
+        ),
+        ("weekly limit", (Some(0.0), None), 1.0, weekly_reset),
+    ];
+    for (case, (utilization, reset), weekly_use, expected_run) in cases {
+        let fixture = Fixture::new().await;
+        let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
+        dispatch.clock = Arc::new(TestClock::new_at_secs(now));
+        let id = create_oauth_upstream(
+            &fixture,
+            UpstreamKind::MuseOauth,
+            GeminiOAuthProfile::GeminiCli,
+        )
+        .await;
+        for (window, utilization, reset) in [
+            (SubscriptionQuotaWindow::MuseFiveHour, utilization, reset),
+            (
+                SubscriptionQuotaWindow::MuseWeekly,
+                Some(weekly_use),
+                Some(weekly_reset),
+            ),
+        ] {
+            dispatch.subscription_quota_cache.upsert_observation(
+                id,
+                &sample(
+                    id,
+                    window,
+                    SubscriptionQuotaSampleKind::Sample,
+                    now * 1_000,
+                    utilization,
+                    reset,
+                ),
+            );
+        }
+
+        dispatch
+            .reconcile_warmup_schedules_batch(&[id], false)
+            .await
+            .expect("reconcile");
+        let pending = pending_warmup_rows(&fixture, id).await;
+        assert_eq!(pending.len(), 1, "{case}: {pending:?}");
+        assert!(
+            (expected_run..expected_run + 60).contains(&pending[0].2),
+            "{case}: {pending:?}"
+        );
+
+        if case == "idle" {
+            continue;
+        }
+        // A job that is already due must not send while the window runs or the
+        // weekly limit is used up.
+        let outcome = dispatch
+            .dispatch_warmup(UpstreamWarmupJob::new_for_lane(
+                id,
+                now,
+                WarmupLane::Primary,
+            ))
+            .await
+            .expect("dispatch");
+        assert!(
+            matches!(outcome, JobOutcome::Done | JobOutcome::Skip),
+            "{case}: {outcome:?}"
+        );
+        let attempts = fixture
+            .storage
+            .list_warmup_attempts_for_upstream(id, WarmupAttemptListFilters::default())
+            .await
+            .expect("attempts");
+        assert_eq!(attempts.len(), 1, "{case}");
+        assert_eq!(
+            attempts[0].dispatch_kind,
+            Some(WarmupDispatchKind::NotDispatched),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn openai_out_of_band_reset_replaces_stale_future_task_with_immediate_reconcile() {
     let fixture = Fixture::new().await;
     let now = now_unix_secs();

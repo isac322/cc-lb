@@ -10,7 +10,7 @@ Warm-up supports Anthropic OAuth, OpenAI ChatGPT OAuth, and Gemini OAuth with ei
 
 Neither `xai_api_key` nor `xai_oauth` is warmed. Grok subscriptions report billing-period quotas (`xai_weekly` / `xai_monthly`, with `xai_monthly` untimed) rather than rolling activity-triggered windows, so `xai_oauth` is excluded from scheduled warm-up unless rolling windows are verified.
 
-Neither `muse_api_key` nor `muse_oauth` is warmed. A Muse Code subscription is for the Muse Code client only, so cc-lb does not create inference requests with it. cc-lb also does not start billable warm-up requests on a Muse API key.
+`muse_oauth` warm-up is opt-in and off by default. Meta limits a Muse Code subscription to the Muse Code client, and a warm-up is a request that cc-lb creates itself, so check Meta's terms before you turn it on. cc-lb does not warm `muse_api_key`, where the request would be billed.
 
 ### Lanes
 
@@ -22,6 +22,7 @@ Each quota group an upstream can warm is a lane. Every supported upstream has a 
 | `openai_oauth` | `primary` | `5h`, `7d` |
 | `gemini_oauth` | `primary` | `gemini_5h`, `gemini_7d` (Gemini models) |
 | `gemini_oauth` | `third_party` | `third_party_5h`, `third_party_7d` (Claude and GPT-OSS models) |
+| `muse_oauth` | `primary` | `muse_5h` (an exhausted `muse_7d` blocks the lane) |
 
 Each lane has its own schedule, weekly-exhaustion skip, and attempt history. An exhausted `gemini_7d` window blocks only the Gemini lane, and an exhausted `third_party_7d` window blocks only the Claude/GPT-OSS lane.
 
@@ -29,7 +30,7 @@ Only the `antigravity` profile serves the Claude/GPT-OSS group. For a `gemini_cl
 
 An explicitly absent window is excluded. Accounts that report no five-hour limit, such as verified Claude Ultra and OpenAI Pro accounts, warm up on their weekly window.
 
-`warmup_enabled` defaults to `true` for all three OAuth kinds created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. The flag covers every lane of the upstream. Disabled upstreams and upstreams without OAuth credentials do not send warm-up requests. API-key upstreams do not support warm-up. Use the admin API for the toggle, status, manual fire, and history.
+`warmup_enabled` defaults to `false` for `muse_oauth` and to `true` for the other three OAuth kinds created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. The flag covers every lane of the upstream. Disabled upstreams and upstreams without OAuth credentials do not send warm-up requests. API-key upstreams do not support warm-up. Use the admin API for the toggle, status, manual fire, and history.
 
 ### Provider requests and models
 
@@ -39,7 +40,9 @@ Every provider uses the same credential signing and request shaping as proxied t
 - OpenAI sends a ChatGPT Codex `POST /responses` request with `stream: true`, `store: false`, instructions, and one user message `"."`. It reads the SSE stream to completion and parses the Codex quota and credit response headers. HTTP response headers do not report `overage_limit_reached`; that restriction comes from the usage poll or live Responses WebSocket `codex.rate_limits` events.
 - Gemini sends `generateContent` with one user message `"."` and `maxOutputTokens: 1`. The issuing OAuth profile determines the envelope, host, user agent, and project. The `primary` lane uses `gemini_model` for Gemini CLI credentials and `gemini_antigravity_model` for Antigravity credentials. The `third_party` lane sends the same request through the Antigravity envelope, with the Claude/GPT-OSS model below.
 
-OpenAI and Gemini models are configurable:
+- Muse sends `POST /v1/responses` with `stream: true`, `max_output_tokens: 16` and one user message `"."`. It uses the exchanged key and identifies itself as `cc-lb/<version>`, not as Muse Code.
+
+OpenAI, Gemini and Muse models are configurable:
 
 ```toml
 [warmup]
@@ -47,23 +50,27 @@ openai_model = "gpt-6.1-sol"
 gemini_model = "gemini-2.5-flash-lite"
 gemini_antigravity_model = "gemini-3.8-flash-tiered"
 gemini_third_party_model = "claude-sonnet-5-5-low"
+muse_model = "muse-spark-1.3"
 ```
 
 These are the defaults. Choose a model available to the connected subscription. Each primary-lane model must belong to the account profile's Gemini models quota group; a model outside that group, such as `gemini-2.5-flash-lite` on Antigravity, returns 200 but does not start the five-hour or weekly window. Antigravity model IDs carry a variant suffix such as `-tiered` or `-high`. Google retires IDs without notice, and a retired ID fails every warm-up with 404 `not_found`; override the model in `[warmup]` until a release updates the default. `gemini_model` applies only to Gemini CLI credentials. `gemini_third_party_model` must start with `claude-` or `gpt-oss-`; any other value fails at config load. It must also belong to the Claude and GPT quota group that Google lists in the quota response (currently Claude Opus 5.5 and Claude Sonnet 5.5); an older model such as `claude-sonnet-4-6` returns 200 but does not start either window.
 
 Gemini responses do not include quota headers. After a 2xx warm-up response, cc-lb waits 10 seconds and polls Gemini quota for the lane, and judges the attempt only from that poll's response. Gemini reports an unused window either as rolling (zero usage and a reset that moves with each poll) or as zero usage with no reset at all. A running window has a fixed reset, either the request time plus the window length or, when the request follows a window that just expired, the previous reset plus the window length. A window whose reset does not reach past the reset cc-lb knew before the request was already running and does not count as evidence. If every reported target window is running and at least one reaches a new reset, the attempt is recorded as `success` with the observed reset. If any target window is still rolling, or still reports zero usage without a reset, the attempt is recorded as `permanent_failure` with reason `window_not_started`, so a busy weekly window cannot hide an unstarted five-hour window. The next attempt is then scheduled like a success, after the reported reset of the lane's shortest present window. When no target window reports a reset, as when every window is unused, the next attempt comes one window length later: five hours when the lane's five-hour window is present, otherwise seven days. If the poll cannot decide, the attempt is recorded using the normal response classification.
 
+Muse responses do not include quota headers either, so cc-lb verifies them with the same delayed poll. While no five-hour window is open, Meta's usage reading omits it. cc-lb records that as an unused window, and the next poll sends a warm-up if none is scheduled.
+
 ### Shape plugins
 
-`warmup_dialect_plugin` is available for all three OAuth kinds. The selected plugin receives the minimal native request before the normal credential signer runs:
+`warmup_dialect_plugin` is available for all four OAuth kinds. The selected plugin receives the minimal native request before the normal credential signer runs:
 
 | Upstream kind | Required shape export | Plugin input |
 | --- | --- | --- |
 | `anthropic_oauth` | `cc_lb_shape_anthropic` or the legacy `cc_lb_shape` | Anthropic `/v1/messages` |
 | `openai_oauth` | `cc_lb_shape_openai` | OpenAI `/v1/responses` body, before Codex OAuth signing |
 | `gemini_oauth` | `cc_lb_shape_gemini` | Native Gemini `generateContent` body, before the Code Assist envelope and OAuth signing. Both lanes use the same plugin; the request path names the lane's model. |
+| `muse_oauth` | `cc_lb_shape_muse` | Meta `/v1/responses` body, before signing with the exchanged key |
 
-The admin API rejects OpenAI or Gemini plugin assignments with `400 warmup_plugin_unsupported_provider` when the uploaded artifact's registry capabilities lack that provider's shape export. A response-transform hook alone is not sufficient, and legacy unqualified shape exports apply only to Anthropic. An incompatible plugin that is replaced after assignment fails warm-up explicitly rather than silently sending the untransformed request.
+The admin API rejects OpenAI, Gemini or Muse plugin assignments with `400 warmup_plugin_unsupported_provider` when the uploaded artifact's registry capabilities lack that provider's shape export. A response-transform hook alone is not sufficient, and legacy unqualified shape exports apply only to Anthropic. An incompatible plugin that is replaced after assignment fails warm-up explicitly rather than silently sending the untransformed request.
 
 ## Re-enabling per upstream
 
@@ -110,7 +117,7 @@ UPDATE upstream_spec_v1
 SET warmup_enabled = false,
     spec_revision = spec_revision + 1,
     updated_at = unixepoch()
-WHERE kind IN ('anthropic_oauth', 'openai_oauth', 'gemini_oauth')
+WHERE kind IN ('anthropic_oauth', 'openai_oauth', 'gemini_oauth', 'muse_oauth')
   AND deleted_at IS NULL;
 ```
 
@@ -121,7 +128,7 @@ UPDATE upstream_spec_v1
 SET warmup_enabled = false,
     spec_revision = spec_revision + 1,
     updated_at = NOW()
-WHERE kind IN ('anthropic_oauth', 'openai_oauth', 'gemini_oauth')
+WHERE kind IN ('anthropic_oauth', 'openai_oauth', 'gemini_oauth', 'muse_oauth')
   AND deleted_at IS NULL;
 ```
 

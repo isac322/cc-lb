@@ -396,6 +396,7 @@ fn preflight_allows_all_oauth_kinds_to_reach_credentials_gate_and_rejects_api_ke
         UpstreamKind::AnthropicOauth,
         UpstreamKind::OpenaiOauth,
         UpstreamKind::GeminiOauth,
+        UpstreamKind::MuseOauth,
     ] {
         let upstream = UpstreamRecord {
             kind,
@@ -413,6 +414,7 @@ fn preflight_allows_all_oauth_kinds_to_reach_credentials_gate_and_rejects_api_ke
         UpstreamKind::AnthropicApiKey,
         UpstreamKind::OpenaiApiKey,
         UpstreamKind::GeminiApiKey,
+        UpstreamKind::MuseApiKey,
     ] {
         let upstream = UpstreamRecord {
             kind,
@@ -426,6 +428,54 @@ fn preflight_allows_all_oauth_kinds_to_reach_credentials_gate_and_rejects_api_ke
             ))
         );
     }
+}
+
+#[test]
+fn muse_warms_its_five_hour_window_and_stops_at_the_weekly_limit() {
+    const NOW: i64 = NOW_UNIX_SECS;
+    let five_hour = SubscriptionQuotaWindow::MuseFiveHour;
+    let weekly = SubscriptionQuotaWindow::MuseWeekly;
+    let decide = |snapshots: &[SubscriptionQuotaCandidateSnapshot]| {
+        super::quota::quota_reconcile_decision_from_snapshots(
+            UpstreamKind::MuseOauth,
+            WarmupLane::Primary,
+            snapshots,
+            NOW,
+        )
+    };
+    let reading = |window, utilization, reset: Option<i64>| {
+        quota_snapshot(
+            window,
+            SubscriptionQuotaDataState::Fresh,
+            Some(utilization),
+            reset,
+        )
+    };
+    let week = reading(weekly, 0.4, Some(NOW + 86_400));
+    assert_eq!(
+        decide(&[reading(five_hour, 0.0, None), week.clone()]),
+        WarmupQuotaPreflightDecision::SendWarmup
+    );
+    // A window opened a moment ago is running, although it is unused.
+    assert_eq!(
+        decide(&[reading(five_hour, 0.0, Some(NOW + 18_000)), week]),
+        WarmupQuotaPreflightDecision::ActiveWindow {
+            cycle_key: NOW + 18_000
+        }
+    );
+    assert_eq!(
+        decide(&[absent(five_hour)]),
+        WarmupQuotaPreflightDecision::TargetsAbsent
+    );
+    assert_eq!(
+        decide(&[
+            reading(five_hour, 0.0, None),
+            reading(weekly, 1.0, Some(NOW + 86_400)),
+        ]),
+        WarmupQuotaPreflightDecision::SevenDayQuotaExhausted {
+            cycle_key: NOW + 86_400
+        }
+    );
 }
 
 #[test]

@@ -90,11 +90,14 @@ openai_model = "gpt-6.1-sol"
 gemini_model = "gemini-2.5-flash-lite"
 gemini_antigravity_model = "gemini-3.8-flash-tiered"
 gemini_third_party_model = "claude-sonnet-5-5-low"
+muse_model = "muse-spark-1.3"
 ```
 
 `openai_model` defaults to `gpt-6.1-sol`. `gemini_model` defaults to `gemini-2.5-flash-lite` and is used only for the primary lane of Gemini CLI credentials. `gemini_antigravity_model` defaults to `gemini-3.8-flash-tiered` and is used for the primary lane of Antigravity credentials. Each primary-lane model must belong to its profile's Gemini models quota group; a model outside that group, such as `gemini-2.5-flash-lite` on Antigravity, returns 200 but does not start the five-hour or weekly window. Antigravity model IDs carry a variant suffix such as `-tiered` or `-high`. Google retires IDs without notice, and a retired ID fails every warm-up with 404 `not_found`.
 
 `gemini_third_party_model` defaults to `claude-sonnet-5-5-low`. Gemini upstreams on the Antigravity profile use it to warm the Claude and GPT quota group (`third_party_5h`, `third_party_7d`). The model must belong to that group, which Google lists in the quota response (currently Claude Opus 5.5 and Claude Sonnet 5.5); an older model such as `claude-sonnet-4-6` returns 200 but does not start either window. The value must start with `claude-` or `gpt-oss-`; any other value fails at config load.
+
+`muse_model` defaults to `muse-spark-1.3`. Muse Code subscriptions use it only when you turn on their warm-up.
 
 ## Cache keepalive
 

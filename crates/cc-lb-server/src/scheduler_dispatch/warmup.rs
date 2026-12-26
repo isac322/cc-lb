@@ -162,8 +162,9 @@ impl SchedulerDispatch {
         let Some((now_unix_secs, now_unix_millis)) = clock_secs_and_millis(&*self.clock) else {
             return WarmupQuotaPreflightDecision::Unknown;
         };
-        let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+        let snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
             upstream.id,
+            cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
             now_unix_millis,
             max_staleness_secs,
         );
@@ -187,8 +188,9 @@ impl SchedulerDispatch {
         let Some((now_unix_secs, now_unix_millis)) = clock_secs_and_millis(&*self.clock) else {
             return WarmupQuotaPreflightDecision::Unknown;
         };
-        let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+        let snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
             upstream.id,
+            cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
             now_unix_millis,
             max_staleness_secs,
         );
@@ -227,8 +229,9 @@ impl SchedulerDispatch {
             let view = self.dynamic_view.load();
             let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
             drop(view);
-            let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+            let snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                 upstream.id,
+                cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                 now_unix_millis(&*self.clock),
                 max_staleness_secs,
             );
@@ -259,7 +262,7 @@ impl SchedulerDispatch {
         let can_verify_window =
             request_completed_at_unix_secs.saturating_sub(attempted_at_unix_secs) <= 20;
         let window_check = if can_verify_window
-            && upstream.kind == cc_lb_storage_api::upstream::UpstreamKind::GeminiOauth
+            && WarmupLane::start_needs_usage_poll(upstream.kind)
             && matches!(
                 &final_attempt.result,
                 WarmupDispatchResult::Response { status, .. } if status.is_success()
@@ -334,8 +337,9 @@ impl SchedulerDispatch {
                 let view = self.dynamic_view.load();
                 let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
                 drop(view);
-                let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+                let snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                     upstream.id,
+                    cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                     now_unix_millis(&*self.clock),
                     max_staleness_secs,
                 );
@@ -389,8 +393,9 @@ impl SchedulerDispatch {
                     let view = self.dynamic_view.load();
                     let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
                     drop(view);
-                    let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+                    let snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                         upstream.id,
+                        cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                         now_unix_millis(&*self.clock),
                         max_staleness_secs,
                     );
@@ -610,8 +615,9 @@ impl SchedulerDispatch {
             let view = self.dynamic_view.load();
             let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
             drop(view);
-            let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+            let snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                 upstream.id,
+                cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                 now_unix_millis(&*self.clock),
                 max_staleness_secs,
             );
@@ -641,7 +647,7 @@ impl SchedulerDispatch {
         let can_verify_window =
             request_completed_at_unix_secs.saturating_sub(attempted_at_unix_secs) <= 20;
         let window_check = if can_verify_window
-            && upstream.kind == cc_lb_storage_api::upstream::UpstreamKind::GeminiOauth
+            && WarmupLane::start_needs_usage_poll(upstream.kind)
             && matches!(
                 &final_attempt.result,
                 WarmupDispatchResult::Response { status, .. } if status.is_success()
@@ -725,8 +731,9 @@ impl SchedulerDispatch {
                 let view = self.dynamic_view.load();
                 let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
                 drop(view);
-                let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+                let snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                     upstream.id,
+                    cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                     now_unix_millis(&*self.clock),
                     max_staleness_secs,
                 );

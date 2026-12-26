@@ -407,8 +407,12 @@ export function DetailView({
   const notSwitched = (enabled: boolean) =>
     `${upstream.name} was not turned ${enabled ? 'on' : 'off'}`;
   const setEnabled = async (enabled: boolean) => {
-    // Warm-up follows the upstream: off pauses it, on starts it again.
-    const warmup = capabilities.warmup && upstream.warmup_enabled !== enabled;
+    // Warm-up follows the upstream: off pauses it, on starts it again. Muse
+    // warm-up is opt-in, so only its own switch turns it on.
+    const warmup =
+      capabilities.warmup &&
+      upstream.warmup_enabled !== enabled &&
+      !(enabled && upstream.kind === 'muse_oauth');
     try {
       const updated = await saveEnabled(
         enabled,

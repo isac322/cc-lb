@@ -620,6 +620,8 @@ pub struct WarmupConfig {
     pub gemini_antigravity_model: String,
     /// Model for the Antigravity-only third-party lane.
     pub gemini_third_party_model: String,
+    /// Model for Muse Code subscriptions that opt in to warm-up.
+    pub muse_model: String,
 }
 
 impl Default for WarmupConfig {
@@ -629,6 +631,7 @@ impl Default for WarmupConfig {
             gemini_model: "gemini-2.5-flash-lite".to_owned(),
             gemini_antigravity_model: "gemini-3.8-flash-tiered".to_owned(),
             gemini_third_party_model: "claude-sonnet-5-5-low".to_owned(),
+            muse_model: "muse-spark-1.3".to_owned(),
         }
     }
 }

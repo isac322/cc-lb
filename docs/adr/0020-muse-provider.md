@@ -69,7 +69,7 @@ A Muse Code subscription is for the Muse Code client only. Every other client ne
 - If only `muse_oauth` upstreams could serve a request from another client, cc-lb returns `403` with type `permission_error` and code `muse_subscription_requires_muse_code` without contacting Meta. The message tells the operator to add a pay-as-you-go API-key upstream. No setting overrides this rule.
 - cc-lb forwards client identity and session headers exactly as received: `user-agent`, `x-client-id`, `x-tbh-*`, `x-meta-ai-gateway-session-id`, `traceparent`, `x-fb-routing-control` and `x-api-version`. It never creates, changes or fills in one of them. ADR 0017's `x-grok-client-version` default has no Muse counterpart.
 - `client_attestation_denied` goes back to the client unchanged. cc-lb does not retry it, fail over, open a circuit, or mark the credential as rejected.
-- cc-lb never sends Muse inference that it created itself, with either credential kind.
+- cc-lb sends no Muse inference of its own, except the opt-in warm-up of a subscription (amended December 26, 2026). A warm-up identifies itself as cc-lb and never as Muse Code.
 
 The key exchange returns an API key that a user could also paste into a `muse_api_key` upstream. cc-lb cannot recognize such a key from its format. Meta accepts some operations with such a key from any client and refuses others. cc-lb forwards requests, relays Meta's decision, and shows `subscription_only` in the key's access state after it observes an attestation refusal.
 
@@ -136,7 +136,7 @@ The exchange endpoint also reports plan and usage, so cc-lb polls it on the OAut
 
 | Feature | Reason |
 | --- | --- |
-| Warm-up and cache keepalive | Both require cc-lb to create inference. cc-lb does not do that on a subscription, and it does not schedule billable renewals on a Muse API key. |
+| Cache keepalive, and warm-up of a Muse API key | Both require cc-lb to create inference, which a Muse API key bills. Subscription warm-up exists but is off by default, because Meta limits the credential to Muse Code. |
 | Subscription use from other clients | Meta limits the credential to Muse Code. |
 | Legacy `/v1/complete` | Meta has no equivalent. |
 | Responses WebSocket and `/v1/responses/compact` | Meta has no equivalent. Both return `404`. |

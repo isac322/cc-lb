@@ -107,8 +107,9 @@ impl SchedulerDispatch {
             } else {
                 None
             };
-            let mut snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+            let mut snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                 upstream.id,
+                cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                 now_unix_millis,
                 max_staleness_secs,
             );
@@ -145,8 +146,9 @@ impl SchedulerDispatch {
                             "warmup reconcile quota hydration failed; keeping existing schedule",
                         );
                     } else {
-                        snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+                        snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                             upstream.id,
+                            cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                             now_unix_millis,
                             max_staleness_secs,
                         );

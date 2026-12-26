@@ -104,11 +104,7 @@ fn vertex_preflight_failure_code(
 fn warmup_unsupported_detail(kind: UpstreamKind) -> String {
     match kind.provider() {
         Provider::Xai => format!("warmup is not supported for {}", kind.as_str()),
-        Provider::Muse => format!(
-            "warmup is not supported for {}: cc-lb never sends its own inference to Muse",
-            kind.as_str()
-        ),
-        Provider::Anthropic | Provider::Openai | Provider::Gemini => {
+        Provider::Anthropic | Provider::Openai | Provider::Gemini | Provider::Muse => {
             "warmup is supported only for OAuth upstreams".to_owned()
         }
     }
@@ -1081,6 +1077,7 @@ async fn validate_warmup_plugin(
     let hook = match kind {
         UpstreamKind::OpenaiOauth => "shape_openai",
         UpstreamKind::GeminiOauth => "shape_gemini",
+        UpstreamKind::MuseOauth => "shape_muse",
         _ => return Ok(()),
     };
     let registry = storage
@@ -1220,7 +1217,9 @@ async fn create_upstream(
                 openai_org_id,
                 project_id: openai_project_id,
                 vertex,
-                warmup_enabled: body.warmup_enabled.unwrap_or(supports_warmup),
+                warmup_enabled: body
+                    .warmup_enabled
+                    .unwrap_or_else(|| WarmupLane::enabled_by_default(kind)),
                 warmup_dialect_plugin: body.warmup_dialect_plugin,
                 wif_config,
                 skip_preflight: body.skip_preflight.unwrap_or(false),
@@ -1255,7 +1254,9 @@ async fn create_upstream(
             base_url: None,
             api_key_ciphertext: None,
             oauth_tokens: None,
-            warmup_enabled: body.warmup_enabled.unwrap_or(supports_warmup),
+            warmup_enabled: body
+                .warmup_enabled
+                .unwrap_or_else(|| WarmupLane::enabled_by_default(kind)),
             warmup_dialect_plugin: body.warmup_dialect_plugin,
             workspace_id: body.workspace_id,
             vertex,
@@ -2242,7 +2243,7 @@ async fn fire_now_upstream_warmup_inner(
         } else {
             return Err(UpstreamError::WarmupUnavailable);
         };
-    if upstream.kind == UpstreamKind::GeminiOauth
+    if WarmupLane::start_needs_usage_poll(upstream.kind)
         && matches!(
             &dispatch_attempt,
             FireNowDispatchAttempt::Response { status, .. } if status.is_success()
@@ -2347,7 +2348,7 @@ async fn fire_now_upstream_warmup_inner(
         observed_next_reset,
         oauth_token_generation: matches!(
             upstream.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth
         )
         .then_some(upstream.oauth_token_generation),
         holder,
@@ -2577,7 +2578,8 @@ fn window_secs(window: SubscriptionQuotaWindow) -> i64 {
     match window {
         SubscriptionQuotaWindow::FiveHour
         | SubscriptionQuotaWindow::GeminiFiveHour
-        | SubscriptionQuotaWindow::ThirdPartyFiveHour => 5 * 60 * 60,
+        | SubscriptionQuotaWindow::ThirdPartyFiveHour
+        | SubscriptionQuotaWindow::MuseFiveHour => 5 * 60 * 60,
         _ => 7 * 24 * 60 * 60,
     }
 }
@@ -2743,7 +2745,7 @@ fn fire_now_response_attempt(
 ) -> FireNowDispatchAttempt {
     let observations = match kind {
         UpstreamKind::OpenaiOauth => cc_lb_quota::parse_openai_codex_quota_headers(&headers),
-        UpstreamKind::GeminiOauth => Vec::new(),
+        UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth => Vec::new(),
         _ => parse_anthropic_unified_headers(&headers),
     };
     FireNowDispatchAttempt::Response {
@@ -6740,13 +6742,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn muse_rejects_warmup_workspace_project_and_wif() {
+    async fn muse_rejects_unsupported_fields_and_wif() {
         let context = test_context().await;
-        for kind in ["muse_api_key", "muse_oauth"] {
-            for (field, value, error) in [
-                ("warmup_enabled", json!(true), "warmup_unsupported_kind"),
-                ("project_id", json!("project"), "unexpected_project_id"),
-            ] {
+        for (kind, rejected_fields) in [
+            (
+                "muse_api_key",
+                vec![
+                    ("warmup_enabled", json!(true), "warmup_unsupported_kind"),
+                    ("project_id", json!("project"), "unexpected_project_id"),
+                ],
+            ),
+            (
+                "muse_oauth",
+                vec![("project_id", json!("project"), "unexpected_project_id")],
+            ),
+        ] {
+            for (field, value, error) in rejected_fields {
                 let name = format!("rejected-{kind}-{field}");
                 let mut body = json!({"name": name, "kind": kind});
                 body[field] = value;
@@ -7275,6 +7286,18 @@ mod tests {
                 stored.oauth_credentials.is_none(),
                 "{kind}: a spec create does not install credentials"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_subscription_warmup_is_opt_in() {
+        for (requested, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let context = test_context().await;
+            let (status, body) =
+                create_upstream_response(&context, oauth_create_body("muse_oauth", requested))
+                    .await;
+            assert_eq!(status, StatusCode::CREATED, "{requested:?}: {body}");
+            assert_eq!(body["warmup_enabled"], expected, "{requested:?}");
         }
     }
 

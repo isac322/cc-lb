@@ -169,10 +169,8 @@ pub(super) fn warmup_preflight_reject(upstream: &UpstreamRecord) -> Option<Warmu
             WarmupSkipReason::UpstreamDeleted,
         ));
     }
-    if !matches!(
-        upstream.kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-    ) || !upstream.warmup_enabled
+    if WarmupLane::lanes_for_kind(upstream.kind).is_empty()
+        || !upstream.warmup_enabled
         || crate::vertex_status::wif_requires_reconfiguration(upstream)
     {
         return Some(WarmupPreflightReject::Skip(
@@ -227,9 +225,9 @@ fn quota_decision_from_snapshots(
     }
 
     let target_windows = lane.target_windows(kind);
-    // Only Gemini reports whole quota groups as absent; Anthropic and OpenAI
+    // Gemini and Muse report a missing limit as absent; Anthropic and OpenAI
     // keep sending when every target is absent.
-    if kind == UpstreamKind::GeminiOauth
+    if matches!(kind, UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth)
         && target_windows.iter().all(|window| {
             snapshots.iter().any(|snapshot| {
                 quota_snapshot_matches_window(snapshot, *window)
@@ -348,7 +346,8 @@ fn quota_window_duration_secs(window: SubscriptionQuotaWindow) -> i64 {
     match window {
         SubscriptionQuotaWindow::FiveHour
         | SubscriptionQuotaWindow::GeminiFiveHour
-        | SubscriptionQuotaWindow::ThirdPartyFiveHour => FIVE_HOUR_WINDOW_SECS,
+        | SubscriptionQuotaWindow::ThirdPartyFiveHour
+        | SubscriptionQuotaWindow::MuseFiveHour => FIVE_HOUR_WINDOW_SECS,
         SubscriptionQuotaWindow::SevenDay
         | SubscriptionQuotaWindow::SevenDaySonnet
         | SubscriptionQuotaWindow::SevenDayOpus
@@ -359,7 +358,6 @@ fn quota_window_duration_secs(window: SubscriptionQuotaWindow) -> i64 {
         | SubscriptionQuotaWindow::Unified
         | SubscriptionQuotaWindow::XaiWeekly
         | SubscriptionQuotaWindow::XaiMonthly
-        | SubscriptionQuotaWindow::MuseFiveHour
         | SubscriptionQuotaWindow::MuseWeekly => {
             unreachable!("unsupported warmup quota window: {window:?}")
         }

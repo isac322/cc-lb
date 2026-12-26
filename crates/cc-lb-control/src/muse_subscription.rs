@@ -86,17 +86,40 @@ pub fn parse_subscription_usage(
 
 /// Quota samples of one key exchange. An inactive plan disables both windows,
 /// so routing does not prefer an account that Meta no longer serves.
+///
+/// Meta omits the five-hour window of an active plan from the end of one
+/// window until a request opens the next, so that omission is an unused
+/// window. An explicit null stays an absent limit.
 pub fn quota_samples(
     exchange: &MuseKeyExchange,
     now_unix_millis: u64,
     upstream_id: Uuid,
 ) -> Vec<SubscriptionQuotaSample> {
-    let samples = exchange
+    let mut samples = exchange
         .subs_usage
         .as_ref()
         .map(|usage| parse_subscription_usage(usage, now_unix_millis, upstream_id))
         .unwrap_or_default();
     if exchange.is_subs_active != Some(false) {
+        let window_omitted = match &exchange.subs_usage {
+            None | Some(Value::Null) => true,
+            Some(usage) => usage
+                .get("subscription")
+                .unwrap_or(usage)
+                .as_object()
+                .is_some_and(|usage| !usage.contains_key("window")),
+        };
+        if exchange.is_subs_active == Some(true) && window_omitted {
+            samples.push(SubscriptionQuotaSample {
+                utilization: Some(0.0),
+                status: Some(SubscriptionQuotaStatus::Allowed),
+                ..blank_sample(
+                    upstream_id,
+                    SubscriptionQuotaWindow::MuseFiveHour,
+                    now_unix_millis,
+                )
+            });
+        }
         return samples;
     }
     MUSE_QUOTA_WINDOWS
@@ -366,16 +389,40 @@ mod tests {
                 assert_eq!(sample.resets_at_unix_secs, None);
             }
         }
-        let active = quota_samples(
-            &exchange(json!({
-                "is_subs_active": true,
-                "subs_usage": {"weekly": {"used_percent": 3, "resets_at": 1_798_028_369}},
-            })),
-            NOW,
-            Uuid::nil(),
-        );
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].disabled_reason, None);
+    }
+
+    #[test]
+    fn only_an_omitted_window_of_an_active_plan_is_an_unused_window() {
+        let five_hour = |body: Value| {
+            quota_samples(&exchange(body), NOW, Uuid::nil())
+                .into_iter()
+                .find(|sample| sample.window == SubscriptionQuotaWindow::MuseFiveHour)
+        };
+        for usage in [
+            Value::Null,
+            json!({}),
+            json!({"weekly": {"used_percent": 3, "resets_at": 1_798_028_369}}),
+        ] {
+            let sample = five_hour(json!({"is_subs_active": true, "subs_usage": usage}))
+                .expect("unused window");
+            assert_eq!(sample.sample_kind, SubscriptionQuotaSampleKind::Sample);
+            assert_eq!(sample.utilization, Some(0.0));
+            assert_eq!(sample.status, Some(SubscriptionQuotaStatus::Allowed));
+            assert_eq!(sample.resets_at_unix_secs, None);
+            assert_eq!(sample.disabled_reason, None);
+        }
+        // Without a confirmed plan, or with an unreadable window, nothing is known.
+        assert!(five_hour(json!({"subs_usage": {}})).is_none());
+        for unreadable in [
+            json!({"window": "soon"}),
+            json!({"subscription": {"window": "soon"}}),
+            json!("soon"),
+        ] {
+            assert!(five_hour(json!({"is_subs_active": true, "subs_usage": unreadable})).is_none());
+        }
+        let null = five_hour(json!({"is_subs_active": true, "subs_usage": {"window": null}}))
+            .expect("absent window");
+        assert_eq!(null.sample_kind, SubscriptionQuotaSampleKind::Absent);
     }
 
     #[test]
