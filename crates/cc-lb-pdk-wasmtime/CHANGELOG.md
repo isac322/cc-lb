@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/isac322/cc-lb/compare/cc-lb-pdk-wasmtime-v0.3.0...cc-lb-pdk-wasmtime-v0.4.0) - 2026-12-26
+
+### Added
+
+- add the Muse (Meta) provider with API-key and subscription upstreams ([#1604](https://github.com/isac322/cc-lb/pull/1604))
+- *(xai)* [**breaking**] add Tier 2 tools routing, catalog overlay, Option B quota, sync images, and Filter Wire V4 ([#1476](https://github.com/isac322/cc-lb/pull/1476))
+
+### Other
+
+- Let the subscription filter control Gemini cache affinity and expose host time to Filter V4 ([#1607](https://github.com/isac322/cc-lb/pull/1607))
+
 ### Added
 
 - Dispatch Filter Wire V5 handlers (`types::v5::FilterRequest`), which identify Muse native cache pricing.

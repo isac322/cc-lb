@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-conformance-v0.5.0...cc-lb-plugin-conformance-v0.6.0) - 2026-12-26
+
+### Added
+
+- add the Muse (Meta) provider with API-key and subscription upstreams ([#1604](https://github.com/isac322/cc-lb/pull/1604))
+- *(xai)* [**breaking**] add Tier 2 tools routing, catalog overlay, Option B quota, sync images, and Filter Wire V4 ([#1476](https://github.com/isac322/cc-lb/pull/1476))
+
+### Other
+
+- Let the subscription filter control Gemini cache affinity and expose host time to Filter V4 ([#1607](https://github.com/isac322/cc-lb/pull/1607))
+
 ### Added
 
 - Muse fixtures for every provider-qualified hook, plus `sample_filter_request_v5` and `PluginSession::call_filter_v5` for Filter Wire V5.
