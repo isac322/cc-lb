@@ -181,6 +181,15 @@ pub trait RequestEventStore: Send + Sync {
         })
     }
 
+    /// Returns the `list_ts_ms` of the oldest stored event, or `None` when
+    /// there is none. Must be an index lookup, whatever the history size.
+    async fn oldest_request_event_ts_ms(&self) -> StorageResult<Option<u64>> {
+        Err(StorageError::Fatal {
+            message: "oldest_request_event_ts_ms is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
     /// Fetches the persisted relational fields for the DETAIL view.
     /// In-memory diagnostics are returned empty. Returns `Ok(None)` when no
     /// row with this `event_id` exists.

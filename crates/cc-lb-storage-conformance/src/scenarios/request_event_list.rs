@@ -728,6 +728,78 @@ pub async fn request_event_audio_round_trip_and_filter<B: ConformanceBackend>(
     .await
 }
 
+/// One histogram query tells apart the failures the request chart stacks.
+pub async fn request_event_histogram_splits_failures<B: ConformanceBackend>(
+    backend: Arc<B>,
+) -> Result<()> {
+    with_fixture(backend, |storage| async move {
+        const TS: u64 = 1_800_000_000;
+        assert_eq!(storage.oldest_request_event_ts_ms().await?, None);
+        for (index, (status, error_code)) in [
+            (200, None),
+            (404, None),
+            (429, Some("rate_limit_error")),
+            (503, Some("upstream_5xx")),
+            (200, Some("upstream_stream_error")),
+            // Listed as failed, but not a server error.
+            (200, Some("client_closed_request")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = TS + index as u64;
+            storage
+                .append_request_event(&RequestEvent {
+                    ts,
+                    ts_ms: Some(ts * 1_000 + 250),
+                    request_id: format!("split-{index}"),
+                    event_id: Some(format!("split-{index}")),
+                    status,
+                    error_code: error_code.map(str::to_owned),
+                    ..Default::default()
+                })
+                .await?;
+        }
+        assert_eq!(
+            storage.oldest_request_event_ts_ms().await?,
+            Some(TS * 1_000 + 250)
+        );
+
+        let count = |filters: RequestEventStreamFilters| {
+            let storage = Arc::clone(&storage);
+            async move {
+                let buckets = storage
+                    .request_event_histogram(&RequestEventHistogramQuery {
+                        since_unix_secs: TS,
+                        until_unix_secs: TS + 59,
+                        bucket_ms: 60_000,
+                        bucket_count: 1,
+                        filters,
+                        source_kind: None,
+                    })
+                    .await?;
+                let bucket = &buckets[0];
+                anyhow::Ok([
+                    bucket.total_count,
+                    bucket.client_error_count,
+                    bucket.server_error_count,
+                    bucket.failed_count,
+                    bucket.error_count,
+                ])
+            }
+        };
+        assert_eq!(count(Default::default()).await?, [6, 2, 1, 5, 2]);
+        // The split agrees with the filters it replaces.
+        let errors_only = RequestEventStreamFilters {
+            errors_only: true,
+            ..Default::default()
+        };
+        assert_eq!(count(errors_only).await?, [5, 2, 1, 5, 2]);
+        Ok(())
+    })
+    .await
+}
+
 /// Unrouted rows follow their recorded ingress provider. Rows without one fall
 /// back to their endpoint kind.
 pub async fn request_event_unrouted_rows_follow_ingress_provider<B: ConformanceBackend>(

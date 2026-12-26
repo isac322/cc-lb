@@ -135,6 +135,20 @@ pub async fn handle_events_histogram(
     }
 }
 
+/// When the stored request history begins, whatever the filters.
+pub async fn handle_oldest_event(State(state): State<AdminState>) -> Response {
+    let Some(storage) = state.storage.as_ref() else {
+        return service_unavailable("storage_unavailable");
+    };
+    match storage.oldest_request_event_ts_ms().await {
+        Ok(ts_ms) => Json(serde_json::json!({ "ts_ms": ts_ms })).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "oldest event query failed");
+            internal_error("storage_error")
+        }
+    }
+}
+
 pub async fn handle_events_delta(
     State(state): State<AdminState>,
     RawQuery(raw_query): RawQuery,

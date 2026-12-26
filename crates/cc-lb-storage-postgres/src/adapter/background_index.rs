@@ -16,15 +16,20 @@ pub struct BackgroundIndex {
     pub table: &'static str,
     /// Columns and predicate as `pg_get_indexdef` prints them.
     definition: &'static str,
+    /// The index is only fast while recent pages are marked all-visible, so
+    /// the table is vacuumed after this share of new rows. The default, 20%,
+    /// leaves the newest weeks of a long history unmarked.
+    insert_vacuum_scale: Option<&'static str>,
 }
 
 /// Every index to build, smallest table first.
-pub const BACKGROUND_INDEXES: [BackgroundIndex; 2] = [
+pub const BACKGROUND_INDEXES: [BackgroundIndex; 3] = [
     // Matches a request to recent renewals and follow-ups of its upstream.
     BackgroundIndex {
         name: "cache_keepalive_evidence_scope_start_idx",
         table: "cache_keepalive_evidence",
         definition: "(principal_id, evidence_kind, upstream_id, request_start_ms)",
+        insert_vacuum_scale: None,
     },
     // The predicate must match the request log's errors filter.
     BackgroundIndex {
@@ -32,6 +37,18 @@ pub const BACKGROUND_INDEXES: [BackgroundIndex; 2] = [
         table: "request_events_v1",
         definition: "(list_ts_ms DESC, list_event_key DESC) \
                      WHERE ((list_status >= 400) OR (error_code IS NOT NULL))",
+        insert_vacuum_scale: None,
+    },
+    // Counts requests over time without reading the wide table rows. Holds
+    // every column the histogram reads with the request log's default event
+    // kinds, and with a principal or upstream filter: a busy one owns much of
+    // the table.
+    BackgroundIndex {
+        name: "request_events_v1_histogram_idx",
+        table: "request_events_v1",
+        definition: "(list_ts_ms) INCLUDE (ts, list_status, error_code, source_kind, \
+                     event_kind, audio_activity, principal_id, upstream_id)",
+        insert_vacuum_scale: Some("0.01"),
     },
 ];
 
@@ -55,6 +72,7 @@ async fn build_on(conn: &mut PgConnection, index: &BackgroundIndex) -> StorageRe
         name,
         table,
         definition,
+        insert_vacuum_scale,
     } = index;
     if state(conn, index).await? == Some(true) {
         return Ok(true);
@@ -89,6 +107,9 @@ async fn build_on(conn: &mut PgConnection, index: &BackgroundIndex) -> StorageRe
             .await
             .map_err(map_sqlx_error)?;
     }
+    if let Some(scale) = insert_vacuum_scale {
+        set_insert_vacuum_scale(conn, table, scale).await?;
+    }
     if state_before == Some(false) {
         // An interrupted concurrent build leaves its name occupied.
         sqlx::query(AssertSqlSafe(format!("DROP INDEX CONCURRENTLY {name}")))
@@ -105,6 +126,35 @@ async fn build_on(conn: &mut PgConnection, index: &BackgroundIndex) -> StorageRe
     .map_err(map_sqlx_error)?;
     tracing::info!(index = name, "background index is ready");
     Ok(state(conn, index).await? == Some(true))
+}
+
+/// Keeps a value the operator has set on the table.
+///
+/// Autovacuum settings take the same `SHARE UPDATE EXCLUSIVE` lock as the
+/// concurrent build, so reads and inserts continue.
+async fn set_insert_vacuum_scale(
+    conn: &mut PgConnection,
+    table: &str,
+    scale: &str,
+) -> StorageResult<()> {
+    let is_set: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_class c, pg_options_to_table(c.reloptions) o \
+                        WHERE c.oid = to_regclass($1) \
+                          AND o.option_name = 'autovacuum_vacuum_insert_scale_factor')",
+    )
+    .bind(table)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx_error)?;
+    if !is_set {
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {table} SET (autovacuum_vacuum_insert_scale_factor = {scale})"
+        )))
+        .execute(conn)
+        .await
+        .map_err(map_sqlx_error)?;
+    }
+    Ok(())
 }
 
 /// `None` when the index is missing, otherwise whether it is usable.

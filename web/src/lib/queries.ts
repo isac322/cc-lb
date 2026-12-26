@@ -769,6 +769,19 @@ export function useEventsHistogram(
   });
 }
 
+/** When the stored request history begins, whatever the filters. */
+export function useOldestRequest(enabled: boolean) {
+  return usePermittedQuery('request_events:list', {
+    queryKey: ['events', 'oldest'],
+    queryFn: () => getJson<{ ts_ms: number | null }>('/admin/v1/events/oldest'),
+    // The chart falls back to a week.
+    meta: { inlineError: true },
+    enabled,
+    // Retention moves the start, and a new store has none yet.
+    refetchInterval: 300_000,
+  });
+}
+
 export function useRequestEventDetail(eventId: string | null) {
   return usePermittedQuery('request_events:get', {
     queryKey: ['request-event-detail', eventId ?? ''],

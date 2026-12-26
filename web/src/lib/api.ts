@@ -957,6 +957,10 @@ export interface HistogramBucket {
   bucket_start_unix_secs: number;
   total_count: number;
   error_count: number;
+  client_error_count: number;
+  server_error_count: number;
+  /** Everything the errors filter matches: 4xx, 5xx and broken responses. */
+  failed_count: number;
 }
 
 export interface EventsHistogramPayload {

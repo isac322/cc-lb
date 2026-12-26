@@ -471,6 +471,8 @@ The authenticated request-event endpoints accept the same filters:
 - `GET /admin/v1/events/delta`
 - `GET /admin/v1/events/stream`
 
+`/admin/v1/events/histogram` splits each bucket into `client_error_count` (4xx), `server_error_count` (5xx) and `failed_count` (everything `status_class=errors` matches). `GET /admin/v1/events/oldest` returns when the stored history begins, as `ts_ms`.
+
 `/admin/v1/events/recent` searches for up to about three seconds and returns the newest matches first. If time runs out before the page is full or the range ends, the response sets `searched_to_ts_ms`: every match at or after that time is in `events`. Send the value back as `until_ts_ms`, without `until_event_id`, to search older events. When the field is `null`, a page shorter than `limit` means nothing older matches.
 
 Use `harness` to select a client family and `harness_session_id` to follow its logical session. Include `principal_id` and `harness` when following a session to avoid collisions across callers or clients. `thread_id` still matches the complete request thread exactly. `request_kind` matches the observed task, falling back to the stored kind on older rows. Use `missing_identity=harness`, `session`, or `kind` to investigate gaps. The harness filter for missing data includes ambiguous and historical requests.

@@ -91,6 +91,7 @@ import {
 } from '../lib/providers';
 import {
   useEventsHistogram,
+  useOldestRequest,
   usePrincipalNameMap,
   useUpstreams,
 } from '../lib/queries';
@@ -1128,7 +1129,6 @@ function LogsPage() {
       </div>
       <LogsTimeStrip
         filters={feed.historyFilters}
-        status={filters.status}
         preset={preset}
         sinceSecs={sinceSecs}
         untilSecs={until}
@@ -1398,40 +1398,17 @@ const MAX_VIEW_MS =
   MAX_HISTOGRAM_BUCKETS * BUCKET_LADDER_MS[BUCKET_LADDER_MS.length - 1];
 /** What "All" frames while the first request is not known. */
 const ALL_TIME_VIEW_MS = 7 * DAY_MS;
-/** Wide views count much of the store and gain little from fast refreshes. */
-const WIDE_VIEW_POLL_MS = 60_000;
 
 /**
- * Start of the day of the oldest recorded request, whatever the filters, as
- * far back as one daily histogram reaches. Null when that does not tell.
+ * How often a view that ends now counts again. A bar changes little within a
+ * sixtieth of its width, and wide views count much of the store.
  */
-function useOldestRequestMs(nowMs: number, enabled: boolean) {
-  const tomorrow = Math.floor(nowMs / DAY_MS) + 1;
-  const range = useMemo<EventsHistogramRange>(
-    () => ({
-      sinceSecs: ((tomorrow - MAX_HISTOGRAM_BUCKETS) * DAY_MS) / 1000,
-      untilSecs: (tomorrow * DAY_MS) / 1000 - 1,
-      bucketMs: DAY_MS,
-    }),
-    [tomorrow],
-  );
-  const { data, isPending } = useEventsHistogram({}, enabled ? range : null, {
-    poll: false,
-  });
-  const first = data?.buckets.findIndex((bucket) => bucket.total_count > 0);
-  return {
-    isPending: enabled && isPending,
-    // Requests on the first day may continue before it.
-    oldestMs:
-      data && first != null && first > 0
-        ? data.buckets[first].bucket_start_unix_secs * 1000
-        : null,
-  };
+function stripPollMs(bucketMs: number) {
+  return Math.min(300_000, Math.max(10_000, bucketMs / 60));
 }
 
 function LogsTimeStrip({
   filters,
-  status,
   preset,
   sinceSecs,
   untilSecs,
@@ -1441,7 +1418,6 @@ function LogsTimeStrip({
   onClear,
 }: {
   filters: Record<string, string | undefined>;
-  status: LogStatusFilter | undefined;
   preset: LogsPreset | null;
   sinceSecs: number | undefined;
   untilSecs: number | undefined;
@@ -1460,8 +1436,14 @@ function LogsTimeStrip({
   }, [follows]);
 
   // Only a range without a start needs the first request.
-  const oldest = useOldestRequestMs(nowMs, sinceSecs == null);
-  const allTimeStart = oldest.oldestMs ?? nowMs - ALL_TIME_VIEW_MS;
+  const oldest = useOldestRequest(sinceSecs == null);
+  const allTimeStart =
+    oldest.data?.ts_ms == null
+      ? nowMs - ALL_TIME_VIEW_MS
+      : Math.max(
+          Math.floor(oldest.data.ts_ms / DAY_MS) * DAY_MS,
+          nowMs - MAX_VIEW_MS,
+        );
 
   let view: TimeSpan;
   if (zoomed) {
@@ -1507,34 +1489,14 @@ function LogsTimeStrip({
     since_unix_secs: undefined,
     until_unix_secs: undefined,
   };
-  const options = {
-    poll: follows && (bucketMs > 3_600_000 ? WIDE_VIEW_POLL_MS : true),
-  };
-  // The status classes exclude each other. "errors" also holds responses that
-  // failed after a 2xx, which is what remains once 4xx and 5xx are taken out.
-  const split = status == null || status === 'errors';
   // The frame is not known yet, so its counts would be thrown away.
-  const waiting = oldest.isPending && !zoomed;
-  const total = useEventsHistogram(base, waiting ? null : range, options);
-  const client = useEventsHistogram(
-    { ...base, status_class: '4xx' },
-    split && !waiting ? range : null,
-    options,
-  );
-  const server = useEventsHistogram(
-    { ...base, status_class: '5xx' },
-    split && !waiting ? range : null,
-    options,
-  );
-  const errors = useEventsHistogram(
-    { ...base, status_class: 'errors' },
-    status == null && !waiting ? range : null,
-    options,
-  );
-
+  const waiting = sinceSecs == null && oldest.isPending && !zoomed;
+  const histogram = useEventsHistogram(base, waiting ? null : range, {
+    poll: follows && stripPollMs(bucketMs),
+  });
   // While a new frame loads, bars of the old one stay only where they fit it:
   // same bar width, and at most the newest bar missing.
-  const fits = ({ data, isPlaceholderData }: typeof total) => {
+  const fits = ({ data, isPlaceholderData }: typeof histogram) => {
     if (!isPlaceholderData || data === undefined) return true;
     const first = data.buckets.at(0);
     const last = data.buckets.at(-1);
@@ -1549,57 +1511,23 @@ function LogsTimeStrip({
   };
   const loading =
     waiting ||
-    (total.data === undefined && total.isPending) ||
-    !fits(total) ||
-    (split && !(fits(client) && fits(server))) ||
-    (status == null && !fits(errors));
-
-  const splitFailed =
-    split && (client.isError || server.isError || errors.isError);
-  const buckets = useMemo<StripBucket[]>(() => {
-    const countsByStart = (data: typeof client.data) =>
-      new Map(
-        data?.buckets.map((bucket) => [
-          bucket.bucket_start_unix_secs,
-          bucket.total_count,
-        ]),
-      );
-    const clientCounts = countsByStart(client.data);
-    const serverCounts = countsByStart(server.data);
-    const errorCounts = countsByStart(errors.data);
-    return (total.data?.buckets ?? []).map((bucket) => {
-      const at = bucket.bucket_start_unix_secs;
-      const count = bucket.total_count;
-      const bar = { startMs: at * 1000, total: count };
-      if (status === '4xx')
-        return { ...bar, client: count, server: 0, stream: 0 };
-      if (status === '5xx')
-        return { ...bar, client: 0, server: count, stream: 0 };
-      if (!split || splitFailed) {
-        // The server's own error count: 5xx and streams that broke.
-        return status == null
-          ? { ...bar, client: 0, server: bucket.error_count, stream: 0 }
-          : { ...bar, client: 0, server: 0, stream: bucket.error_count };
-      }
-      const clientCount = clientCounts.get(at) ?? 0;
-      const serverCount = serverCounts.get(at) ?? 0;
-      const failed = status === 'errors' ? count : (errorCounts.get(at) ?? 0);
-      return {
-        ...bar,
-        client: clientCount,
-        server: serverCount,
-        stream: Math.max(0, failed - clientCount - serverCount),
-      };
-    });
-  }, [
-    client.data,
-    errors.data,
-    server.data,
-    split,
-    splitFailed,
-    status,
-    total.data,
-  ]);
+    (histogram.data === undefined && histogram.isPending) ||
+    !fits(histogram);
+  const buckets = useMemo<StripBucket[]>(
+    () =>
+      (histogram.data?.buckets ?? []).map((bucket) => ({
+        startMs: bucket.bucket_start_unix_secs * 1000,
+        total: bucket.total_count,
+        client: bucket.client_error_count,
+        server: bucket.server_error_count,
+        // Responses that failed after a 2xx status.
+        stream:
+          bucket.failed_count -
+          bucket.client_error_count -
+          bucket.server_error_count,
+      })),
+    [histogram.data],
+  );
 
   const selection =
     preset == null
@@ -1619,14 +1547,10 @@ function LogsTimeStrip({
       nameSpan={preset === 'all'}
       selection={selection}
       loading={loading}
-      failed={total.isError && total.data === undefined}
+      failed={histogram.isError && histogram.data === undefined}
       coverageNote={
         // Without any bars the chart itself says that it failed.
-        total.isError
-          ? total.data && 'Could not be refreshed'
-          : splitFailed
-            ? '4xx responses not counted'
-            : null
+        histogram.isError && histogram.data ? 'Could not be refreshed' : null
       }
       onViewChange={(next) => {
         const now = Date.now();
@@ -1656,7 +1580,7 @@ function LogsTimeStrip({
         );
       }}
       onFit={zoomed && preset !== null ? () => onZoom(null) : undefined}
-      onRetry={() => void total.refetch()}
+      onRetry={() => void histogram.refetch()}
     />
   );
 }

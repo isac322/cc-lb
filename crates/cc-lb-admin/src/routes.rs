@@ -70,6 +70,10 @@ pub(crate) fn protected_routes() -> ProtectedRouter {
             get(crate::events_routes::handle_events_histogram),
         )
         .route(
+            "/admin/v1/events/oldest",
+            get(crate::events_routes::handle_oldest_event),
+        )
+        .route(
             "/admin/v1/events/delta",
             get(crate::events_routes::handle_events_delta),
         )

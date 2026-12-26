@@ -253,6 +253,18 @@ impl RequestEventStore for SqliteStorage {
         result
     }
 
+    async fn oldest_request_event_ts_ms(&self) -> StorageResult<Option<u64>> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT list_ts_ms FROM request_events_v1 WHERE list_ts_ms > 0 \
+             ORDER BY list_ts_ms LIMIT 1",
+        )
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx_error)?
+        .map(|value| i64_to_u64(value, "oldest request event timestamp"))
+        .transpose()
+    }
+
     async fn get_request_event(&self, event_id: &str) -> StorageResult<Option<RequestEvent>> {
         request_event_list_sql::get_request_event(self, event_id).await
     }
@@ -328,7 +340,10 @@ const HISTOGRAM_SQL_HEAD: &str = "SELECT MIN(MAX((list_ts_ms - ?1) / ?2, 0), ?3)
             OR (list_status = 101 \
                 AND error_code IS NOT NULL \
                 AND error_code <> 'client_closed_request') \
-            THEN 1 END) AS error_count \
+            THEN 1 END) AS error_count, \
+ COUNT(CASE WHEN list_status BETWEEN 400 AND 499 THEN 1 END) AS client_error_count, \
+ COUNT(CASE WHEN list_status BETWEEN 500 AND 599 THEN 1 END) AS server_error_count, \
+ COUNT(CASE WHEN list_status >= 400 OR error_code IS NOT NULL THEN 1 END) AS failed_count \
  FROM request_events_v1 \
  WHERE ts >= ?4 AND ts <= ?5 \
    AND list_ts_ms >= ?14 AND list_ts_ms < ?15 \
@@ -435,7 +450,7 @@ async fn request_event_histogram(
         .map_err(|error| StorageError::Fatal {
             message: format!("request event kind filter serialization failed: {error}"),
         })?;
-    let mut statement = sqlx::query_as::<_, (i64, i64, i64)>(sql)
+    let mut statement = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(sql)
         .bind(u64_to_i64(
             range_start_ms,
             "request event histogram range start",
@@ -487,7 +502,7 @@ async fn request_event_histogram(
         .await
         .map_err(map_sqlx_error)?;
 
-    for (bucket_index, total_count, error_count) in rows {
+    for (bucket_index, total_count, error_count, client_errors, server_errors, failed) in rows {
         let bucket_index = usize::try_from(bucket_index).map_err(|_| StorageError::Corrupted {
             message: "request event histogram bucket index is negative".to_owned(),
         })?;
@@ -498,6 +513,9 @@ async fn request_event_histogram(
         };
         bucket.total_count = i64_to_u64(total_count, "request event histogram total count")?;
         bucket.error_count = i64_to_u64(error_count, "request event histogram error count")?;
+        bucket.client_error_count = i64_to_u64(client_errors, "request event histogram 4xx count")?;
+        bucket.server_error_count = i64_to_u64(server_errors, "request event histogram 5xx count")?;
+        bucket.failed_count = i64_to_u64(failed, "request event histogram failed count")?;
     }
 
     Ok(buckets)
