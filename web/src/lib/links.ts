@@ -28,6 +28,9 @@ export function logsLink(target: LogsLinkTarget = {}) {
       model: target.model,
       harness: target.harness,
       session_id: target.session,
+      // An ID names one session, however old it is.
+      since_unix_secs:
+        (target.session || target.thread) && !target.range ? 0 : undefined,
       session: target.thread,
       status: target.status,
       range: target.range,

@@ -190,7 +190,8 @@ export const logsSearchSchema = z
       ])
       .optional()
       .catch(undefined),
-    // Explicit bounds win over the shared `range`. Neither means all time.
+    // Explicit bounds win over the shared `range`; a start of 0 is all time.
+    // Neither means the default range.
     since_unix_secs: unixSecondsSearchParam,
     until_unix_secs: unixSecondsSearchParam,
     /** The open request, by event or request ID, whatever the filters show. */
@@ -287,6 +288,8 @@ const RANK_BY: Record<
 };
 
 type LogsPreset = 'all' | TimePreset;
+/** All time counts every stored request, so it is opened only when asked for. */
+const DEFAULT_LOGS_RANGE: TimePreset = '7d';
 
 /**
  * The preset an applied range still matches, or null for a custom range. A
@@ -415,24 +418,27 @@ function LogsPage() {
   // ── Range ────────────────────────────────────────────────────────────────
   const { since_unix_secs: since, until_unix_secs: until } = filters;
   const explicit = since != null || until != null;
+  const range = filters.range ?? DEFAULT_LOGS_RANGE;
   const preset: LogsPreset | null = explicit
     ? presetFor(since, until, Math.floor(Date.now() / 1000))
-    : (filters.range ?? 'all');
+    : range;
   // A preset counts back from the moment it was chosen or refreshed: a moving
   // bound would make every render a new query.
+  // Explicit bounds count from nothing, so leaving them starts a new count.
+  const counted = explicit ? null : range;
   const [anchor, setAnchor] = useState(() => ({
-    range: filters.range,
+    range: counted,
     secs: Math.floor(Date.now() / 1000),
   }));
-  if (anchor.range !== filters.range) {
-    setAnchor({ range: filters.range, secs: Math.floor(Date.now() / 1000) });
+  if (anchor.range !== counted) {
+    setAnchor({ range: counted, secs: Math.floor(Date.now() / 1000) });
   }
   const sinceSecs = explicit
     ? since || undefined
-    : filters.range && anchor.secs - TIME_PRESET_SECONDS[filters.range];
+    : anchor.secs - TIME_PRESET_SECONDS[range];
 
   // Where `Clear range` leads back to.
-  const lastPresetRef = useRef<LogsPreset>('all');
+  const lastPresetRef = useRef<LogsPreset>(DEFAULT_LOGS_RANGE);
   if (preset) lastPresetRef.current = preset;
 
   const [zoomed, setZoomed] = useState<ZoomedView | null>(null);
@@ -449,7 +455,12 @@ function LogsPage() {
         ...prev,
         page: undefined,
         range: typeof next === 'string' && next !== 'all' ? next : undefined,
-        since_unix_secs: typeof next === 'string' ? undefined : next.since,
+        since_unix_secs:
+          typeof next === 'string'
+            ? next === 'all'
+              ? 0
+              : undefined
+            : next.since,
         until_unix_secs: typeof next === 'string' ? undefined : next.until,
         ...around,
       }),
@@ -616,7 +627,7 @@ function LogsPage() {
   const listed =
     order === 'newest' ? (heldRows ?? feed.pageRows) : ranking.rows;
   const refresh = () => {
-    setAnchor({ range: filters.range, secs: Math.floor(Date.now() / 1000) });
+    setAnchor({ range: counted, secs: Math.floor(Date.now() / 1000) });
     if (order === 'newest' && feed.page > 0) goToPage(0, { replace: true });
     ranking.refresh();
     feed.refresh();
@@ -973,6 +984,12 @@ function LogsPage() {
     });
   };
 
+  const loadedCount = feed.filteredRows.length;
+  // An empty default range is not an empty store.
+  const oldest = useOldestRequest(
+    !feed.loading && loadedCount === 0 && values.length === 0,
+  );
+
   if (isPermissionDenied(feed.error)) {
     return (
       <ConsoleFrame title="Logs">
@@ -982,7 +999,6 @@ function LogsPage() {
   }
 
   const errorsOnly = filters.status === 'errors';
-  const loadedCount = feed.filteredRows.length;
   const searchAllTime = (
     <Button onClick={() => setRange('all')}>Search all time</Button>
   );
@@ -997,7 +1013,7 @@ function LogsPage() {
             </div>
           ),
         }
-      : preset === 'all'
+      : preset === 'all' || oldest.data?.ts_ms === null
         ? LOGS_EMPTY_COPY.unfiltered
         : {
             title: 'No requests in this time range',

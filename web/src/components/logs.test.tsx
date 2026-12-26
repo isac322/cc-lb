@@ -487,7 +487,10 @@ describe('LogsPage', () => {
     queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
       makeRecentPage(filters, pageParam, events),
     );
-    const { publishLiveEvent } = await renderLogs({ model: 'sonnet' });
+    const { publishLiveEvent } = await renderLogs({
+      model: 'sonnet',
+      since_unix_secs: '0',
+    });
 
     const table = screen.getByRole('table');
     await waitFor(() => expect(rowIds(table)).toEqual(['historical-sonnet']));
@@ -912,6 +915,39 @@ describe('LogsPage', () => {
     expect(until).toEqual([null, null, 9_000, 9_000]);
   });
 
+  it.each([
+    { oldest: 1_700_000_000_000, title: 'No requests in this time range' },
+    { oldest: null, title: 'No requests yet' },
+  ])(
+    'says "$title" on opening when the oldest request is $oldest',
+    async ({ oldest, title }) => {
+      queryMocks.fetchRecentEventsPage.mockImplementation(
+        (filters, pageParam) => makeRecentPage(filters, pageParam, []),
+      );
+      const listFetch = globalThis.fetch;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+          String(input).includes('/events/oldest')
+            ? Response.json({ ts_ms: oldest })
+            : listFetch(input, init),
+        ),
+      );
+      const { router } = await renderLogs();
+      await screen.findByText(title);
+      const searchAll = screen.queryByRole('button', {
+        name: 'Search all time',
+      });
+      expect(searchAll === null).toBe(oldest === null);
+      if (searchAll) {
+        fireEvent.click(searchAll);
+        await waitFor(() =>
+          expect(router.state.location.search.since_unix_secs).toBe(0),
+        );
+      }
+    },
+  );
+
   it('uses the visible Session and Harness filters for live and historical requests opened from older links', async () => {
     const event = {
       ...mockEvents[0],
@@ -931,6 +967,7 @@ describe('LogsPage', () => {
     );
     const { publishLiveEvent, router } = await renderLogs({
       principal_id: 'p1',
+      since_unix_secs: '0',
       harness: 'omp',
       harness_session_id: 'logical-session',
       thread_id: 'raw-thread',
@@ -1190,7 +1227,7 @@ describe('LogsPage', () => {
 
   it('moves an arriving live row onto the first page and the displaced historical tail onto the next page', async () => {
     const { publishLiveEvent } = await renderLogs(
-      {},
+      { since_unix_secs: '0' },
       { wrapper: RowOnlyRequestEventsTable },
     );
     const table = screen.getByRole('table');

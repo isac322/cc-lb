@@ -271,6 +271,21 @@ describe('what the search can and cannot find', () => {
     );
   });
 
+  it('looks a pasted session up across all time', async () => {
+    fakeServer();
+    const id = 'aa028165-d8b4-43e3-9a6b-5682f62d7903';
+    const router = await openPalette(id);
+    await userEvent
+      .setup()
+      .click(await screen.findByRole('option', { name: /^Show session/ }));
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        session_id: id,
+        since_unix_secs: 0,
+      }),
+    );
+  });
+
   it('offers no lookup in Logs to a role that cannot read them', async () => {
     await openPalette('req_01abcDEF23', {
       session: sessionWith(['principals:read']),
