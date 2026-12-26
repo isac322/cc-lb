@@ -820,7 +820,7 @@ async fn client_that_leaves_before_the_response_is_recorded_and_refunded() -> Te
         window_secs: 3_600,
         cap_micros: 1,
     };
-    let harness = Harness::with_options(ProviderMode::Held, 60, vec![one_request]).await?;
+    let mut harness = Harness::with_options(ProviderMode::Held, 60, vec![one_request]).await?;
     let body = r#"{"contents":[{"parts":[{"text":"hello"}]}]}"#;
     let mut client = TcpStream::connect(harness.address).await?;
     client
@@ -848,9 +848,12 @@ async fn client_that_leaves_before_the_response_is_recorded_and_refunded() -> Te
     assert_eq!(rows[0].error_code.as_deref(), Some("client_closed_request"));
     assert_eq!(rows[0].output_tokens, None);
 
-    if let Some(release) = &harness.release {
-        assert!(release.is_closed(), "the held request must be cancelled");
-    }
+    // The provider sees the cancellation when its connection closes, which may
+    // follow the recorded row.
+    let release = harness.release.as_mut().expect("the provider holds");
+    timeout(WAIT, release.closed())
+        .await
+        .expect("the held request must be cancelled");
     let response = harness.send(harness.post(GEMINI_HTTP, true)?).await?;
     assert_eq!(
         response.status,
