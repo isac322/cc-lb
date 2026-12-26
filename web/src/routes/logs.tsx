@@ -424,12 +424,14 @@ function LogsPage() {
     : range;
   // A preset counts back from the moment it was chosen or refreshed: a moving
   // bound would make every render a new query.
+  // Explicit bounds count from nothing, so leaving them starts a new count.
+  const counted = explicit ? null : range;
   const [anchor, setAnchor] = useState(() => ({
-    range,
+    range: counted,
     secs: Math.floor(Date.now() / 1000),
   }));
-  if (anchor.range !== range) {
-    setAnchor({ range, secs: Math.floor(Date.now() / 1000) });
+  if (anchor.range !== counted) {
+    setAnchor({ range: counted, secs: Math.floor(Date.now() / 1000) });
   }
   const sinceSecs = explicit
     ? since || undefined
@@ -625,7 +627,7 @@ function LogsPage() {
   const listed =
     order === 'newest' ? (heldRows ?? feed.pageRows) : ranking.rows;
   const refresh = () => {
-    setAnchor({ range, secs: Math.floor(Date.now() / 1000) });
+    setAnchor({ range: counted, secs: Math.floor(Date.now() / 1000) });
     if (order === 'newest' && feed.page > 0) goToPage(0, { replace: true });
     ranking.refresh();
     feed.refresh();

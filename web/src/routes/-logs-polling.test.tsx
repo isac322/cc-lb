@@ -1211,11 +1211,16 @@ describe('logs polling surfaces', () => {
         'since_unix_secs',
       );
 
-      // Back to the default, with nothing left of All in the link.
+      // Back to the default an hour later: nothing of All is left in the link,
+      // and the week ends now, not when the page was opened.
+      vi.setSystemTime(Date.now() + 3_600_000);
       fireEvent.click(screen.getByRole('radio', { name: '7d' }));
       followNavigation(view);
       expect(checkedRange()).toBe('7d');
       expect(routeState.search.since_unix_secs).toBeUndefined();
+      expect(routeState.recentCalls.at(-1)?.filters.since_unix_secs).toBe(
+        String(Number(weekAgo) + 3600),
+      );
     } finally {
       localStorage.removeItem('cclb.timeRange');
     }
