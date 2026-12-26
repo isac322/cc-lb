@@ -690,7 +690,7 @@ describe('logs polling surfaces', () => {
 
   test('keeps visible page, count, and export in the same merged order', async () => {
     // Kind-less fixtures: lift the default messages filter.
-    routeState.search = { event_kind: 'all' };
+    routeState.search = { event_kind: 'all', since_unix_secs: 0 };
     routeState.recent = {
       data: pageFromEvents([
         {
@@ -949,7 +949,11 @@ describe('logs polling surfaces', () => {
 
   test('keeps history and live renewals in All kinds and removes them on Messages', async () => {
     routeState.renderRealTable = true;
-    routeState.search = { event_kind: 'all', status: 'errors' };
+    routeState.search = {
+      event_kind: 'all',
+      status: 'errors',
+      since_unix_secs: 0,
+    };
     const historyEvents: RecentEventsPayload['events'] = [
       {
         ts: 1_700_000_000,
@@ -1044,7 +1048,11 @@ describe('logs polling surfaces', () => {
     ).toBe('false');
     expect(requestRow('history-renewal')).not.toBeNull();
 
-    routeState.search = { event_kind: 'messages', status: 'errors' };
+    routeState.search = {
+      event_kind: 'messages',
+      status: 'errors',
+      since_unix_secs: 0,
+    };
     routeState.recent = {
       ...routeState.recent,
       data: pageFromEvents([...historyEvents]),
@@ -1177,33 +1185,48 @@ describe('logs polling surfaces', () => {
     }
   });
 
-  test('opens on All even when a shared range preference is stored', () => {
+  const checkedRange = () =>
+    within(screen.getByRole('radiogroup', { name: 'Time range' }))
+      .getAllByRole('radio')
+      .find((radio) => radio.getAttribute('aria-checked') === 'true')
+      ?.textContent;
+
+  test('opens on 7d whatever range is stored, and All drops the bound', () => {
     localStorage.setItem('cclb.timeRange', '24h');
     try {
-      routeState.search = {};
-      renderLogs();
-
-      const range = within(
-        screen.getByRole('radiogroup', { name: 'Time range' }),
-      );
-      expect(
-        range.getByRole('radio', { name: 'All' }).getAttribute('aria-checked'),
-      ).toBe('true');
-      for (const filters of [
-        ...routeState.recentCalls.map((call) => call.filters),
-        ...routeState.liveCalls,
-      ]) {
-        expect(filters.since_unix_secs).toBeUndefined();
+      const view = renderLogs();
+      const weekAgo = String(Math.floor(Date.now() / 1000) - 7 * 86_400);
+      expect(checkedRange()).toBe('7d');
+      expect(routeState.recentCalls.length).toBeGreaterThan(0);
+      for (const { filters } of routeState.recentCalls) {
+        expect(filters.since_unix_secs).toBe(weekAgo);
         expect(filters.until_unix_secs).toBeUndefined();
       }
-      expect(routeState.recentCalls.length).toBeGreaterThan(0);
+
+      routeState.recentCalls = [];
+      fireEvent.click(screen.getByRole('radio', { name: 'All' }));
+      followNavigation(view);
+      expect(checkedRange()).toBe('All');
+      expect(routeState.recentCalls.at(-1)?.filters).not.toHaveProperty(
+        'since_unix_secs',
+      );
+
+      // Back to the default, with nothing left of All in the link.
+      fireEvent.click(screen.getByRole('radio', { name: '7d' }));
+      followNavigation(view);
+      expect(checkedRange()).toBe('7d');
+      expect(routeState.search.since_unix_secs).toBeUndefined();
     } finally {
       localStorage.removeItem('cclb.timeRange');
     }
   });
 
   test('removes a live error row promptly when its partial corrects to 200', async () => {
-    routeState.search = { status: 'errors', event_kind: 'all' };
+    routeState.search = {
+      status: 'errors',
+      event_kind: 'all',
+      since_unix_secs: 0,
+    };
     const partialAt = (status: number) => ({
       eventsMap: new Map([
         [
@@ -1234,6 +1257,7 @@ describe('logs polling surfaces', () => {
   });
 
   test('keeps the histogram bars when a strip selection is committed', async () => {
+    routeState.search = { since_unix_secs: 0 };
     const nowSecs = Math.floor(Date.now() / 1000);
     vi.mocked(useEventsHistogram).mockImplementation(useRealEventsHistogram);
     vi.mocked(useOldestRequest).mockImplementation(

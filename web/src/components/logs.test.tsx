@@ -487,7 +487,10 @@ describe('LogsPage', () => {
     queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
       makeRecentPage(filters, pageParam, events),
     );
-    const { publishLiveEvent } = await renderLogs({ model: 'sonnet' });
+    const { publishLiveEvent } = await renderLogs({
+      model: 'sonnet',
+      since_unix_secs: '0',
+    });
 
     const table = screen.getByRole('table');
     await waitFor(() => expect(rowIds(table)).toEqual(['historical-sonnet']));
@@ -931,6 +934,7 @@ describe('LogsPage', () => {
     );
     const { publishLiveEvent, router } = await renderLogs({
       principal_id: 'p1',
+      since_unix_secs: '0',
       harness: 'omp',
       harness_session_id: 'logical-session',
       thread_id: 'raw-thread',
@@ -1190,7 +1194,7 @@ describe('LogsPage', () => {
 
   it('moves an arriving live row onto the first page and the displaced historical tail onto the next page', async () => {
     const { publishLiveEvent } = await renderLogs(
-      {},
+      { since_unix_secs: '0' },
       { wrapper: RowOnlyRequestEventsTable },
     );
     const table = screen.getByRole('table');
