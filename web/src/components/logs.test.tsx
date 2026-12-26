@@ -915,6 +915,39 @@ describe('LogsPage', () => {
     expect(until).toEqual([null, null, 9_000, 9_000]);
   });
 
+  it.each([
+    { oldest: 1_700_000_000_000, title: 'No requests in this time range' },
+    { oldest: null, title: 'No requests yet' },
+  ])(
+    'says "$title" on opening when the oldest request is $oldest',
+    async ({ oldest, title }) => {
+      queryMocks.fetchRecentEventsPage.mockImplementation(
+        (filters, pageParam) => makeRecentPage(filters, pageParam, []),
+      );
+      const listFetch = globalThis.fetch;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+          String(input).includes('/events/oldest')
+            ? Response.json({ ts_ms: oldest })
+            : listFetch(input, init),
+        ),
+      );
+      const { router } = await renderLogs();
+      await screen.findByText(title);
+      const searchAll = screen.queryByRole('button', {
+        name: 'Search all time',
+      });
+      expect(searchAll === null).toBe(oldest === null);
+      if (searchAll) {
+        fireEvent.click(searchAll);
+        await waitFor(() =>
+          expect(router.state.location.search.since_unix_secs).toBe(0),
+        );
+      }
+    },
+  );
+
   it('uses the visible Session and Harness filters for live and historical requests opened from older links', async () => {
     const event = {
       ...mockEvents[0],
