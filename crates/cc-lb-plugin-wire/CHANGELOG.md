@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-wire-v0.10.0...cc-lb-plugin-wire-v0.11.0) - 2026-12-26
+
+### Added
+
+- add the Muse (Meta) provider with API-key and subscription upstreams ([#1604](https://github.com/isac322/cc-lb/pull/1604))
+- *(xai)* [**breaking**] add Tier 2 tools routing, catalog overlay, Option B quota, sync images, and Filter Wire V4 ([#1476](https://github.com/isac322/cc-lb/pull/1476))
+
+### Other
+
+- Let the subscription filter control Gemini cache affinity and expose host time to Filter V4 ([#1607](https://github.com/isac322/cc-lb/pull/1607))
+
 ### Breaking
 
 - Added the exhaustive variants `ProviderFamily::Muse` (`muse`) and `WireVersion::V5`. The new `v5::FilterRequest` adds `NativeCachePricingProvider::Muse`; V3 and V4 filters receive `Unknown` for Muse. Existing wire fingerprints are unchanged, so built guests keep working.
