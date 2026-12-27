@@ -495,6 +495,97 @@ async fn gemini_lanes_reconcile_independently_for_rolling_and_resetless_idle_win
 }
 
 #[tokio::test]
+async fn poll_between_reset_and_due_warmup_keeps_the_cycle_on_record() {
+    use cc_lb_storage_api::{WarmupAttemptListFilters, WarmupSuccessReason};
+
+    let reset = now_unix_secs();
+    let next_reset = reset + SEVEN_DAYS_SECS;
+    // The provider's new window, and how the due job must record the cycle.
+    let cases = [
+        (
+            0.0,
+            WarmupAttemptOutcome::Success(WarmupSuccessReason::WindowAlreadyActive),
+        ),
+        (
+            1.0,
+            WarmupAttemptOutcome::Skipped(WarmupSkipReason::SevenDayQuotaExhausted),
+        ),
+    ];
+    for (utilization, expected) in cases {
+        let fixture = Fixture::new().await;
+        let view = cc_lb_control::DynamicViewBuilder::from_view(&fixture.dynamic_view().load())
+            .subscription_quota_routing_max_staleness_secs(1_800)
+            .build();
+        fixture.dynamic_view().store(view);
+        let clock = Arc::new(TestClock::new_at_secs(reset + 5));
+        let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
+        dispatch.clock = clock.clone();
+        let id = create_oauth_upstream(
+            &fixture,
+            UpstreamKind::AnthropicOauth,
+            GeminiOAuthProfile::GeminiCli,
+        )
+        .await;
+        let due = next_warmup_task(id, reset, WarmupLane::Primary);
+        let due_at = due.run_at_unix_secs.expect("run time");
+        fixture
+            .backend
+            .backend
+            .push_adaptive_task(due)
+            .await
+            .expect("push due task");
+        dispatch.subscription_quota_cache.upsert_observation(
+            id,
+            &sample(
+                id,
+                SubscriptionQuotaWindow::SevenDay,
+                SubscriptionQuotaSampleKind::Sample,
+                (reset + 5) * 1_000,
+                Some(utilization),
+                Some(next_reset),
+            ),
+        );
+
+        dispatch
+            .reconcile_warmup_schedules_batch(&[id], false)
+            .await
+            .expect("reconcile");
+        let pending = pending_warmup_rows(&fixture, id).await;
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].2, due_at, "the due job moved: {pending:?}");
+
+        clock.advance_secs(due_at - (reset + 5));
+        dispatch
+            .dispatch_warmup(UpstreamWarmupJob::new_for_lane(
+                id,
+                reset,
+                WarmupLane::Primary,
+            ))
+            .await
+            .expect("dispatch");
+        let attempts = fixture
+            .storage
+            .list_warmup_attempts_for_upstream(id, WarmupAttemptListFilters::default())
+            .await
+            .expect("attempts");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, expected);
+        assert_eq!(
+            attempts[0].dispatch_kind,
+            Some(WarmupDispatchKind::NotDispatched)
+        );
+        let next = next_warmup_task(id, next_reset, WarmupLane::Primary);
+        assert!(
+            pending_warmup_rows(&fixture, id)
+                .await
+                .iter()
+                .any(|row| Some(row.2) == next.run_at_unix_secs),
+            "the next cycle must be scheduled"
+        );
+    }
+}
+
+#[tokio::test]
 async fn active_window_shift_reschedules_stale_future_task_and_steady_state_is_noop() {
     let fixture = Fixture::new().await;
     let now = now_unix_secs();
