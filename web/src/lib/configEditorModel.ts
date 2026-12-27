@@ -243,12 +243,14 @@ export const CONFIG_EDITOR_SECTIONS = [
     id: 'warmup-models',
     categoryId: 'scheduling',
     label: 'Warm-up models',
-    description: 'Models used for OpenAI and Gemini OAuth warm-up requests.',
+    description:
+      'Models used for OpenAI, Gemini and Muse OAuth warm-up requests.',
     paths: [
       'warmup.openai_model',
       'warmup.gemini_model',
       'warmup.gemini_antigravity_model',
       'warmup.gemini_third_party_model',
+      'warmup.muse_model',
     ],
     advancedPaths: [],
     danger: [],
@@ -2100,6 +2102,7 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
     { name: 'Clean up finished jobs' },
   ],
   ['warmup.openai_model', { name: 'OpenAI warm-up model' }],
+  ['warmup.muse_model', { name: 'Muse Code warm-up model' }],
   ['warmup.gemini_model', { name: 'Gemini CLI warm-up model' }],
   [
     'warmup.gemini_antigravity_model',

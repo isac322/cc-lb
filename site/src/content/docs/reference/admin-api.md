@@ -60,7 +60,7 @@ Create an `xai_api_key` upstream, then install the key through the API-key write
 
 Create a `muse_api_key` upstream, then install a pay-as-you-go Meta Model API key through the API-key writer. It can serve any client. Create `muse_oauth` through the Muse device sign-in flow below or [import a credential](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import). It serves only Muse Code.
 
-Both kinds default to `https://api.meta.ai/`. Filter upstreams by `providers=muse`. Neither supports warm-up, limit resets, or workload identity federation. See the [Muse endpoint reference](/docs/reference/source/runtime-management/#muse-endpoint-reference).
+Both kinds default to `https://api.meta.ai/`. Filter upstreams by `providers=muse`. `muse_oauth` supports opt-in warm-up. Neither supports limit resets or workload identity federation. See the [Muse endpoint reference](/docs/reference/source/runtime-management/#muse-endpoint-reference).
 
 ### Upstream Vertex fields
 
@@ -153,9 +153,9 @@ The three Responses input controls accept `drop`, `reject`, or `passthrough`. Th
 
 ## Warm-up
 
-`warmup_enabled` is accepted for OAuth upstreams of kind `anthropic_oauth`, `openai_oauth`, and `gemini_oauth`. `POST /admin/v1/upstreams` and OAuth sign-in create these upstreams with warm-up enabled by default. API-key upstreams reject the field. Warm-up requires stored OAuth credentials; it does not send requests for disabled or credential-less upstreams.
+`warmup_enabled` is accepted for OAuth upstreams of kind `anthropic_oauth`, `openai_oauth`, `gemini_oauth`, and `muse_oauth`. `POST /admin/v1/upstreams` and OAuth sign-in create these upstreams with warm-up enabled by default, except `muse_oauth`, where you must turn it on. API-key upstreams reject the field. Warm-up requires stored OAuth credentials; it does not send requests for disabled or credential-less upstreams.
 
-The admin upstream detail exposes the Warm-up toggle, status, manual **Fire now** action, and history for supported OAuth upstreams. `warmup_dialect_plugin` is available for all three OAuth kinds; the plugin must export the upstream provider's shape hook.
+The admin upstream detail exposes the Warm-up toggle, status, manual **Fire now** action, and history for supported OAuth upstreams. `warmup_dialect_plugin` is available for all four of these OAuth kinds; the plugin must export the upstream provider's shape hook.
 
 Warm-up runs in lanes, one per quota group. Every supported upstream has a `primary` lane. `gemini_oauth` upstreams also have a `third_party` lane for the Claude and GPT-OSS models, which only the Antigravity profile can serve.
 

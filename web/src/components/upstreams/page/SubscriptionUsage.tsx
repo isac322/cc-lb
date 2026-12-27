@@ -160,7 +160,7 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
         ) : upstream.kind === 'muse_oauth' ? (
           <HelpIcon
             label="Muse Code subscription routing"
-            text="Meta limits this subscription to Muse Code, so cc-lb sends only Muse Code requests here and never warms it up. Add a Muse API key for other clients."
+            text="Meta limits this subscription to Muse Code, so cc-lb routes only Muse Code requests here. Add a Muse API key for other clients. Warm-up is off until you turn it on, because cc-lb then sends its own small request."
           />
         ) : undefined
       }

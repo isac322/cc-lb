@@ -382,7 +382,7 @@ Cost stays unknown when Meta does not report enough data. Examples are plain-tex
 
 Session affinity uses `x-tbh-root-session-id` first, so a Muse Code session and its child agents can stay on one upstream and reuse Meta's automatic prefix cache.
 
-Neither Muse kind supports warm-up, cache keepalive, limit resets, workspaces, organization usage reports or workload identity federation. The admin API rejects warm-up with `400 warmup_unsupported_kind`, or `400 warmup_unsupported_for_kind` for fire-now, and rejects limit resets on `muse_oauth` with `limit_reset_unsupported_kind`.
+`muse_oauth` supports opt-in [warm-up](https://github.com/isac322/cc-lb/blob/master/docs/upstream-warmup.md); `muse_api_key` does not. Neither Muse kind supports cache keepalive, limit resets, workspaces, organization usage reports or workload identity federation. For `muse_api_key`, the admin API rejects warm-up with `400 warmup_unsupported_kind`, or `400 warmup_unsupported_for_kind` for fire-now, and rejects limit resets on `muse_oauth` with `limit_reset_unsupported_kind`.
 
 See [ADR 0020](https://github.com/isac322/cc-lb/blob/master/docs/adr/0020-muse-provider.md) for the evidence, design decisions and unverified behavior.
 

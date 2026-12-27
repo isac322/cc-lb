@@ -432,8 +432,8 @@ fn window_reported_absent(
 /// `None` when the lane can be warmed. `reported_windows` comes from
 /// [`lane_reported_windows`].
 ///
-/// `quota_group_absent` applies only to `gemini_oauth`, whose quota groups can
-/// be missing from an account; Anthropic/OpenAI primary lanes stay eligible
+/// `quota_group_absent` applies only to `gemini_oauth` and `muse_oauth`, whose
+/// limits can be missing from an account; Anthropic/OpenAI lanes stay eligible
 /// even when both windows are reported absent.
 pub(crate) fn lane_ineligible_reason(
     kind: UpstreamKind,
@@ -444,7 +444,7 @@ pub(crate) fn lane_ineligible_reason(
     if !lane_supported_by_credential(kind, lane, bundle) {
         return Some(WarmupLaneIneligibleReason::ProfileUnsupported);
     }
-    if kind == UpstreamKind::GeminiOauth
+    if matches!(kind, UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth)
         && !lane.target_windows(kind).is_empty()
         && reported_windows.is_empty()
     {

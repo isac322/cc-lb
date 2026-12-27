@@ -24,8 +24,18 @@ fn exchange(usage: Value, active: bool) -> Value {
     })
 }
 
-#[tokio::test]
-async fn muse_poll_publishes_quota_and_plan_then_routes_around_exhaustion() {
+type Reply = Arc<std::sync::Mutex<(StatusCode, Value)>>;
+
+/// A stored Muse subscription and the key endpoint that answers its exchanges.
+async fn muse_subscription(
+    warmup_enabled: bool,
+) -> (
+    DispatchFixture,
+    UpstreamRecord,
+    Reply,
+    Arc<str>,
+    tokio::task::JoinHandle<()>,
+) {
     let reply = Arc::new(std::sync::Mutex::new((StatusCode::OK, Value::Null)));
     let served = reply.clone();
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
@@ -88,7 +98,7 @@ async fn muse_poll_publishes_quota_and_plan_then_routes_around_exhaustion() {
                 .expect("encrypt"),
                 never_refresh: true,
             }),
-            warmup_enabled: false,
+            warmup_enabled,
             warmup_dialect_plugin: None,
             workspace_id: None,
             api_key_access: None,
@@ -96,7 +106,60 @@ async fn muse_poll_publishes_quota_and_plan_then_routes_around_exhaustion() {
     )
     .await
     .expect("create upstream");
+    (fixture, upstream, reply, endpoint, server)
+}
 
+#[tokio::test]
+async fn muse_warmup_starts_only_a_window_that_the_exchange_then_reports() {
+    use cc_lb_control::{WarmupWindowCheck, WarmupWindowVerifier as _};
+    use cc_lb_storage_api::WarmupLane;
+
+    let (fixture, upstream, reply, endpoint, server) = muse_subscription(true).await;
+    let now = cc_lb_clock::unix_secs(fixture.dispatch.clock.now());
+    let previous_reset = i64::try_from(now).unwrap() - 60;
+    let verify = async || {
+        MUSE_TEST_KEY_ENDPOINT
+            .scope(
+                endpoint.clone(),
+                fixture.dispatch.verify_warmup_window(
+                    &upstream,
+                    WarmupLane::Primary,
+                    &[(SubscriptionQuotaWindow::MuseFiveHour, previous_reset)],
+                    i64::try_from(now).unwrap() - 30,
+                ),
+            )
+            .await
+    };
+
+    // The idle account still omits its window: the request opened nothing.
+    *reply.lock().unwrap() = (StatusCode::OK, exchange(Value::Null, true));
+    let WarmupWindowCheck::NotStarted { windows } = verify().await else {
+        panic!("an omitted window is not a started window");
+    };
+    assert_eq!(windows, [SubscriptionQuotaWindow::MuseFiveHour]);
+
+    let reset = now + 18_000 - 30;
+    let opened = json!({
+        "window": {"used_percent": 0, "window_duration_mins": 300, "resets_at": reset},
+        "weekly": {"used_percent": 40, "resets_at": now + 86_400},
+    });
+    *reply.lock().unwrap() = (StatusCode::OK, exchange(opened, true));
+    let WarmupWindowCheck::Started { observations } = verify().await else {
+        panic!("a reported window is a started window");
+    };
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].resets_at_unix_secs, Some(reset));
+
+    // A failed exchange proves neither.
+    *reply.lock().unwrap() = (StatusCode::BAD_GATEWAY, json!({}));
+    assert!(matches!(verify().await, WarmupWindowCheck::Unknown));
+    server.abort();
+}
+
+#[tokio::test]
+async fn muse_poll_publishes_quota_and_plan_then_routes_around_exhaustion() {
+    let (fixture, upstream, reply, endpoint, server) = muse_subscription(false).await;
+    let id = upstream.id;
     let poll = async || {
         MUSE_TEST_KEY_ENDPOINT
             .scope(endpoint.clone(), fixture.dispatch.poll_usage(id, None))

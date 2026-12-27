@@ -191,6 +191,66 @@ fn params<'a>(
 }
 
 #[tokio::test]
+async fn muse_sends_a_capped_response_with_the_minted_key_and_its_own_identity() {
+    let mut server = MockServer::start(
+        StatusCode::OK,
+        HeaderMap::new(),
+        "data: {\"type\":\"response.completed\"}\n\n",
+        None,
+    )
+    .await;
+    let aead = AeadService::from_master_key([9; 32]);
+    let mut record = upstream(
+        UpstreamKind::MuseOauth,
+        GeminiOAuthProfile::GeminiCli,
+        server.base_url.clone(),
+        &aead,
+    );
+    let bundle = OAuthTokenBundle::for_muse(
+        "mock-secret-access-token".to_owned(),
+        None,
+        Some("owner@example.test".to_owned()),
+        cc_lb_aead::MuseMintedKey {
+            api_key: "LLM_1_test".to_owned(),
+            minted_at_unix_secs: 1,
+            api_origin: server.base_url.origin().ascii_serialization(),
+        },
+    );
+    record.oauth_credentials = Some(
+        EncryptedOAuthTokens::encrypt(&aead, &bundle, record.id.as_bytes())
+            .expect("encrypt credentials"),
+    );
+    let mut config = Config::default();
+    config.warmup.muse_model = "custom-muse-model".to_owned();
+    let client = http_client();
+    let attempt = dispatch_provider_warmup_attempt(params(&client, &record, &aead, &config)).await;
+    let WarmupRequestAttempt::Response {
+        status,
+        observations,
+        ..
+    } = attempt
+    else {
+        panic!("expected response: {attempt:?}");
+    };
+    assert_eq!(status, StatusCode::OK);
+    assert!(observations.is_empty());
+
+    let request = server.request().await;
+    assert_eq!(request.method, Method::POST);
+    assert_eq!(request.uri.path(), "/v1/responses");
+    assert_eq!(request.headers["authorization"], "Bearer LLM_1_test");
+    assert!(
+        request.headers["user-agent"]
+            .to_str()
+            .expect("ascii")
+            .starts_with("cc-lb/")
+    );
+    assert!(!request.headers.contains_key("x-client-id"));
+    assert_eq!(request.body["model"], "custom-muse-model");
+    assert_eq!(request.body["max_output_tokens"], 16);
+}
+
+#[tokio::test]
 async fn openai_uses_codex_base_path_signer_and_drains_sse_before_parsing_quota() {
     let gate = Arc::new(Notify::new());
     let mut response_headers = HeaderMap::new();

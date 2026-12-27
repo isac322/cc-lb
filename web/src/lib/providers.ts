@@ -309,6 +309,7 @@ export const PROVIDER_CAPABILITIES: Record<
     subscriptionQuota: true,
     routingQuota: true,
     quotaHistory: true,
+    warmup: true,
   },
   muse_api_key: NONE,
   vertex_api_key: NONE,

@@ -19,9 +19,9 @@ An upstream is a named destination in the database-backed runtime view. cc-lb su
 | `xai_api_key` | Operator-supplied xAI API key; defaults to `https://api.x.ai/` | Disabled |
 | `xai_oauth` | Grok subscription device sign-in or imported token bundle; defaults to `https://cli-chat-proxy.grok.com/` | Disabled |
 | `muse_api_key` | Pay-as-you-go Meta Model API key for any client; defaults to `https://api.meta.ai/` | Disabled; unsupported |
-| `muse_oauth` | Muse Code subscription device sign-in or imported credential, for the Muse Code client only; defaults to `https://api.meta.ai/` | Disabled; unsupported |
+| `muse_oauth` | Muse Code subscription device sign-in or imported credential, for the Muse Code client only; defaults to `https://api.meta.ai/` | Disabled; opt-in |
 
-The pool can contain all supported kinds. cc-lb selects only enabled candidates compatible with the request's provider and operation that satisfy principal and routing constraints. OAuth warm-up starts eligible subscription quota windows; Vertex, xAI, and Muse do not participate in warm-up or keepalive. Vertex has no subscription quota. Express and regional Vertex API-key targets have no cached-content, model-catalog, or Live support because Google rejects API keys for those operations; regional credentials add approved cache, publisher catalog, and Live routes. See the [warm-up reference](/docs/reference/source/upstream-warmup/) for provider-specific windows and limits.
+The pool can contain all supported kinds. cc-lb selects only enabled candidates compatible with the request's provider and operation that satisfy principal and routing constraints. OAuth warm-up starts eligible subscription quota windows; Vertex and xAI do not participate in warm-up or keepalive. Muse subscriptions can opt in to warm-up but not keepalive. Vertex has no subscription quota. Express and regional Vertex API-key targets have no cached-content, model-catalog, or Live support because Google rejects API keys for those operations; regional credentials add approved cache, publisher catalog, and Live routes. See the [warm-up reference](/docs/reference/source/upstream-warmup/) for provider-specific windows and limits.
 
 ## Native route families
 
@@ -146,7 +146,7 @@ For an Anthropic, OpenAI, Gemini, xAI (`xai_oauth`), or Muse (`muse_oauth`) OAut
 
 OpenAI, Gemini, xAI, and Muse also accept token bundles via `PUT /admin/v1/upstreams/{id}/oauth-credential` with `If-Match`; see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import) for provider-specific fields. Gemini subscription sign-in requires operator-configured [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers); Vertex uses its separate `vertex_api_key` or `vertex_credential` upstreams and does not use subscription OAuth or ambient ADC.
 
-OAuth warm-up is opt-out after credentials exist for all three warm-up-eligible OAuth kinds (`anthropic_oauth`, `openai_oauth`, and `gemini_oauth`; `xai_oauth` and `muse_oauth` exclude warm-up). Operators can disable it per upstream with an ETag-protected update.
+OAuth warm-up is opt-out after credentials exist for `anthropic_oauth`, `openai_oauth`, and `gemini_oauth`. It is opt-in for `muse_oauth`, and `xai_oauth` excludes it. Operators can disable it per upstream with an ETag-protected update.
 
 The upstream list and detail header show the provider's plan name, including
 ChatGPT plans and Gemini's reported paid tier. Claude's previous Max 20x and

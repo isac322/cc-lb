@@ -155,6 +155,7 @@ pub async fn dispatch_warmup_with_dialect(
         UpstreamKind::OpenaiOauth => ProviderFamily::Openai,
         UpstreamKind::AnthropicOauth => ProviderFamily::Anthropic,
         UpstreamKind::GeminiOauth => ProviderFamily::Gemini,
+        UpstreamKind::MuseOauth => ProviderFamily::Muse,
         UpstreamKind::AnthropicApiKey
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
@@ -162,8 +163,7 @@ pub async fn dispatch_warmup_with_dialect(
         | UpstreamKind::VertexCredential
         | UpstreamKind::XaiApiKey
         | UpstreamKind::XaiOauth
-        | UpstreamKind::MuseApiKey
-        | UpstreamKind::MuseOauth => {
+        | UpstreamKind::MuseApiKey => {
             return Err(WarmupDispatchError::Shape(
                 "upstream kind does not support warmup".to_owned(),
             ));

@@ -290,11 +290,14 @@ async fn import_upstream_credential(
 fn defer_oauth_import_warmup(spec: &mut Map<String, Value>, creating: bool) -> bool {
     let setting = spec.get("warmup_enabled");
     let enable = if creating {
-        matches!(setting, None | Some(Value::Null | Value::Bool(true)))
-            && spec
-                .get("kind")
-                .and_then(|kind| UpstreamKind::deserialize(kind).ok())
-                .is_some_and(|kind| !WarmupLane::lanes_for_kind(kind).is_empty())
+        spec.get("kind")
+            .and_then(|kind| UpstreamKind::deserialize(kind).ok())
+            .is_some_and(|kind| match setting {
+                None | Some(Value::Null) => WarmupLane::enabled_by_default(kind),
+                Some(setting) => {
+                    setting.as_bool() == Some(true) && !WarmupLane::lanes_for_kind(kind).is_empty()
+                }
+            })
     } else {
         setting.and_then(Value::as_bool) == Some(true)
     };
@@ -585,6 +588,30 @@ fn run() -> Result<(), RunError> {
 mod wif_cli_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn credential_import_turns_on_muse_warmup_only_when_asked() {
+        for (kind, setting, expected) in [
+            ("muse_oauth", Value::Null, false),
+            ("muse_oauth", json!(false), false),
+            ("muse_oauth", json!(true), true),
+            ("anthropic_oauth", Value::Null, true),
+            ("anthropic_oauth", json!(false), false),
+            ("xai_oauth", json!(true), false),
+        ] {
+            let mut spec = Map::from_iter([
+                ("kind".to_owned(), json!(kind)),
+                ("warmup_enabled".to_owned(), setting.clone()),
+            ]);
+            assert_eq!(
+                defer_oauth_import_warmup(&mut spec, true),
+                expected,
+                "{kind} {setting}"
+            );
+        }
+        let mut unset = Map::from_iter([("kind".to_owned(), json!("muse_oauth"))]);
+        assert!(!defer_oauth_import_warmup(&mut unset, true));
+    }
 
     #[test]
     fn split_credential_reads_a_muse_code_auth_file_without_sending_its_api_key() {
