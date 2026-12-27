@@ -132,7 +132,7 @@ impl SchedulerDispatch {
                     expected_cycle_key,
                     WarmupSkipReason::QuotaGroupUnavailable,
                     None,
-                    Some("every target quota window is reported absent"),
+                    Some("every target quota window is reported absent or disabled"),
                 )
                 .await;
                 let recheck_at_unix_secs = now_unix_secs_i64(&*self.clock)?
@@ -385,10 +385,14 @@ impl SchedulerDispatch {
                 Ok(JobOutcome::Retry { delay: None })
             }
             WarmupAttemptOutcome::PermanentFailure(reason) => {
+                // Without a successor the watchdog seeds an immediate job on
+                // its next tick. Meta may refuse these requests for good, so a
+                // refused Muse warm-up waits a full window as well.
                 if matches!(
                     window_check.as_ref(),
                     Some(cc_lb_control::WarmupWindowCheck::NotStarted { .. })
-                ) {
+                ) || upstream.kind == cc_lb_storage_api::upstream::UpstreamKind::MuseOauth
+                {
                     let now_unix_secs = now_unix_secs_i64(&*self.clock)?;
                     let view = self.dynamic_view.load();
                     let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;

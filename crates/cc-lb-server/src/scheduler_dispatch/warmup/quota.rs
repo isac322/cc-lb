@@ -225,13 +225,15 @@ fn quota_decision_from_snapshots(
     }
 
     let target_windows = lane.target_windows(kind);
-    // Gemini and Muse report a missing limit as absent; Anthropic and OpenAI
-    // keep sending when every target is absent.
+    // Gemini and Muse report a missing limit as absent, and an inactive Muse
+    // plan disables its windows; Anthropic and OpenAI keep sending when every
+    // target is absent.
     if matches!(kind, UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth)
         && target_windows.iter().all(|window| {
             snapshots.iter().any(|snapshot| {
                 quota_snapshot_matches_window(snapshot, *window)
-                    && snapshot.state == SubscriptionQuotaDataState::Absent
+                    && (snapshot.state == SubscriptionQuotaDataState::Absent
+                        || (kind == UpstreamKind::MuseOauth && snapshot.disabled_reason.is_some()))
             })
         })
     {

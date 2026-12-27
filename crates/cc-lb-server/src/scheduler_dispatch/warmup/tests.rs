@@ -467,6 +467,15 @@ fn muse_warms_its_five_hour_window_and_stops_at_the_weekly_limit() {
         decide(&[absent(five_hour)]),
         WarmupQuotaPreflightDecision::TargetsAbsent
     );
+    // Meta no longer serves an inactive plan, so there is nothing to warm.
+    let inactive = SubscriptionQuotaCandidateSnapshot {
+        disabled_reason: Some("subscription_inactive".to_owned()),
+        ..reading(five_hour, 0.0, None)
+    };
+    assert_eq!(
+        decide(&[inactive]),
+        WarmupQuotaPreflightDecision::TargetsAbsent
+    );
     assert_eq!(
         decide(&[
             reading(five_hour, 0.0, None),
