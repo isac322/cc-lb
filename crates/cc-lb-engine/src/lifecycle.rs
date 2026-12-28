@@ -11887,6 +11887,21 @@ impl Lifecycle {
                 .downstream_headers
                 .remove(http::header::ACCEPT_ENCODING);
         }
+        // Explicitly ask upstream edges for an uncompressed SSE stream; omitting
+        // Accept-Encoding still lets an origin pick gzip per RFC 9110 §12.5.3,
+        // which buffers compressed blocks across many SSE events.
+        if requests_upstream_sse(
+            parsed_body,
+            &shaped_ctx.path,
+            shaped_ctx.query.as_deref(),
+            upstream_kind,
+            compat_response_plan.as_ref(),
+        ) {
+            shaped_ctx.downstream_headers.insert(
+                http::header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        }
         let shape_context = shaped_ctx.dialect_shape_context();
         // Codex's backend has no hangup route. Both public and Codex-alias
         // hangups go to the Realtime origin with the OAuth token of the account
@@ -16111,9 +16126,92 @@ mod gemini_http_parity_tests {
     }
 }
 
+/// Returns `true` when the outbound upstream request expects a Server-Sent
+/// Events stream, so cc-lb should explicitly send `Accept-Encoding: identity`
+/// to prevent upstream edge proxies from gzip-buffering across SSE events.
+fn requests_upstream_sse(
+    parsed_body: Option<&Value>,
+    path: &str,
+    query: Option<&str>,
+    upstream_kind: StorageUpstreamKind,
+    compat_response_plan: Option<&CompatResponsePlan>,
+) -> bool {
+    parsed_body
+        .and_then(|value| value.get("stream"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || gemini_native::requests_upstream_sse(path, query, upstream_kind)
+        || compat_response_plan.is_some_and(|plan| plan.kind.streams_upstream_sse())
+}
+
 #[cfg(test)]
 mod early_model_gate_tests {
     use super::*;
+
+    #[test]
+    fn requests_upstream_sse_detects_body_gemini_and_compat_sse_plans() {
+        let stream_false = serde_json::json!({"model": "claude-test", "stream": false});
+
+        assert!(requests_upstream_sse(
+            None,
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            None,
+            StorageUpstreamKind::GeminiApiKey,
+            None,
+        ));
+
+        for (kind, expected) in [
+            (
+                CompatResponseKind::ResponsesAggregate {
+                    echo_metadata: None,
+                },
+                true,
+            ),
+            (CompatResponseKind::Compact, true),
+            (
+                CompatResponseKind::Chat {
+                    plan: crate::openai_compat::chat::ChatPlan {
+                        n: 1,
+                        stop: Vec::new(),
+                        stream: false,
+                        include_usage: false,
+                        model: "gpt-test".to_owned(),
+                    },
+                },
+                true,
+            ),
+            (CompatResponseKind::ModelsList, false),
+            (
+                CompatResponseKind::ModelsGet {
+                    id: "gpt-test".to_owned(),
+                },
+                false,
+            ),
+            (
+                CompatResponseKind::Transcription {
+                    format: crate::openai_compat::transcription::TranscriptFormat::Json,
+                },
+                false,
+            ),
+        ] {
+            let label = format!("{kind:?}");
+            let plan = CompatResponsePlan {
+                kind,
+                truncation_emulate: false,
+            };
+            assert_eq!(
+                requests_upstream_sse(
+                    Some(&stream_false),
+                    "/backend-api/codex/responses",
+                    None,
+                    StorageUpstreamKind::OpenaiOauth,
+                    Some(&plan),
+                ),
+                expected,
+                "{label}",
+            );
+        }
+    }
 
     #[test]
     fn early_model_denial_preserves_principal_and_key_rejection_precedence() {

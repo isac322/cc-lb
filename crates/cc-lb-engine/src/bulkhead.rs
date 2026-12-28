@@ -15,7 +15,7 @@ use http_body_util::Full;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::Connect;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use metrics::Unit;
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -28,6 +28,8 @@ use crate::instrumented_connector::InstrumentedHttpsConnector;
 use crate::lifecycle::{Body, DispatchError, UpstreamDispatch};
 
 const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 static REGISTER_BULKHEAD_METRICS: Once = Once::new();
 
@@ -258,6 +260,9 @@ impl BulkheadRegistry {
         F: FnOnce() -> Arc<dyn UpstreamDispatch>,
     {
         let upstream_name = upstream_name.into();
+        if let Some(existing) = self.map.get(&upstream_name) {
+            return Arc::clone(existing.value());
+        }
         self.map
             .entry(upstream_name.clone())
             .or_insert_with(|| Bulkhead::new(upstream_name, config, dispatcher_factory()))
@@ -342,10 +347,9 @@ impl BulkheadDispatch {
     fn bulkhead_for(&self, request: &SignedRequest) -> Arc<Bulkhead> {
         let upstream_name = (self.upstream_name)(request);
         let config = self.config;
-        let dispatcher_factory = Arc::clone(&self.dispatcher_factory);
         self.registry
             .bulkhead_with_factory(upstream_name, config, || {
-                dispatcher_factory(config.max_conns_per_upstream as usize)
+                (self.dispatcher_factory)(config.max_conns_per_upstream as usize)
             })
     }
 }
@@ -411,6 +415,39 @@ pub fn make_default_dispatcher(max_idle_per_host: usize) -> Arc<dyn UpstreamDisp
     make_shared_dispatcher(resolver, None, max_idle_per_host)
 }
 
+type SharedInnerConnector =
+    InstrumentedHttpsConnector<hyper_rustls::HttpsConnector<CachingDnsConnector>>;
+
+/// Cheaply cloneable HTTPS connector sharing one DNS cache and one `rustls`
+/// client configuration so per-upstream dispatchers can isolate connection
+/// pools without rebuilding the root CA trust store per upstream.
+#[derive(Clone)]
+pub struct SharedHttpsConnector {
+    connector: SharedInnerConnector,
+}
+
+impl SharedHttpsConnector {
+    pub fn new(dns_resolver: MetricDnsResolver, connect_timeout: Option<Duration>) -> Self {
+        let caching_http = CachingDnsConnector::from_metric_resolver(dns_resolver, connect_timeout);
+        let connector = HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+            .expect("the aws-lc-rs provider supports rustls' default protocol versions")
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(caching_http);
+        let connector = InstrumentedHttpsConnector::new(connector);
+        tracing::info!("dispatcher connector built with caching DNS + instrumented HTTPS");
+        Self { connector }
+    }
+
+    pub fn build_dispatcher(&self, max_idle_per_host: usize) -> Arc<dyn UpstreamDispatch> {
+        Arc::new(HttpsHyperDispatcher {
+            client: build_client(self.connector.clone(), max_idle_per_host),
+        })
+    }
+}
+
 /// Builds a dispatcher sharing an existing DNS resolver cache and applying a
 /// bounded TCP connect timeout.
 pub fn make_shared_dispatcher(
@@ -418,27 +455,12 @@ pub fn make_shared_dispatcher(
     connect_timeout: Option<Duration>,
     max_idle_per_host: usize,
 ) -> Arc<dyn UpstreamDispatch> {
-    let caching_http = CachingDnsConnector::from_metric_resolver(dns_resolver, connect_timeout);
-    let connector = HttpsConnectorBuilder::new()
-        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
-        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(caching_http);
-    let connector = InstrumentedHttpsConnector::new(connector);
-    tracing::info!("dispatcher built with caching DNS + instrumented HTTPS connector");
-    Arc::new(HttpsHyperDispatcher {
-        client: build_client(connector, max_idle_per_host),
-    })
+    SharedHttpsConnector::new(dns_resolver, connect_timeout).build_dispatcher(max_idle_per_host)
 }
 
 #[derive(Clone)]
 struct HttpsHyperDispatcher {
-    client: Client<
-        InstrumentedHttpsConnector<hyper_rustls::HttpsConnector<CachingDnsConnector>>,
-        Full<Bytes>,
-    >,
+    client: Client<SharedInnerConnector, Full<Bytes>>,
 }
 
 #[async_trait]
@@ -448,14 +470,24 @@ impl UpstreamDispatch for HttpsHyperDispatcher {
     }
 }
 
+fn configure_client_builder(max_idle_per_host: usize) -> hyper_util::client::legacy::Builder {
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder.pool_timer(TokioTimer::new());
+    builder.timer(TokioTimer::new());
+    builder.pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT);
+    builder.pool_max_idle_per_host(max_idle_per_host);
+    builder.http2_keep_alive_interval(Some(DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL));
+    builder.http2_keep_alive_timeout(DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT);
+    builder.http2_keep_alive_while_idle(true);
+    builder.http2_adaptive_window(true);
+    builder
+}
+
 fn build_client<C>(connector: C, max_idle_per_host: usize) -> Client<C, Full<Bytes>>
 where
     C: Connect + Clone + Send + Sync + 'static,
 {
-    let mut builder = Client::builder(TokioExecutor::new());
-    builder.pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT);
-    builder.pool_max_idle_per_host(max_idle_per_host);
-    builder.build(connector)
+    configure_client_builder(max_idle_per_host).build(connector)
 }
 
 fn sanitized_url(url: &url::Url) -> String {
@@ -1055,7 +1087,7 @@ mod tests {
             }
         });
 
-        let mut builder = Client::builder(TokioExecutor::new());
+        let mut builder = configure_client_builder(1);
         builder.http2_only(true);
         let client: Client<HttpConnector, Full<Bytes>> = builder.build(HttpConnector::new());
         let base_url = Url::parse(&format!("http://{address}/"))?;
@@ -1439,6 +1471,187 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("shape-client-secret"),
             "Shape-generated CF-Access-Client-Secret must survive outbound dispatch"
+        );
+
+        server.abort();
+        let _ = server.await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn build_client_http2_idle_keepalive_discards_unresponsive_connection() -> TestResult {
+        use hyper_util::client::legacy::connect::{Connected, Connection};
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{DuplexStream, duplex};
+
+        struct DuplexH2Stream {
+            io: TokioIo<DuplexStream>,
+            on_drop: Option<Arc<tokio::sync::Notify>>,
+        }
+
+        impl Drop for DuplexH2Stream {
+            fn drop(&mut self) {
+                if let Some(notify) = self.on_drop.take() {
+                    notify.notify_waiters();
+                }
+            }
+        }
+
+        impl hyper::rt::Read for DuplexH2Stream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.io).poll_read(cx, buf)
+            }
+        }
+
+        impl hyper::rt::Write for DuplexH2Stream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.io).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.io).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.io).poll_shutdown(cx)
+            }
+        }
+
+        impl Connection for DuplexH2Stream {
+            fn connected(&self) -> Connected {
+                Connected::new().negotiated_h2()
+            }
+        }
+
+        let (conn_tx, mut conn_rx) = tokio::sync::mpsc::unbounded_channel();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let first_closed = Arc::new(tokio::sync::Notify::new());
+        let (stall_tx, mut stall_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // Keep black-holed connection handles alive so the peer sees a
+            // silent stall rather than an immediate TCP EOF.
+            let mut blackholed = Vec::new();
+            let mut active = tokio::task::JoinSet::new();
+            let mut stalled_tx = Some(stalled_tx);
+            while let Some(stream) = conn_rx.recv().await {
+                let conn_idx = accepted_server.fetch_add(1, Ordering::Relaxed);
+                let Ok(mut connection) = h2::server::handshake(stream).await else {
+                    continue;
+                };
+                if conn_idx == 0 {
+                    // Drive the connection until the client has reused it for
+                    // two responses, then stop polling so idle PING frames get
+                    // no PONG.
+                    let mut streams = tokio::task::JoinSet::new();
+                    loop {
+                        tokio::select! {
+                            _ = &mut stall_rx => break,
+                            accepted = connection.accept() => {
+                                let Some(accepted) = accepted else {
+                                    break;
+                                };
+                                streams.spawn(async move {
+                                    let _ = serve_h2_stream(accepted).await;
+                                });
+                            }
+                        }
+                    }
+                    blackholed.push(connection);
+                    if let Some(tx) = stalled_tx.take() {
+                        let _ = tx.send(());
+                    }
+                } else {
+                    active.spawn(async move {
+                        let mut streams = tokio::task::JoinSet::new();
+                        while let Some(accepted) = connection.accept().await {
+                            streams.spawn(async move {
+                                let _ = serve_h2_stream(accepted).await;
+                            });
+                        }
+                    });
+                }
+            }
+        });
+
+        let connector_first_closed = Arc::clone(&first_closed);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let connector = tower::service_fn(move |_uri: http::Uri| {
+            let is_first = opened.fetch_add(1, Ordering::Relaxed) == 0;
+            let on_drop = is_first.then(|| Arc::clone(&connector_first_closed));
+            let (client_io, server_io) = duplex(64 * 1024);
+            let res = conn_tx
+                .send(server_io)
+                .map(|()| DuplexH2Stream {
+                    io: TokioIo::new(client_io),
+                    on_drop,
+                })
+                .map_err(|_| std::io::Error::other("test server closed"));
+            std::future::ready(res)
+        });
+        let client = build_client(connector, 1);
+        let base_url = Url::parse("http://h2-keepalive.test/v1/messages")?;
+
+        for _ in 0..2 {
+            let response =
+                dispatch_with_client(&client, signed_request_for_url(base_url.clone()).await)
+                    .await?;
+            assert_eq!(response.version(), http::Version::HTTP_2);
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let body = response.into_body().collect().await?.to_bytes();
+            assert_eq!(body, Bytes::from_static(b"ok"));
+        }
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            1,
+            "negotiated HTTP/2 client must reuse one connection across requests"
+        );
+
+        // Wait until the server has actually stopped polling connection #1
+        // so idle PING frames cannot be answered. With `start_paused = true`,
+        // Tokio auto-advances virtual time straight through hyper's keep-alive
+        // interval (30s) and timeout (10s).
+        let stalled_at = tokio::time::Instant::now();
+        let closed = first_closed.notified();
+        tokio::pin!(closed);
+        let _ = stall_tx.send(());
+        let _ = stalled_rx.await;
+
+        tokio::time::timeout(DEFAULT_POOL_IDLE_TIMEOUT - Duration::from_secs(1), closed).await?;
+        let elapsed = stalled_at.elapsed();
+        assert!(
+            elapsed >= DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL + DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT
+                && elapsed < DEFAULT_POOL_IDLE_TIMEOUT,
+            "expected idle HTTP/2 keep-alive eviction around 40s (< 90s pool_idle_timeout), got {elapsed:?}"
+        );
+        // Drive hyper's spawned ClientTask so it observes `conn_eof` and drops
+        // its pool receiver before the next checkout.
+        tokio::time::advance(Duration::from_millis(1)).await;
+
+        let third = dispatch_with_client(&client, signed_request_for_url(base_url).await).await?;
+        assert_eq!(third.version(), http::Version::HTTP_2);
+        assert_eq!(third.status(), http::StatusCode::OK);
+        let _ = third.into_body().collect().await?.to_bytes();
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            2,
+            "stalled HTTP/2 connection must be discarded by idle keep-alive timeout before pool_idle_timeout"
         );
 
         server.abort();
