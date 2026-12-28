@@ -218,7 +218,7 @@ shape_origin_policy = "selected_upstream_origin"
 
 ## Proxy ingress, body, and upstream timeouts
 
-Optional startup bounds protect the proxy accept path, response-transformation buffering, and outbound TCP/WebSocket connects:
+Optional startup bounds protect the proxy accept path, response-transformation buffering, outbound TCP/WebSocket connects, and open upstream connections:
 
 ```toml
 [listener.tls]
@@ -229,6 +229,8 @@ max_buffered_response_bytes = 104857600
 
 [timeouts]
 upstream_connect_secs = 30
+upstream_keepalive_interval_secs = 30
+upstream_keepalive_timeout_secs = 20
 ```
 
 | Key | Default | Constraint | Effect |
@@ -236,6 +238,16 @@ upstream_connect_secs = 30
 | `listener.tls.handshake_timeout_secs` | `10` | `>= 1` | Bounds each incoming TLS handshake off the accept loop. |
 | `body.max_buffered_response_bytes` | `104857600` (`100 MiB`) | `>= 1` | Caps ordinary buffered response transforms so malformed huge responses fail closed with `502`. |
 | `timeouts.upstream_connect_secs` | `min(30, max(1, timeouts.upstream_total_secs))` (`30` with default `600`) | `>= 1` and `<= max(1, timeouts.upstream_total_secs)` | Bounds TCP and WebSocket connect attempts across shared HTTP and WebSocket upstreams; omitted values clamp to the effective total timeout so legacy `upstream_total_secs = 0` keeps a `1` s connect timeout. |
+| `timeouts.upstream_keepalive_interval_secs` | `30` | `0..=3600` | Sends an HTTP/2 PING when an upstream connection has received nothing for this long. `0` sends none. |
+| `timeouts.upstream_keepalive_timeout_secs` | `20` | `1..=3600` | Closes the connection, and ends every response on it, when the PING gets no answer in this time. |
+
+cc-lb needs the PING to notice a connection that a NAT gateway, firewall, or network change dropped without a signal. The two settings apply to HTTP/2 requests to providers, not to HTTP/1.1 or WebSocket connections. Change them when your network needs it:
+
+- Set the interval to `0` if a gateway in `base_url` closes connections because of PINGs.
+- Shorten the interval if your network drops connections that are quiet for less than 30 seconds.
+- Raise the timeout if large uploads break off on a slow link, where the PING waits behind the upload.
+
+Keep the sum below 90 seconds, the time cc-lb keeps an unused connection for reuse. Above that, a new request can still join a dead connection.
 
 ## Federated proxy authentication
 

@@ -802,6 +802,22 @@ describe('committed config schema', () => {
     ).toBe('Store at once');
   });
 
+  it('names the upstream connection check and shows zero as off', () => {
+    for (const path of [
+      'timeouts.upstream_keepalive_interval_secs',
+      'timeouts.upstream_keepalive_timeout_secs',
+    ]) {
+      expect(
+        expandConfigSchema(realSchema).map((leaf) => leaf.pathString),
+      ).toContain(path);
+      expect(configSettingText(path).text?.name).toBeTruthy();
+    }
+    expect(
+      configSettingText('timeouts.upstream_keepalive_interval_secs').text?.zero
+        ?.label,
+    ).toBe('Never');
+  });
+
   it('expands proxy_keys.disabled from the committed schema', () => {
     const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
     expect(paths).toEqual(expect.arrayContaining(['proxy_keys.disabled']));

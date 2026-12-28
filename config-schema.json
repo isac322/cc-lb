@@ -259,6 +259,8 @@
       "default": {
         "drain_secs": 60,
         "upstream_connect_secs": 30,
+        "upstream_keepalive_interval_secs": 30,
+        "upstream_keepalive_timeout_secs": 20,
         "upstream_total_secs": 600
       }
     },
@@ -1759,6 +1761,22 @@
           "type": "integer",
           "format": "uint64",
           "default": 30,
+          "minimum": 1
+        },
+        "upstream_keepalive_interval_secs": {
+          "description": "Seconds without data on an upstream HTTP/2 connection before cc-lb sends\na PING. Zero sends none.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 30,
+          "maximum": 3600,
+          "minimum": 0
+        },
+        "upstream_keepalive_timeout_secs": {
+          "description": "Seconds to wait for the answer to that PING before closing the connection.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 20,
+          "maximum": 3600,
           "minimum": 1
         },
         "upstream_total_secs": {

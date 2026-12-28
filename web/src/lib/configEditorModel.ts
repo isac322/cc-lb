@@ -1985,6 +1985,21 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   ['body.max_buffered_response_bytes', { name: 'Largest buffered response' }],
   ['timeouts.upstream_connect_secs', { name: 'Upstream connect timeout' }],
   [
+    'timeouts.upstream_keepalive_interval_secs',
+    {
+      name: 'Check quiet upstream connections after',
+      help: 'cc-lb closes a connection that does not answer. HTTP/2 only.',
+      zero: { label: 'Never' },
+    },
+  ],
+  [
+    'timeouts.upstream_keepalive_timeout_secs',
+    {
+      name: 'Wait for the connection check',
+      help: 'Raise it if large uploads break off on a slow network.',
+    },
+  ],
+  [
     'timeouts.upstream_total_secs',
     {
       name: 'Upstream total timeout',

@@ -6,6 +6,7 @@ use thiserror::Error;
 
 mod wasmtime;
 
+use crate::types::MAX_UPSTREAM_KEEPALIVE_SECS;
 use crate::{AdminAuthProviderConfig, Config, ConfigError, DEFAULT_SQLITE_PATH, StorageConfig};
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -306,6 +307,23 @@ fn validate_timeouts(config: &Config) -> Result<(), ValidationError> {
             format!(
                 "upstream connect timeout {}s cannot exceed effective upstream total timeout {}s",
                 config.timeouts.upstream_connect_secs, effective_total_secs
+            ),
+        ));
+    }
+    if config.timeouts.upstream_keepalive_interval_secs > MAX_UPSTREAM_KEEPALIVE_SECS {
+        return Err(ValidationError::new(
+            "timeouts.upstream_keepalive_interval_secs",
+            format!(
+                "upstream keep-alive interval must be at most {MAX_UPSTREAM_KEEPALIVE_SECS} seconds; 0 turns it off"
+            ),
+        ));
+    }
+    if !(1..=MAX_UPSTREAM_KEEPALIVE_SECS).contains(&config.timeouts.upstream_keepalive_timeout_secs)
+    {
+        return Err(ValidationError::new(
+            "timeouts.upstream_keepalive_timeout_secs",
+            format!(
+                "upstream keep-alive timeout must be between 1 and {MAX_UPSTREAM_KEEPALIVE_SECS} seconds"
             ),
         ));
     }

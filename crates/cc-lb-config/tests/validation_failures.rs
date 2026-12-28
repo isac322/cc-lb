@@ -412,6 +412,22 @@ upstream_connect_secs = 2
 }
 
 #[test]
+fn upstream_keepalive_settings_are_bounded() {
+    for (field, value) in [
+        ("upstream_keepalive_interval_secs", 3_601),
+        ("upstream_keepalive_timeout_secs", 0),
+        ("upstream_keepalive_timeout_secs", 3_601),
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!("[timeouts]\n{field} = {value}\n"));
+        let error = Config::load(&path).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("timeouts.{field}")),
+            "{value}: {error}"
+        );
+    }
+}
+
+#[test]
 fn invalid_public_proxy_url_fails_validation_and_valid_urls_pass() {
     for bad in [
         "   ",
