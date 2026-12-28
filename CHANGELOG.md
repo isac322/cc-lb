@@ -206,7 +206,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Streamed Anthropic responses now record 1-hour prompt-cache writes as 1-hour writes and price them at 2x base input. They were recorded as 5-minute writes and priced at 1.25x. Recorded cost rises for clients that use the 1-hour cache, such as Claude Code, and their requests use up key and principal cost limits faster. Non-streamed responses were not affected, and requests recorded before the upgrade are not recalculated. ([#1585](https://github.com/isac322/cc-lb/issues/1585))
+- Streamed Anthropic responses now record 1-hour prompt-cache writes as 1-hour writes and price them at the 1-hour rate, 2x base input. They were recorded and priced as 5-minute writes, normally 1.25x. At standard rates, recorded cost rises for clients that use the 1-hour cache, such as Claude Code, and their requests use up key and principal cost limits faster. Non-streamed responses were not affected, and requests recorded before the upgrade are not recalculated. ([#1585](https://github.com/isac322/cc-lb/issues/1585))
 - **Connect** no longer offers a federated sign-in when `federation.enabled = false`, and says that federation is turned off. ([#1649](https://github.com/isac322/cc-lb/issues/1649))
 - The command from **Connect** that saves a proxy key works in zsh, the default shell on macOS.
 - When older requests fail to load in the admin web, the list waits for **Retry** instead of requesting them again without end.
