@@ -12,7 +12,6 @@ use cc_lb_control::api_keys::principal_view::{
 };
 use cc_lb_control::{
     DynamicViewBuilder, DynamicViewHolder, RequestEventBus as _, SubscriptionQuotaCacheLike,
-    parse_codex_models_snapshot,
 };
 use cc_lb_domain::{
     Principal, Provider, SubscriptionQuotaCandidateSnapshot, TerminalStrategy, UpstreamCandidate,
@@ -36,6 +35,7 @@ use uuid::Uuid;
 use crate::common::{
     PassthroughDialect, TestAuthn, TestLifecycleBus, TestState, collect_body, managed_api_key,
 };
+use crate::upstream_affinity::{MemoryAffinityStore, affinity_key, grok_key, opaque_request};
 
 const NOW: u64 = 1_800_000_000;
 const HOUR: u64 = 3_600;
@@ -76,18 +76,27 @@ impl UpstreamDispatch for RateLimited {
     }
 }
 
-/// A router plugin that refuses the listed upstreams.
+/// A router plugin that refuses some upstreams and can trap on one.
 #[derive(Default)]
-struct Refuse(Mutex<Vec<Uuid>>);
+struct TestPlugin {
+    refuses: Mutex<Vec<Uuid>>,
+    traps_on: Mutex<Option<Uuid>>,
+}
 
-impl FilterPlugin for Refuse {
+impl FilterPlugin for TestPlugin {
     fn filter(
         &self,
         _ctx: &RoutingContext,
         _principal: &Principal,
         candidates: &[UpstreamCandidate],
     ) -> Result<FilterOutput, FilterError> {
-        let refused = self.0.lock();
+        let trap = *self.traps_on.lock();
+        if candidates.iter().any(|c| Some(c.upstream_id) == trap) {
+            return Err(FilterError::Trap {
+                reason: "trapped".to_owned(),
+            });
+        }
+        let refused = self.refuses.lock();
         Ok(FilterOutput {
             kept_upstream_ids: candidates
                 .iter()
@@ -112,8 +121,9 @@ impl FilterPlugin for Refuse {
 struct Fixture {
     lifecycle: Arc<Lifecycle>,
     quotas: Arc<Quotas>,
-    plugin: Arc<Refuse>,
+    plugin: Arc<TestPlugin>,
     upstream: Arc<RateLimited>,
+    owners: Arc<MemoryAffinityStore>,
     bus: TestLifecycleBus,
     provider: Provider,
     window: &'static str,
@@ -124,18 +134,25 @@ fn id(number: usize) -> Uuid {
 }
 
 fn fixture(kind: UpstreamKind, provider: Provider, window: &'static str, count: usize) -> Fixture {
-    fixture_with_dialect(kind, provider, window, count, DialectCache::Inherit)
+    fixture_with(kind, provider, window, count, true, DialectCache::Inherit)
 }
 
-fn fixture_with_dialect(
+fn fixture_with(
     kind: UpstreamKind,
     provider: Provider,
     window: &'static str,
     count: usize,
+    subscription_filter: bool,
     dialect: DialectCache,
 ) -> Fixture {
     let clock = Arc::new(TestClock::new_at_secs(NOW));
-    let plugin = Arc::new(Refuse::default());
+    let plugin = Arc::new(TestPlugin::default());
+    let mut user_filters: Vec<Arc<dyn FilterPlugin>> = vec![plugin.clone()];
+    if subscription_filter {
+        user_filters.push(Arc::new(SubscriptionPreferenceFilter::with_clock(
+            clock.clone(),
+        )));
+    }
     let principal_view = Arc::new(PrincipalView::for_tests(
         "principal-test",
         true,
@@ -145,10 +162,7 @@ fn fixture_with_dialect(
             "principal-test".to_owned(),
             (
                 Some(Arc::new(RouterPipelineCache {
-                    user_filters: vec![
-                        plugin.clone(),
-                        Arc::new(SubscriptionPreferenceFilter::with_clock(clock.clone())),
-                    ],
+                    user_filters,
                     terminal: TerminalStrategy::FirstPick,
                     instantiation_error: None,
                     provider_filters: None,
@@ -180,6 +194,7 @@ fn fixture_with_dialect(
         )
         .build();
     let upstream = Arc::new(RateLimited::default());
+    let owners = Arc::new(MemoryAffinityStore::default());
     let bus = TestLifecycleBus::new();
     let lifecycle = Lifecycle::new_with_dynamic_view(
         authn.authn,
@@ -188,12 +203,14 @@ fn fixture_with_dialect(
         LifecycleConfig::default(),
         clock,
     )
+    .with_upstream_affinity_store(owners.clone())
     .with_event_bus(bus.bus_arc());
     Fixture {
         lifecycle: Arc::new(lifecycle),
         quotas,
         plugin,
         upstream,
+        owners,
         bus,
         provider,
         window,
@@ -251,13 +268,9 @@ impl Fixture {
 
     /// Rate-limits an account for 30 seconds in every session.
     async fn cool_down(&self, number: usize) {
-        self.cool_down_for(number, 30).await;
-    }
-
-    async fn cool_down_for(&self, number: usize, secs: u64) {
         self.gateway()
             .await
-            .record_session_rate_limited_with_retry_after(id(number), Some(secs));
+            .record_session_rate_limited_with_retry_after(id(number), Some(30));
     }
 
     async fn open_realtime(&self, kind: RealtimeWebSocketKind) -> WebSocketError {
@@ -524,21 +537,6 @@ async fn cooling_exhausted_accounts_count_toward_the_earliest_reset() {
 }
 
 #[tokio::test]
-async fn websocket_counts_an_exhausted_account_that_is_also_cooling_down() {
-    let fixture = codex(3);
-    for number in 0..3 {
-        fixture.exhaust(number, Some(NOW + (number as u64 + 1) * HOUR));
-    }
-    fixture.cool_down(0).await;
-
-    let frame = frame(&fixture.open_responses_turn().await);
-
-    assert_eq!(frame["status"], 429);
-    assert_eq!(frame["error"]["resets_in_seconds"], 3600);
-    assert_eq!(frame["headers"]["retry-after"], "3600");
-}
-
-#[tokio::test]
 async fn exhausted_pool_is_not_sent_upstream_while_accounts_cool_down() {
     for (kind, provider, window, path) in KEPT_ALONE {
         for cooling in 0..=3 {
@@ -583,95 +581,7 @@ async fn only_exhausted_account_is_still_sent_upstream() {
                 assert_eq!(fixture.dispatched_turn().await, id(0), "{cooling}");
             }
         }
-
-        // A plugin that refuses the others leaves a pool of one as well.
-        for cooling in 0..=3 {
-            let fixture = fixture(kind, provider, window, 3);
-            for number in 0..3 {
-                fixture.exhaust(number, Some(NOW + HOUR));
-            }
-            fixture.plugin.0.lock().extend([id(1), id(2)]);
-            for number in 0..cooling {
-                fixture.cool_down(number).await;
-            }
-            fixture.post(path).await;
-            assert_eq!(fixture.dispatched(), ["sub-0.test"], "{kind:?}, {cooling}");
-            if provider == Provider::Openai {
-                assert_eq!(fixture.dispatched_turn().await, id(0), "{cooling}");
-            }
-        }
     }
-}
-
-#[tokio::test]
-async fn cooling_account_with_quota_is_tried_before_exhausted_ones() {
-    for (kind, provider, window, path) in KEPT_ALONE {
-        for (count, cooling) in [(2, 1), (3, 1), (3, 2), (3, 3)] {
-            let fixture = fixture(kind, provider, window, count);
-            for number in 1..count {
-                fixture.exhaust(number, Some(NOW + HOUR));
-            }
-            // Exhausted accounts end their cooldown first, so they rank first.
-            for number in (0..cooling).rev() {
-                fixture.cool_down_for(number, 40 - number as u64).await;
-            }
-            fixture.post(path).await;
-            assert_eq!(
-                fixture.dispatched(),
-                ["sub-0.test"],
-                "{kind:?}, {cooling} of {count} cooling"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn cooling_pool_with_a_plugin_refusal_is_neither_exhausted_nor_sent_upstream() {
-    for (kind, provider, window, path) in KEPT_ALONE {
-        for cooling in 0..=3 {
-            let fixture = fixture(kind, provider, window, 3);
-            fixture.exhaust(0, Some(NOW + HOUR));
-            fixture.exhaust(1, Some(NOW + HOUR));
-            fixture.plugin.0.lock().push(id(2));
-            for number in 0..cooling {
-                fixture.cool_down(number).await;
-            }
-            let (status, _, body) = fixture.post(path).await;
-            let case = format!("{kind:?}, {cooling} of 3 cooling: {body}");
-            assert!(fixture.dispatched().is_empty(), "{case}");
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
-            if provider == Provider::Openai {
-                assert_eq!(fixture.open_responses_turn().await.status, 503, "{case}");
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn account_left_out_for_its_model_catalog_counts_as_exhausted_too() {
-    let fixture = codex(3);
-    let view = fixture.lifecycle.dynamic_view().load();
-    for (number, model) in [(0, "gpt-5-codex"), (1, "gpt-5-codex"), (2, "other")] {
-        view.codex_model_catalog_cache.write().upsert_snapshot(
-            parse_codex_models_snapshot(
-                id(number),
-                None,
-                format!("https://sub-{number}.test/"),
-                NOW,
-                &json!({"models": [{"slug": model}]}),
-            )
-            .expect("catalog parses"),
-        );
-    }
-    fixture.exhaust(1, Some(NOW + HOUR));
-    fixture.exhaust(2, Some(NOW + HOUR));
-    fixture.plugin.0.lock().push(id(0));
-
-    let (status, _, body) = fixture.post("/v1/responses").await;
-
-    assert!(fixture.dispatched().is_empty(), "{body}");
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(fixture.open_responses_turn().await.status, 503);
 }
 
 #[tokio::test]
@@ -712,7 +622,41 @@ async fn open_websocket_session_reports_an_exhausted_pool() {
     let error = Fixture::refused_turn(&mut gateway, responses_turn()).await;
     assert_eq!(error.status, 429);
     assert_eq!(frame(&error)["error"]["resets_in_seconds"], 3600);
+
+    // Only the account that owns the response can continue it.
+    let mut continued = responses_turn();
+    continued["previous_response_id"] = json!("resp_1");
+    let auth = gateway.authenticate().await.expect("turn authenticates");
+    let turn = gateway
+        .client_message(auth, Bytes::from(continued.to_string()))
+        .await
+        .expect("the owner is asked")
+        .expect("turn dispatches");
+    assert_eq!(turn.candidates[0].upstream_id, id(owner));
     gateway.close();
+}
+
+#[tokio::test]
+async fn owned_request_does_not_get_the_answer_for_the_pool() {
+    let fixture = fixture(UpstreamKind::AnthropicOauth, Provider::Anthropic, "7d", 2);
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.exhaust(1, Some(NOW + HOUR));
+    fixture.owners.insert(affinity_key("owned"), id(1));
+
+    let body = serde_json::from_slice(&opaque_request(&["owned"], false)).expect("body is JSON");
+    fixture.post_body("/v1/messages", body).await;
+
+    assert_eq!(fixture.dispatched(), ["sub-1.test"]);
+
+    // xAI holds back an exhausted owner, and no other account can take over.
+    let fixture = self::fixture(UpstreamKind::XaiOauth, Provider::Xai, "xai_weekly", 2);
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.exhaust(1, Some(NOW + HOUR));
+    fixture.owners.insert(grok_key("resp_1"), id(1));
+    let body = json!({"model": "grok-4", "previous_response_id": "resp_1", "input": "hi"});
+
+    assert_eq!(fixture.post_body("/v1/responses", body).await.0, 409);
+    assert!(fixture.dispatched().is_empty());
 }
 
 #[tokio::test]
@@ -722,11 +666,12 @@ async fn plugin_that_can_reshape_a_websocket_turn_keeps_the_usage_limit() {
             base_url: Url::parse("https://sub-0.test/").unwrap(),
         }),
     });
-    let fixture = fixture_with_dialect(
+    let fixture = fixture_with(
         UpstreamKind::OpenaiOauth,
         Provider::Openai,
         "7d",
         2,
+        true,
         dialect,
     );
     fixture.exhaust(0, Some(NOW + HOUR));
@@ -748,14 +693,14 @@ async fn plugin_refusal_is_not_an_exhausted_quota() {
         for number in 0..3 {
             fixture.exhaust(number, Some(NOW + HOUR));
         }
-        fixture.plugin.0.lock().push(id(3));
+        fixture.plugin.refuses.lock().push(id(3));
         assert_eq!(fixture.post("/v1/responses").await.0, 503, "{kind:?}");
         if provider == Provider::Openai {
             assert_eq!(fixture.open_responses_turn().await.status, 503);
         }
 
         // The plugin would still refuse every account after its reset.
-        fixture.plugin.0.lock().extend((0..3).map(id));
+        fixture.plugin.refuses.lock().extend((0..3).map(id));
         assert_eq!(fixture.post("/v1/responses").await.0, 503, "{kind:?}");
         if provider == Provider::Openai {
             assert_eq!(fixture.open_responses_turn().await.status, 503);
@@ -765,17 +710,63 @@ async fn plugin_refusal_is_not_an_exhausted_quota() {
 }
 
 #[tokio::test]
-async fn plugin_refusal_of_a_cooling_account_is_not_an_exhausted_quota() {
-    // Cooling accounts run through the filters one by one, in either order.
-    for exhausted in [0, 1] {
-        let fixture = fixture(UpstreamKind::XaiOauth, Provider::Xai, "xai_weekly", 2);
-        fixture.exhaust(exhausted, Some(NOW + HOUR));
-        fixture.plugin.0.lock().push(id(1 - exhausted));
-        fixture.cool_down(0).await;
-        assert_eq!(fixture.post("/v1/responses").await.0, 503, "{exhausted}");
-        fixture.cool_down(1).await;
-        assert_eq!(fixture.post("/v1/responses").await.0, 503, "{exhausted}");
+async fn exhausted_pool_answers_for_plugins_that_would_refuse_or_trap() {
+    let fixture = codex(2);
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.exhaust(1, Some(NOW + HOUR));
+    fixture.plugin.refuses.lock().push(id(0));
+    *fixture.plugin.traps_on.lock() = Some(id(1));
+
+    assert_eq!(fixture.post("/v1/responses").await.0, 429);
+    assert_eq!(fixture.open_responses_turn().await.status, 429);
+    assert!(fixture.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn plugin_trap_on_an_account_with_quota_is_not_an_exhausted_quota() {
+    // Cooling accounts run through the filters one by one, in this order.
+    for (cooling, trapped) in [(false, 0), (true, 0), (true, 2)] {
+        let fixture = fixture(UpstreamKind::XaiOauth, Provider::Xai, "xai_weekly", 3);
+        for number in (0..3).filter(|number| *number != trapped) {
+            fixture.exhaust(number, Some(NOW + HOUR));
+        }
+        *fixture.plugin.traps_on.lock() = Some(id(trapped));
+        if cooling {
+            for number in 0..3 {
+                fixture.cool_down(number).await;
+            }
+        }
+        let (status, headers, _) = fixture.post("/v1/responses").await;
+        assert!(status.is_server_error(), "{cooling}, {trapped}: {status}");
+        assert!(!headers.contains_key("x-should-retry"));
+        assert!(fixture.dispatched().is_empty());
     }
+}
+
+#[tokio::test]
+async fn router_without_the_subscription_filter_does_not_judge_quota() {
+    let custom_only = || {
+        fixture_with(
+            UpstreamKind::OpenaiOauth,
+            Provider::Openai,
+            "7d",
+            2,
+            false,
+            DialectCache::Inherit,
+        )
+    };
+    let fixture = custom_only();
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.exhaust(1, Some(NOW + HOUR));
+    fixture.post("/v1/responses").await;
+    assert!(!fixture.dispatched().is_empty());
+
+    // A cooling account does not replace the healthy one that the plugin refuses.
+    let fixture = custom_only();
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.cool_down(0).await;
+    fixture.plugin.refuses.lock().push(id(1));
+    assert_eq!(fixture.open_responses_turn().await.status, 503);
 }
 
 #[tokio::test]

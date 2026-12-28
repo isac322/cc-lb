@@ -518,17 +518,22 @@ fn exhausted_pool_recovers_with_its_first_account_and_an_account_with_its_last_w
             vec![unknown.clone(), three_days.clone()],
             Some(3 * DAY),
         ),
-        ("one of two resets unknown", vec![partly_unknown], None),
-        ("no known reset", vec![unknown], None),
+        (
+            "one of two resets unknown",
+            vec![partly_unknown.clone(), partly_unknown],
+            None,
+        ),
+        ("no known reset", vec![unknown.clone(), unknown], None),
         ("a due reset hides later ones", vec![three_days, due], None),
         (
             "a later window outlasts a due one",
-            vec![five_hour_due],
+            vec![five_hour_due.clone(), five_hour_due],
             Some(5 * DAY),
         ),
     ] {
-        let pool = exhausted_subscription_pool(MODEL_AGNOSTIC, &pool, T0_MILLIS)
-            .unwrap_or_else(|| panic!("{label}: the pool is exhausted"));
+        let pool =
+            exhausted_subscription_pool(&http::Method::POST, MODEL_AGNOSTIC, &pool, T0_MILLIS)
+                .unwrap_or_else(|| panic!("{label}: the pool is exhausted"));
         assert_eq!(pool.reset_after_secs, expected, "{label}");
     }
 }
@@ -547,11 +552,12 @@ fn only_used_up_quota_makes_a_pool_exhausted() {
     );
     let usable = healthy_oauth_candidate("usable", 3);
     let is_exhausted = |pool: &[UpstreamCandidate]| {
-        exhausted_subscription_pool(MODEL_AGNOSTIC, pool, T0_MILLIS).is_some()
+        exhausted_subscription_pool(&http::Method::POST, MODEL_AGNOSTIC, pool, T0_MILLIS).is_some()
     };
 
     assert!(is_exhausted(&[disabled.clone(), exhausted.clone()]));
-    assert!(!is_exhausted(&[disabled]));
+    assert!(!is_exhausted(&[disabled.clone(), disabled]));
+    assert!(!is_exhausted(std::slice::from_ref(&exhausted)));
     assert!(!is_exhausted(&[exhausted, usable]));
     assert!(!is_exhausted(&[]));
 }

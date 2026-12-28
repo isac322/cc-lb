@@ -91,53 +91,9 @@ pub(super) struct FilterPipelineResult {
     pub(super) stages: Vec<StageDecision>,
     pub(super) internal_errors: Vec<InternalError>,
     pub(super) failure: Option<FilterPipelineFailure>,
-    /// Accounts the subscription filter dropped when it left none.
-    pub(super) out_of_quota: Vec<UpstreamCandidate>,
-    /// Whether another filter refused a candidate.
-    pub(super) refused: bool,
 }
 
 impl FilterPipelineResult {
-    /// Whether the subscription filter kept an account without quota because it
-    /// saw no other. This is right only while no other account could serve.
-    pub(super) fn keeps_exhausted_account(
-        &self,
-        filters: &[Arc<dyn FilterPlugin>],
-        ctx: &RequestContext,
-        now_unix_millis: u64,
-    ) -> bool {
-        matches!(
-            self.candidates.as_slice(),
-            [only] if subscription_hard_blocked(&ctx.canonical_model_id, only, now_unix_millis)
-        ) && filters
-            .iter()
-            .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
-    }
-
-    /// Whether candidates left out of this run should be considered too.
-    pub(super) fn needs_wider_pool(
-        &self,
-        filters: &[Arc<dyn FilterPlugin>],
-        ctx: &RequestContext,
-        now_unix_millis: u64,
-    ) -> bool {
-        self.failure.is_none()
-            && (self.candidates.is_empty()
-                || self.keeps_exhausted_account(filters, ctx, now_unix_millis))
-    }
-
-    /// The pool, when lack of quota alone explains that no candidate is left.
-    pub(super) fn exhausted_pool(
-        &self,
-        ctx: &RequestContext,
-        now_unix_millis: u64,
-    ) -> Option<ExhaustedSubscriptionPool> {
-        if self.refused {
-            return None;
-        }
-        exhausted_subscription_pool(&ctx.canonical_model_id, &self.out_of_quota, now_unix_millis)
-    }
-
     pub(super) fn routing_trace(&self, terminal_decision: TerminalDecision) -> RoutingTrace {
         RoutingTrace {
             stages: self.stages.clone(),
@@ -167,6 +123,23 @@ pub(crate) fn resolved_candidate_urgency(
     })
 }
 
+/// The pool, when subscription quota is routed on and no account in it has any
+/// left. Decided on every account that could serve the request, before cooldowns
+/// and filters narrow them.
+pub(super) fn exhausted_pool(
+    filters: &[Arc<dyn FilterPlugin>],
+    method: &Method,
+    canonical_model: &str,
+    candidates: &[UpstreamCandidate],
+    now_unix_millis: u64,
+) -> Option<ExhaustedSubscriptionPool> {
+    filters
+        .iter()
+        .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+        .then(|| exhausted_subscription_pool(method, canonical_model, candidates, now_unix_millis))
+        .flatten()
+}
+
 pub(super) fn execute_filter_pipeline(
     filters: &[Arc<dyn FilterPlugin>],
     now_unix_millis: u64,
@@ -179,8 +152,6 @@ pub(super) fn execute_filter_pipeline(
     let mut stages = Vec::with_capacity(filters.len());
     let mut internal_errors = Vec::new();
     let mut failure: Option<FilterPipelineFailure> = None;
-    let mut out_of_quota = Vec::new();
-    let mut refused = false;
 
     for filter in filters {
         let stage_name = filter.plugin_name().to_owned();
@@ -229,11 +200,6 @@ pub(super) fn execute_filter_pipeline(
                     duration_us: duration_to_us(stage_elapsed),
                     subscription_preference: output.subscription_preference.clone(),
                 });
-                if filter.plugin_id() != BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
-                    refused |= output.kept_upstream_ids.len() < current.len();
-                } else if output.kept_upstream_ids.is_empty() {
-                    out_of_quota = std::mem::take(&mut current);
-                }
                 current = keep_filter_candidates(&current, &output.kept_upstream_ids);
             }
             Err(error @ FilterError::PoolSaturated { .. }) => {
@@ -294,8 +260,6 @@ pub(super) fn execute_filter_pipeline(
         stages,
         internal_errors,
         failure,
-        out_of_quota,
-        refused,
     }
 }
 

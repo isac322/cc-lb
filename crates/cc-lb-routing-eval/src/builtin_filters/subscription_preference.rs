@@ -402,10 +402,7 @@ fn evaluate(
             subscription_preference: None,
         }
     } else if let [only] = candidates
-        && only.kind != UpstreamKind::XaiOauth
-        // An exhausted Muse subscription serves no new generation before its
-        // reset. Resource reads and deletes still reach the account that owns them.
-        && (only.kind != UpstreamKind::MuseOauth || ctx.method != http::Method::POST)
+        && kept_without_quota(only, &ctx.method)
     {
         // A set already reduced to one upstream (e.g. by hard upstream affinity) has no other
         // account to prefer; dropping it would only turn a pinned request into a local failure.
@@ -423,6 +420,14 @@ fn evaluate(
             subscription_preference: None,
         }
     }
+}
+
+/// Whether the filter keeps this subscription without quota if it is the only one.
+fn kept_without_quota(only: &UpstreamCandidate, method: &http::Method) -> bool {
+    only.kind != UpstreamKind::XaiOauth
+        // An exhausted Muse subscription serves no new generation before its
+        // reset. Resource reads and deletes still reach the account that owns them.
+        && (only.kind != UpstreamKind::MuseOauth || method != http::Method::POST)
 }
 
 const BASE_WINDOWS: [&str; 2] = [WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY];
@@ -504,8 +509,10 @@ pub struct ExhaustedSubscriptionPool {
 
 /// Reports whether quota is what keeps `candidates` from serving: every one is
 /// hard-blocked, and at least one gets its quota back at a reset. A disabled
-/// subscription never does, so it does not count as exhausted.
+/// subscription never does, so it does not count as exhausted. Neither does a
+/// single account that the filter keeps.
 pub fn exhausted_subscription_pool(
+    method: &http::Method,
     canonical_model: &str,
     candidates: &[UpstreamCandidate],
     now_unix_millis: u64,
@@ -513,6 +520,11 @@ pub fn exhausted_subscription_pool(
     if !candidates
         .iter()
         .all(|candidate| subscription_hard_blocked(canonical_model, candidate, now_unix_millis))
+    {
+        return None;
+    }
+    if let [only] = candidates
+        && kept_without_quota(only, method)
     {
         return None;
     }

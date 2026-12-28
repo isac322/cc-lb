@@ -58,7 +58,7 @@ pub(crate) use self::limits::{INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES
 use self::routing::{
     FailoverReason, FailoverRouter, FilterPipelineFailure, FilterPipelineResult, RoutedUpstream,
     announce_attempt, default_base_url, emit_route_completed, execute_filter_pipeline,
-    filter_codex_models_catalog, route_for_record, route_info_for_routed,
+    exhausted_pool, filter_codex_models_catalog, route_for_record, route_info_for_routed,
     storage_upstream_kind_label, terminal_candidates, upstream_for_record,
     upstream_kind_for_candidate,
 };
@@ -3534,9 +3534,6 @@ impl Lifecycle {
             now_unix_secs,
         );
         let is_prewarm = is_openai && is_openai_prewarm_request(body);
-        let is_exhausted = |candidate: &UpstreamCandidate| {
-            subscription_hard_blocked(canonical_model.as_str(), candidate, now_unix_millis)
-        };
         let is_candidate_blocked = |candidate: &UpstreamCandidate| {
             session_rate_limited_upstreams.contains(&candidate.upstream_id)
                 || if is_prewarm {
@@ -4031,8 +4028,6 @@ impl Lifecycle {
                     internal_errors: probe_errors,
                     failure: None,
                     stages: Vec::new(),
-                    out_of_quota: Vec::new(),
-                    refused: false,
                 });
             }
         }
@@ -4040,10 +4035,35 @@ impl Lifecycle {
             .as_ref()
             .map(|(stripped, _)| Arc::clone(stripped));
         let active_body: &Value = active_body_arc.as_deref().unwrap_or(body);
+        // A shape plugin may still rewrite what a subscription refuses.
+        if precomputed_ws_result.is_none()
+            && affinity.is_none()
+            && !has_connection_owner
+            && let Some(pool) = exhausted_pool(
+                filters,
+                &ctx.method,
+                &ctx.canonical_model_id,
+                &candidates,
+                now_unix_millis,
+            )
+            && (!is_openai
+                || codex_backend
+                || candidates
+                    .iter()
+                    .any(|candidate| cached.resolved_dialect(candidate.upstream_id).is_some())
+                || self
+                    .normalize_oauth_websocket_frame(cached, ingress.frame, Cow::Borrowed(body))
+                    .is_ok())
+        {
+            return Err(WebSocketError::subscription_pool_exhausted(
+                capability.provider(),
+                pool,
+                now_unix_secs,
+            ));
+        }
         // Unchained session hints exist to keep an OAuth WS connection warm,
         // not as hard state affinity; yield onto a healthy replacement when
         // the hinted upstream is unavailable, rate-limited, or quota-exhausted.
-        let mut set_aside = Vec::new();
         if precomputed_ws_result.is_none()
             && affinity.is_none()
             && let WebSocketTurnOwner::SessionHint(hint_id) = owner
@@ -4060,19 +4080,10 @@ impl Lifecycle {
             });
             if hint_blocked && has_healthy_replacement {
                 target = None;
-                set_aside.extend(candidates.extract_if(.., |candidate| {
-                    candidate.upstream_id == hint_id
-                        || session_rate_limited_upstreams.contains(&candidate.upstream_id)
-                }));
-            } else if hint_blocked && has_sub_pref {
-                // Without quota on several accounts, the pool answers for them all.
-                let mut exhausted = candidates
-                    .iter()
-                    .filter(|candidate| is_exhausted(candidate))
-                    .map(|candidate| candidate.upstream_id);
-                if exhausted.clone().any(|id| id == hint_id) && exhausted.any(|id| id != hint_id) {
-                    target = None;
-                }
+                candidates.retain(|candidate| {
+                    candidate.upstream_id != hint_id
+                        && !session_rate_limited_upstreams.contains(&candidate.upstream_id)
+                });
             }
         }
         if precomputed_ws_result.is_none()
@@ -4087,9 +4098,9 @@ impl Lifecycle {
                     && !is_candidate_blocked(candidate)
             });
             if has_non_rate_limited {
-                set_aside.extend(candidates.extract_if(.., |candidate| {
-                    session_rate_limited_upstreams.contains(&candidate.upstream_id)
-                        || if is_prewarm {
+                candidates.retain(|candidate| {
+                    !session_rate_limited_upstreams.contains(&candidate.upstream_id)
+                        && !if is_prewarm {
                             self.is_upstream_not_healthy_or_rate_limited(
                                 candidate.upstream_id,
                                 now_unix_secs,
@@ -4102,15 +4113,16 @@ impl Lifecycle {
                                 now_unix_millis,
                             )
                         }
-                }));
+                });
             } else if !self.availability.is_fast_all_healthy() {
-                let partitioned = self.availability.partition_candidates_with_probe_policy(
-                    candidates,
-                    |c| c.upstream_id,
-                    !is_prewarm,
-                );
-                candidates = partitioned.selected;
-                set_aside.extend(partitioned.degraded);
+                candidates = self
+                    .availability
+                    .partition_candidates_with_probe_policy(
+                        candidates,
+                        |c| c.upstream_id,
+                        !is_prewarm,
+                    )
+                    .selected;
             }
         }
         let unestablished_fallback_pool =
@@ -4278,25 +4290,11 @@ impl Lifecycle {
         } else {
             execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates)
         };
-        if let Some(full_pool) = ws_soft_prefer_fallback
-            && result.needs_wider_pool(filters, &ctx, now_unix_millis)
+        if result.failure.is_none()
+            && result.candidates.is_empty()
+            && let Some(full_pool) = ws_soft_prefer_fallback
         {
             result = execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, full_pool);
-        }
-        let mut has_cooling_peer = false;
-        if !set_aside.is_empty() && result.needs_wider_pool(filters, &ctx, now_unix_millis) {
-            // Accounts that only cool down are not tried here; the client retries.
-            let (exhausted, cooling): (Vec<_>, Vec<_>) =
-                set_aside.into_iter().partition(is_exhausted);
-            has_cooling_peer = !cooling.is_empty();
-            result = run_panic_filter_pipeline(
-                filters,
-                now_unix_millis,
-                &ctx,
-                &principal,
-                exhausted,
-                Some(result),
-            );
         }
         if let Some(ref failure) = result.failure {
             return Err(websocket_filter_error(failure));
@@ -4386,28 +4384,6 @@ impl Lifecycle {
             }
         }
         if result.candidates.is_empty() {
-            if target.is_none()
-                && !has_cooling_peer
-                && let Some(pool) = result.exhausted_pool(&ctx, now_unix_millis)
-            {
-                // A shape plugin may still rewrite what a subscription refuses.
-                let accepted = !is_openai
-                    || codex_backend
-                    || result
-                        .out_of_quota
-                        .iter()
-                        .any(|account| cached.resolved_dialect(account.upstream_id).is_some())
-                    || self
-                        .normalize_oauth_websocket_frame(cached, ingress.frame, Cow::Borrowed(body))
-                        .is_ok();
-                if accepted {
-                    return Err(WebSocketError::subscription_pool_exhausted(
-                        capability.provider(),
-                        pool,
-                        now_unix_secs,
-                    ));
-                }
-            }
             return Err(WebSocketError::new(
                 if target.is_some() { 409 } else { 503 },
                 if target.is_some() {
@@ -6075,18 +6051,6 @@ impl Lifecycle {
             &mut candidates,
             now_unix_secs,
         );
-        // Only accounts that could take this request can be out of quota for it.
-        let mut exhausted_muse_pool = None;
-        if request_kind.provider() == Provider::Muse
-            && request_affinity.is_none()
-            && ctx.method == Method::POST
-        {
-            exhausted_muse_pool = crate::muse::retain_quota_available(
-                &mut candidates,
-                &ctx.canonical_model_id,
-                now_unix_millis,
-            );
-        }
         let grok_owner_id = request_affinity
             .as_ref()
             .filter(|affinity| {
@@ -6443,8 +6407,6 @@ impl Lifecycle {
                         internal_errors: probe_errors,
                         failure: None,
                         stages: Vec::new(),
-                        out_of_quota: Vec::new(),
-                        refused: false,
                     };
                     return Ok(self.filter_pipeline_failure_response(
                         request_capability,
@@ -6465,8 +6427,6 @@ impl Lifecycle {
                     internal_errors: probe_errors,
                     failure: None,
                     stages: Vec::new(),
-                    out_of_quota: Vec::new(),
-                    refused: false,
                 });
             }
         }
@@ -6854,6 +6814,52 @@ impl Lifecycle {
         {
             candidates.retain(|candidate| candidate.upstream_id == cursor.upstream_id);
         }
+        if precomputed_pipeline_result.is_none()
+            && request_affinity.is_none()
+            && let Some(pool) = exhausted_pool(
+                filters,
+                &ctx.method,
+                &ctx.canonical_model_id,
+                &candidates,
+                now_unix_millis,
+            )
+            && (ctx.codex_backend
+                || request_capability.provider() != Provider::Openai
+                || self
+                    .prepare_for_chatgpt_subscription(
+                        auth,
+                        &ctx,
+                        body_view.value(),
+                        request_capability,
+                    )
+                    .await
+                    .is_ok())
+        {
+            route_span.record("cc_lb.route.outcome", "error");
+            route_span.record("otel.status_code", "ERROR");
+            route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
+            self.emit_routing_failure_event(
+                observer.as_ref(),
+                StatusCode::TOO_MANY_REQUESTS,
+                &subscription_pool_exhausted_message(pool.reset_after_secs),
+                None,
+            );
+            return Ok(subscription_pool_exhausted_response(
+                request_capability,
+                pool,
+                now_unix_secs,
+            ));
+        }
+        if request_kind.provider() == Provider::Muse
+            && request_affinity.is_none()
+            && ctx.method == Method::POST
+        {
+            crate::muse::retain_quota_available(
+                &mut candidates,
+                &ctx.canonical_model_id,
+                now_unix_millis,
+            );
+        }
         let counts_for_health_recovery = request_capability.counts_for_health_recovery()
             && !(request_capability == ProviderCapability::OpenaiResponses
                 && body_view.value().is_some_and(is_openai_prewarm_request));
@@ -6964,29 +6970,25 @@ impl Lifecycle {
                     soft_prefer_fallback.get_or_insert(pre_narrow);
                 }
             }
-            let run = |panic_mode: bool, pool: Vec<UpstreamCandidate>| {
-                if panic_mode {
-                    run_panic_filter_pipeline(
-                        filters,
-                        now_unix_millis,
-                        &ctx,
-                        &principal,
-                        pool,
-                        None,
-                    )
-                } else {
-                    execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, pool)
-                }
+            let mut result = if http_in_panic_mode {
+                run_panic_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates)
+            } else {
+                execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates)
             };
-            let mut result = run(http_in_panic_mode, candidates);
-            if let Some(full_pool) = soft_prefer_fallback
-                && result.needs_wider_pool(filters, &ctx, now_unix_millis)
+            if result.failure.is_none()
+                && result.candidates.is_empty()
+                && let Some(full_pool) = soft_prefer_fallback
             {
-                result = run(http_in_panic_mode, full_pool);
+                result = if http_in_panic_mode {
+                    run_panic_filter_pipeline(filters, now_unix_millis, &ctx, &principal, full_pool)
+                } else {
+                    execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, full_pool)
+                };
             }
             if !http_in_panic_mode
                 && !degraded_fallback.is_empty()
-                && result.needs_wider_pool(filters, &ctx, now_unix_millis)
+                && result.failure.is_none()
+                && result.candidates.is_empty()
             {
                 let panic_part = self.availability.partition_candidates_with_cooldowns(
                     degraded_fallback,
@@ -6994,19 +6996,14 @@ impl Lifecycle {
                     counts_for_health_recovery,
                     model_cooldown_ms,
                 );
-                let mut ranked = panic_part.selected;
-                ranked.extend(panic_part.degraded);
-                let healthy = result.candidates.first().map(|only| only.upstream_id);
+                http_in_panic_mode = panic_part.panic_mode;
                 result = run_panic_filter_pipeline(
                     filters,
                     now_unix_millis,
                     &ctx,
                     &principal,
-                    ranked,
-                    Some(result),
+                    panic_part.selected,
                 );
-                http_in_panic_mode = panic_part.panic_mode
-                    && result.candidates.first().map(|only| only.upstream_id) != healthy;
             }
             if let Some(failure) = result.failure.take() {
                 return Ok(self.filter_pipeline_failure_response(
@@ -7252,33 +7249,12 @@ impl Lifecycle {
             route_span.record("cc_lb.route.outcome", "error");
             route_span.record("otel.status_code", "ERROR");
             route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
-            let routing_trace = Some(pipeline_result.routing_trace(terminal_decision.clone()));
-            let exhausted_pool = exhausted_muse_pool.or_else(|| {
-                pipeline_result
-                    .exhausted_pool(&ctx, now_unix_millis)
-                    .filter(|_| {
-                        self.subscription_accepts(auth, &ctx, body_view.value(), request_capability)
-                    })
-            });
-            if let Some(pool) = exhausted_pool {
-                self.emit_routing_failure_event(
-                    observer.as_ref(),
-                    StatusCode::TOO_MANY_REQUESTS,
-                    &subscription_pool_exhausted_message(pool.reset_after_secs),
-                    routing_trace,
-                );
-                return Ok(subscription_pool_exhausted_response(
-                    request_capability,
-                    pool,
-                    now_unix_secs,
-                ));
-            }
             let message = "no upstream candidates remain after routing filters";
             self.emit_routing_failure_event(
                 observer.as_ref(),
                 StatusCode::SERVICE_UNAVAILABLE,
                 message,
-                routing_trace,
+                Some(pipeline_result.routing_trace(terminal_decision.clone())),
             );
             let response = provider_error_response(
                 request_capability,
@@ -11701,31 +11677,6 @@ impl Lifecycle {
         .await
     }
 
-    /// Whether a subscription with quota left would take this request.
-    fn subscription_accepts(
-        &self,
-        authenticated: &crate::Authenticated,
-        ctx: &RequestContext,
-        parsed_body: Option<&Value>,
-        capability: ProviderCapability,
-    ) -> bool {
-        if ctx.codex_backend || capability.provider() != Provider::Openai {
-            return true;
-        }
-        let prepared = std::pin::pin!(self.prepare_for_chatgpt_subscription(
-            authenticated,
-            ctx,
-            parsed_body,
-            capability
-        ));
-        // The body is already in memory, so one poll completes the preparation.
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        !matches!(
-            std::future::Future::poll(prepared, &mut context),
-            std::task::Poll::Ready(Err(_))
-        )
-    }
-
     fn emit_routing_failure_event(
         &self,
         observer: Option<&LifecycleContext>,
@@ -15715,46 +15666,25 @@ fn finish_stream_success(
 
 /// Evaluates router filters individually in Panic Mode least-degraded order so
 /// narrowing filters (such as subscription preference) preserve the least-degraded winner.
-///
-/// The subscription filter keeps an account without quota when it runs alone.
-/// Such an account is chosen only if it is the only one of all runs, including
-/// the `earlier` one, that the other filters accept.
 fn run_panic_filter_pipeline(
     filters: &[Arc<dyn FilterPlugin>],
     now_unix_millis: u64,
     ctx: &RequestContext,
     principal: &cc_lb_domain::Principal,
     ranked_candidates: Vec<cc_lb_domain::UpstreamCandidate>,
-    earlier: Option<FilterPipelineResult>,
-) -> FilterPipelineResult {
-    let mut runs = Vec::from_iter(earlier);
+) -> crate::lifecycle::routing::FilterPipelineResult {
+    let mut last_result: Option<crate::lifecycle::routing::FilterPipelineResult> = None;
     for candidate in ranked_candidates {
-        let run =
+        let res =
             execute_filter_pipeline(filters, now_unix_millis, ctx, principal, vec![candidate]);
-        if run.failure.is_none()
-            && !run.candidates.is_empty()
-            && !run.keeps_exhausted_account(filters, ctx, now_unix_millis)
-        {
-            return run;
+        if res.failure.is_none() && !res.candidates.is_empty() {
+            return res;
         }
-        runs.push(run);
+        last_result = Some(res);
     }
-    let exhausted = |run: &FilterPipelineResult| run.candidates.len() + run.out_of_quota.len();
-    if runs.iter().map(exhausted).sum::<usize>() == 1
-        && let Some(only) = runs.iter().position(|run| !run.candidates.is_empty())
-    {
-        return runs.swap_remove(only);
-    }
-    let Some(mut result) = runs.pop() else {
-        return execute_filter_pipeline(filters, now_unix_millis, ctx, principal, Vec::new());
-    };
-    result.out_of_quota.append(&mut result.candidates);
-    for run in runs {
-        result.refused |= run.refused;
-        result.out_of_quota.extend(run.out_of_quota);
-        result.out_of_quota.extend(run.candidates);
-    }
-    result
+    last_result.unwrap_or_else(|| {
+        execute_filter_pipeline(filters, now_unix_millis, ctx, principal, Vec::new())
+    })
 }
 
 fn collect_provider_session_hint_keys(
