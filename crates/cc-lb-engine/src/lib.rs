@@ -91,7 +91,8 @@ pub use authn_rail::{Authenticated, authenticate_first, reject_unauthenticated_f
 #[cfg(not(loom))]
 pub use bulkhead::{
     Bulkhead, BulkheadDispatch, BulkheadError, BulkheadRegistry, BulkheadRuntimeConfig,
-    ExecuteError, OwnedBulkheadGuard, make_default_dispatcher, make_shared_dispatcher,
+    ExecuteError, OwnedBulkheadGuard, SharedHttpsConnector, make_default_dispatcher,
+    make_shared_dispatcher,
 };
 #[cfg(not(loom))]
 pub use cc_lb_upstream::ApiKeyAwareSignerFactory;

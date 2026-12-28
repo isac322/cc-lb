@@ -258,6 +258,9 @@ impl BulkheadRegistry {
         F: FnOnce() -> Arc<dyn UpstreamDispatch>,
     {
         let upstream_name = upstream_name.into();
+        if let Some(existing) = self.map.get(&upstream_name) {
+            return Arc::clone(existing.value());
+        }
         self.map
             .entry(upstream_name.clone())
             .or_insert_with(|| Bulkhead::new(upstream_name, config, dispatcher_factory()))
@@ -342,10 +345,9 @@ impl BulkheadDispatch {
     fn bulkhead_for(&self, request: &SignedRequest) -> Arc<Bulkhead> {
         let upstream_name = (self.upstream_name)(request);
         let config = self.config;
-        let dispatcher_factory = Arc::clone(&self.dispatcher_factory);
         self.registry
             .bulkhead_with_factory(upstream_name, config, || {
-                dispatcher_factory(config.max_conns_per_upstream as usize)
+                (self.dispatcher_factory)(config.max_conns_per_upstream as usize)
             })
     }
 }
@@ -411,6 +413,39 @@ pub fn make_default_dispatcher(max_idle_per_host: usize) -> Arc<dyn UpstreamDisp
     make_shared_dispatcher(resolver, None, max_idle_per_host)
 }
 
+type SharedInnerConnector =
+    InstrumentedHttpsConnector<hyper_rustls::HttpsConnector<CachingDnsConnector>>;
+
+/// Cheaply cloneable HTTPS connector sharing one DNS cache and one `rustls`
+/// client configuration so per-upstream dispatchers can isolate connection
+/// pools without rebuilding the root CA trust store per upstream.
+#[derive(Clone)]
+pub struct SharedHttpsConnector {
+    connector: SharedInnerConnector,
+}
+
+impl SharedHttpsConnector {
+    pub fn new(dns_resolver: MetricDnsResolver, connect_timeout: Option<Duration>) -> Self {
+        let caching_http = CachingDnsConnector::from_metric_resolver(dns_resolver, connect_timeout);
+        let connector = HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+            .expect("the aws-lc-rs provider supports rustls' default protocol versions")
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(caching_http);
+        let connector = InstrumentedHttpsConnector::new(connector);
+        tracing::info!("dispatcher connector built with caching DNS + instrumented HTTPS");
+        Self { connector }
+    }
+
+    pub fn build_dispatcher(&self, max_idle_per_host: usize) -> Arc<dyn UpstreamDispatch> {
+        Arc::new(HttpsHyperDispatcher {
+            client: build_client(self.connector.clone(), max_idle_per_host),
+        })
+    }
+}
+
 /// Builds a dispatcher sharing an existing DNS resolver cache and applying a
 /// bounded TCP connect timeout.
 pub fn make_shared_dispatcher(
@@ -418,27 +453,12 @@ pub fn make_shared_dispatcher(
     connect_timeout: Option<Duration>,
     max_idle_per_host: usize,
 ) -> Arc<dyn UpstreamDispatch> {
-    let caching_http = CachingDnsConnector::from_metric_resolver(dns_resolver, connect_timeout);
-    let connector = HttpsConnectorBuilder::new()
-        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
-        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(caching_http);
-    let connector = InstrumentedHttpsConnector::new(connector);
-    tracing::info!("dispatcher built with caching DNS + instrumented HTTPS connector");
-    Arc::new(HttpsHyperDispatcher {
-        client: build_client(connector, max_idle_per_host),
-    })
+    SharedHttpsConnector::new(dns_resolver, connect_timeout).build_dispatcher(max_idle_per_host)
 }
 
 #[derive(Clone)]
 struct HttpsHyperDispatcher {
-    client: Client<
-        InstrumentedHttpsConnector<hyper_rustls::HttpsConnector<CachingDnsConnector>>,
-        Full<Bytes>,
-    >,
+    client: Client<SharedInnerConnector, Full<Bytes>>,
 }
 
 #[async_trait]

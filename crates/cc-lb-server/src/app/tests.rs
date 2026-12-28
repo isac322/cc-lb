@@ -6801,6 +6801,59 @@ async fn codex_backend_root_non_upgrade_returns_503_when_draining_with_zero_even
     );
 }
 
+async fn signed_request_for_upstream(upstream: &UpstreamRecord, url: Url) -> SignedRequest {
+    struct FixedDialect(Url);
+    impl cc_lb_upstream::UpstreamDialect for FixedDialect {
+        fn shape(
+            &self,
+            context: &cc_lb_upstream::DialectShapeContext,
+            _upstream: &cc_lb_domain::Upstream,
+            _principal: &cc_lb_domain::Principal,
+            builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+        ) -> Result<ShapedRequest, cc_lb_upstream::DialectError> {
+            Ok(builder.shaped_request(
+                self.0.clone(),
+                context.method.clone(),
+                context.downstream_headers.clone(),
+                context.body_bytes.clone(),
+            ))
+        }
+    }
+    struct PassSigner;
+    #[async_trait]
+    impl Signer for PassSigner {
+        async fn sign(
+            &self,
+            shaped: ShapedRequest,
+            capability: &mut SigningCapability,
+        ) -> Result<SignedRequest, SignerError> {
+            Ok(SignedRequest::from_shaped(shaped, capability))
+        }
+        async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+            RetryDecision::Fail
+        }
+    }
+    let ctx = cc_lb_upstream::DialectShapeContext {
+        request_id: "req-pool".to_owned(),
+        downstream_headers: HeaderMap::new(),
+        method: Method::POST,
+        path: "/v1/messages".to_owned(),
+        query: None,
+        body_bytes: Bytes::from_static(b"{}"),
+    };
+    let principal = cc_lb_domain::Principal {
+        id: TEST_PRINCIPAL.to_owned(),
+        kind: cc_lb_domain::PrincipalKind::ApiKey,
+    };
+    let dom_up = cc_lb_domain::Upstream::AnthropicDirect { base_url: None };
+    let mut shaped = cc_lb_upstream::shape_request(&FixedDialect(url), &ctx, &dom_up, &principal)
+        .expect("shape request");
+    shaped.set_upstream_id(upstream.id);
+    cc_lb_upstream::sign_request(&PassSigner, shaped)
+        .await
+        .expect("sign request")
+}
+
 #[tokio::test]
 async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstreams() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -6832,69 +6885,11 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
     assert_eq!(up_a.base_url, up_b.base_url);
     assert_ne!(up_a.id, up_b.id);
 
-    async fn signed_for(upstream: &UpstreamRecord, url: &str) -> SignedRequest {
-        struct FixedDialect(Url);
-        impl cc_lb_upstream::UpstreamDialect for FixedDialect {
-            fn shape(
-                &self,
-                context: &cc_lb_upstream::DialectShapeContext,
-                _upstream: &cc_lb_domain::Upstream,
-                _principal: &cc_lb_domain::Principal,
-                builder: &mut cc_lb_upstream::ShapedRequestBuilder,
-            ) -> Result<ShapedRequest, cc_lb_upstream::DialectError> {
-                Ok(builder.shaped_request(
-                    self.0.clone(),
-                    context.method.clone(),
-                    context.downstream_headers.clone(),
-                    context.body_bytes.clone(),
-                ))
-            }
-        }
-        struct PassSigner;
-        #[async_trait]
-        impl Signer for PassSigner {
-            async fn sign(
-                &self,
-                shaped: ShapedRequest,
-                capability: &mut SigningCapability,
-            ) -> Result<SignedRequest, SignerError> {
-                Ok(SignedRequest::from_shaped(shaped, capability))
-            }
-            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
-                RetryDecision::Fail
-            }
-        }
-        let ctx = cc_lb_upstream::DialectShapeContext {
-            request_id: "req-iso".to_owned(),
-            downstream_headers: HeaderMap::new(),
-            method: Method::POST,
-            path: "/v1/messages".to_owned(),
-            query: None,
-            body_bytes: Bytes::from_static(b"{}"),
-        };
-        let principal = cc_lb_domain::Principal {
-            id: TEST_PRINCIPAL.to_owned(),
-            kind: cc_lb_domain::PrincipalKind::ApiKey,
-        };
-        let dom_up = cc_lb_domain::Upstream::AnthropicDirect { base_url: None };
-        let mut shaped = cc_lb_upstream::shape_request(
-            &FixedDialect(Url::parse(url).unwrap()),
-            &ctx,
-            &dom_up,
-            &principal,
-        )
-        .unwrap();
-        shaped.set_upstream_id(upstream.id);
-        cc_lb_upstream::sign_request(&PassSigner, shaped)
-            .await
-            .unwrap()
-    }
-
     // Dispatch once to up_a (fails on closed port -> demotes up_a only).
-    let url = format!("http://{closed_addr}/v1/messages");
+    let url = Url::parse(&format!("http://{closed_addr}/v1/messages")).expect("closed url parses");
     let dispatch_err = parts
         .dispatcher
-        .dispatch(signed_for(&up_a, &url).await)
+        .dispatch(signed_request_for_upstream(&up_a, url).await)
         .await;
     assert!(dispatch_err.is_err());
     availability.record_overload(
@@ -6927,7 +6922,7 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
                 .await;
         }
     });
-    let ok_url = format!("http://{ok_addr}/v1/messages");
+    let ok_url = Url::parse(&format!("http://{ok_addr}/v1/messages")).expect("ok url parses");
     let _ = parts.websocket_bulkheads.semaphore_only_bulkhead(
         websocket_breaker_key(up_a.id),
         parts.websocket_bulkhead_config,
@@ -6938,7 +6933,7 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
     );
     let ok_resp = parts
         .dispatcher
-        .dispatch(signed_for(&up_b, &ok_url).await)
+        .dispatch(signed_request_for_upstream(&up_b, ok_url).await)
         .await
         .expect("up_b unaffected by up_a availability");
     assert_eq!(ok_resp.status(), StatusCode::OK);
@@ -6988,6 +6983,68 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
             .get(&websocket_breaker_key(up_b.id))
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn dispatcher_uses_distinct_connection_pools_for_same_host_upstreams() {
+    use http_body_util::BodyExt as _;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("server addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_server = Arc::clone(&accepted);
+    let server_task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            accepted_server.fetch_add(1, Ordering::Relaxed);
+            connections.spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let _ = req.into_body().collect().await;
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(Bytes::from_static(b"ok")),
+                        ))
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(io, service)
+                    .await;
+            });
+        }
+    });
+
+    let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+    let parts = dispatcher(&Config::default(), clock);
+    let url = Url::parse(&format!("http://{addr}/v1/messages")).expect("url parses");
+    let up_a = websocket_upstream(1, "pool-a", url.clone());
+    let up_b = websocket_upstream(2, "pool-b", url.clone());
+
+    for (upstream, expected_accepted) in [(&up_a, 1), (&up_b, 2), (&up_a, 2)] {
+        let response = parts
+            .dispatcher
+            .dispatch(signed_request_for_upstream(upstream, url.clone()).await)
+            .await
+            .expect("dispatch succeeds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("response body drains");
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            expected_accepted,
+            "same-host upstreams must isolate pools per upstream ID and reuse their own"
+        );
+    }
+
+    server_task.abort();
+    let _ = server_task.await;
 }
 
 #[tokio::test]
