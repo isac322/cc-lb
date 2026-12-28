@@ -7,7 +7,10 @@ use cc_lb_storage_postgres::{
     PostgresStorage,
     adapter::background_index::{BACKGROUND_INDEXES, BackgroundIndex, build},
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    AssertSqlSafe, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 use crate::pg_test_support::IsolatedPg;
 
@@ -28,6 +31,25 @@ async fn fixture() -> Result<(IsolatedPg, PgPool)> {
         .initialize()
         .await?;
     Ok((db, pool))
+}
+
+/// Waits for this database's build on `request_events_v1`.
+async fn builder_pid(pool: &PgPool) -> Result<i32> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_progress_create_index \
+                 WHERE datname = current_database() AND relid = 'request_events_v1'::regclass",
+            )
+            .fetch_optional(pool)
+            .await?
+            {
+                return Ok(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?
 }
 
 async fn index_oid(pool: &PgPool) -> Result<Option<i64>> {
@@ -57,21 +79,7 @@ async fn check_cancelled_build(pool: &PgPool) -> Result<()> {
     let index = index("request_events_v1");
     let first_build = async { Ok::<_, anyhow::Error>(build(&options, index).await) };
     let observe = async {
-        let builder: i32 = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(pid) = sqlx::query_scalar::<_, i32>(
-                    "SELECT pid FROM pg_stat_progress_create_index \
-                     WHERE relid = 'request_events_v1'::regclass",
-                )
-                .fetch_optional(pool)
-                .await?
-                {
-                    return Ok::<_, anyhow::Error>(pid);
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        let builder = builder_pid(pool).await?;
         sqlx::query(
             "INSERT INTO request_events_v1 (ts, event_id, list_ts_ms, list_event_key) \
              VALUES (now(), 'concurrent', 1, 'concurrent')",
@@ -99,6 +107,66 @@ async fn check_cancelled_build(pool: &PgPool) -> Result<()> {
     ensure!(ready.is_some() && ready != invalid);
     ensure!(build(&options, index).await?);
     ensure!(index_oid(pool).await? == ready, "a ready index was rebuilt");
+    Ok(())
+}
+
+/// A cloned database has the same table OIDs, and PostgreSQL reports index
+/// builds of the whole server.
+#[tokio::test]
+async fn a_build_in_a_cloned_database_does_not_count() -> Result<()> {
+    let (db, pool) = fixture().await?;
+    let name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await?;
+    // PostgreSQL clones only a database without connections.
+    pool.close().await;
+    let clone = format!("{name}_clone");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(db.connect_options().database("postgres"))
+        .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE DATABASE {clone} TEMPLATE {name}"
+    )))
+    .execute(&admin)
+    .await?;
+    let result = check_build_beside_clone(
+        &db.connect_options(),
+        &db.connect_options().database(&clone),
+    )
+    .await;
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE {clone} WITH (FORCE)")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    db.drop().await?;
+    result
+}
+
+async fn check_build_beside_clone(
+    options: &PgConnectOptions,
+    clone_options: &PgConnectOptions,
+) -> Result<()> {
+    let clone = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(clone_options.clone())
+        .await?;
+    // An open writer keeps the clone's build running.
+    let mut writer = clone.begin().await?;
+    sqlx::query("LOCK TABLE request_events_v1 IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await?;
+    let index = index("request_events_v1");
+    let clone_build = async { Ok(build(clone_options, index).await?) };
+    let own_build = async {
+        builder_pid(&clone).await?;
+        let built = build(options, index).await;
+        writer.commit().await?;
+        Ok::<_, anyhow::Error>(built?)
+    };
+    let (clone_built, built) = tokio::try_join!(clone_build, own_build)?;
+    ensure!(clone_built, "the clone's own build did not finish");
+    ensure!(built, "a build in another database blocked this one");
     Ok(())
 }
 
