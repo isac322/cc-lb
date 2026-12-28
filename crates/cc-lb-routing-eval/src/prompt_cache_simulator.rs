@@ -9,11 +9,12 @@
 //! enters at `system` (or the first message when no system block exists), while thinking, effort,
 //! and tool choice enter at `messages`. Earlier prefix tiers remain stable.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 #[cfg(any(test, feature = "test-utils"))]
 use std::cell::Cell;
 
@@ -125,6 +126,8 @@ pub struct V3PromptCacheBlock {
     pub message_index: Option<u64>,
     pub value: Value,
     pub explicit_ttl: Option<String>,
+    /// Deferred tool definitions the provider renders where this block references them.
+    pub expanded_tools: Vec<Value>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,6 +217,7 @@ struct CacheBlockRef<'a> {
     message_index: Option<u64>,
     value: CacheBlockValueRef<'a>,
     explicit_ttl: Option<&'a str>,
+    expanded_tools: Vec<&'a Value>,
 }
 
 impl CacheBlockRef<'_> {
@@ -233,6 +237,7 @@ impl CacheBlockRef<'_> {
             message_index: self.message_index,
             value,
             explicit_ttl: self.explicit_ttl.map(ToOwned::to_owned),
+            expanded_tools: self.expanded_tools.into_iter().cloned().collect(),
         }
     }
 
@@ -290,7 +295,10 @@ struct DigestBlockSerializer<'a, 'value>(&'a CacheBlockRef<'value>);
 
 impl Serialize for DigestBlockSerializer<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(3))?;
+        let mut map = serializer.serialize_map(None)?;
+        if !self.0.expanded_tools.is_empty() {
+            map.serialize_entry("expanded_tools", &self.0.expanded_tools)?;
+        }
         map.serialize_entry("path", &DigestPathSerializer(self.0))?;
         map.serialize_entry("source", source_name(self.0.source))?;
         map.serialize_entry("value", &DigestValueSerializer(self.0))?;
@@ -371,7 +379,10 @@ struct PrefixBlockSerializer<'a, 'value>(&'a CacheBlockRef<'value>);
 
 impl Serialize for PrefixBlockSerializer<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(2))?;
+        let mut map = serializer.serialize_map(None)?;
+        if !self.0.expanded_tools.is_empty() {
+            map.serialize_entry("expanded_tools", &self.0.expanded_tools)?;
+        }
         map.serialize_entry("source", source_name(self.0.source))?;
         map.serialize_entry("value", &PrefixValueSerializer(&self.0.value))?;
         map.end()
@@ -424,7 +435,10 @@ struct OwnedPrefixBlockSerializer<'a>(&'a V3PromptCacheBlock);
 
 impl Serialize for OwnedPrefixBlockSerializer<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(2))?;
+        let mut map = serializer.serialize_map(None)?;
+        if !self.0.expanded_tools.is_empty() {
+            map.serialize_entry("expanded_tools", &self.0.expanded_tools)?;
+        }
         map.serialize_entry("source", source_name(self.0.source))?;
         map.serialize_entry("value", &self.0.value)?;
         map.end()
@@ -833,31 +847,117 @@ fn resolve_breakpoints<'a>(
 
 fn flatten_prefix_blocks(value: &Value) -> Vec<CacheBlockRef<'_>> {
     let mut blocks = Vec::new();
-    flatten_tools(value.get("tools"), &mut blocks);
+    let deferred = flatten_tools(value.get("tools"), &mut blocks);
     flatten_system(value.get("system"), &mut blocks);
-    flatten_messages(value.get("messages"), &mut blocks);
+    flatten_messages(value.get("messages"), &deferred, &mut blocks);
     blocks
 }
 
-fn flatten_tools<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef<'a>>) {
+/// Deferred `tools[]` entries keyed by the name a `tool_reference` carries.
+type DeferredTools<'a> = HashMap<&'a str, &'a Value>;
+
+/// Flattens the tools rendered at the start of the prompt and returns the rest.
+///
+/// Anthropic leaves a deferred tool out of the prefix until a message refers to
+/// it, so its position and definition must not reach any earlier block.
+fn flatten_tools<'a>(
+    value: Option<&'a Value>,
+    blocks: &mut Vec<CacheBlockRef<'a>>,
+) -> DeferredTools<'a> {
+    let mut deferred = DeferredTools::new();
     let Some(Value::Array(tools)) = value else {
-        return;
+        return deferred;
     };
-    for (index, tool) in tools
-        .iter()
-        .filter(|tool| {
-            matches!(tool, Value::Object(map) if map.get("defer_loading") != Some(&Value::Bool(true)))
-        })
-        .enumerate()
-    {
+    let mut index = 0_usize;
+    for tool in tools {
+        let Value::Object(map) = tool else {
+            continue;
+        };
+        if is_deferred_tool(map) {
+            let name = map.get("name").and_then(Value::as_str);
+            if let Some(name) = name.or_else(|| client_toolset_name(map)) {
+                deferred.insert(name, tool);
+            }
+            continue;
+        }
         blocks.push(CacheBlockRef {
             source: V3PromptCacheBlockSource::Tools,
             path: format!("tools[{index}]"),
             message_index: None,
             value: CacheBlockValueRef::Json(tool),
             explicit_ttl: cache_control_ttl(tool),
+            expanded_tools: Vec::new(),
         });
+        index += 1;
     }
+    deferred
+}
+
+/// Whether the whole entry stays out of the initial prompt.
+///
+/// Toolsets set `defer_loading` on their members. A toolset with any member that
+/// may load up front stays in the prefix, because the request does not list the
+/// members of an MCP server.
+fn is_deferred_tool(tool: &Map<String, Value>) -> bool {
+    let defers = |config: &Value| config.get("defer_loading").and_then(Value::as_bool);
+    let mut enabled_members = tool
+        .get("configs")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values)
+        .filter(|config| config.get("enabled") != Some(&Value::Bool(false)));
+    if tool.get("type").and_then(Value::as_str) == Some("mcp_toolset") {
+        tool.get("default_config").and_then(defers) == Some(true)
+            && enabled_members.all(|config| defers(config) != Some(false))
+    } else if client_toolset_name(tool).is_some() {
+        // The API requires every enabled member to resolve to the same value.
+        enabled_members.any(|config| defers(config) == Some(true))
+    } else {
+        tool.get("defer_loading") == Some(&Value::Bool(true))
+    }
+}
+
+/// `computer` for `computer_toolset_20260801`; such entries carry no `name`.
+fn client_toolset_name(tool: &Map<String, Value>) -> Option<&str> {
+    let (name, _version) = tool.get("type")?.as_str()?.split_once("_toolset_")?;
+    Some(name)
+}
+
+/// Definitions the provider inserts at `block` for the deferred tools it references.
+fn expanded_tools<'a>(block: &'a Value, deferred: &DeferredTools<'a>) -> Vec<&'a Value> {
+    if deferred.is_empty() {
+        return Vec::new();
+    }
+    let references = match block.get("type").and_then(Value::as_str) {
+        Some("tool_result") => block.get("content").and_then(Value::as_array),
+        Some("tool_search_tool_result") => block
+            .pointer("/content/tool_references")
+            .and_then(Value::as_array),
+        Some("tool_addition") => {
+            return block
+                .get("tool")
+                .and_then(|tool| referenced_tool(tool, "name", deferred))
+                .into_iter()
+                .collect();
+        }
+        _ => None,
+    };
+    references
+        .into_iter()
+        .flatten()
+        .filter_map(|reference| referenced_tool(reference, "tool_name", deferred))
+        .collect()
+}
+
+fn referenced_tool<'a>(
+    reference: &Value,
+    name_field: &str,
+    deferred: &DeferredTools<'a>,
+) -> Option<&'a Value> {
+    if reference.get("type").and_then(Value::as_str) != Some("tool_reference") {
+        return None;
+    }
+    deferred.get(reference.get(name_field)?.as_str()?).copied()
 }
 
 fn flatten_system<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef<'a>>) {
@@ -868,6 +968,7 @@ fn flatten_system<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef<'
             message_index: None,
             value: CacheBlockValueRef::SyntheticText(text),
             explicit_ttl: None,
+            expanded_tools: Vec::new(),
         }),
         Some(Value::Array(items)) => {
             for (index, item) in items.iter().enumerate() {
@@ -877,6 +978,7 @@ fn flatten_system<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef<'
                     format!("system[{index}]"),
                     None,
                     item,
+                    Vec::new(),
                 );
             }
         }
@@ -884,7 +986,11 @@ fn flatten_system<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef<'
     }
 }
 
-fn flatten_messages<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef<'a>>) {
+fn flatten_messages<'a>(
+    value: Option<&'a Value>,
+    deferred: &DeferredTools<'a>,
+    blocks: &mut Vec<CacheBlockRef<'a>>,
+) {
     let Some(Value::Array(messages)) = value else {
         return;
     };
@@ -899,6 +1005,7 @@ fn flatten_messages<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef
                 message_index: Some(message_index as u64),
                 value: CacheBlockValueRef::SyntheticText(text),
                 explicit_ttl: None,
+                expanded_tools: Vec::new(),
             }),
             Value::Array(items) => {
                 for (content_index, item) in items.iter().enumerate() {
@@ -908,6 +1015,7 @@ fn flatten_messages<'a>(value: Option<&'a Value>, blocks: &mut Vec<CacheBlockRef
                         format!("messages[{message_index}].content[{content_index}]"),
                         Some(message_index as u64),
                         item,
+                        expanded_tools(item, deferred),
                     );
                 }
             }
@@ -922,6 +1030,7 @@ fn push_content_block<'a>(
     path: String,
     message_index: Option<u64>,
     value: &'a Value,
+    expanded_tools: Vec<&'a Value>,
 ) {
     if !participates_in_prefix(value) {
         return;
@@ -934,6 +1043,7 @@ fn push_content_block<'a>(
         explicit_ttl: is_breakpoint_eligible(value)
             .then(|| cache_control_ttl(value))
             .flatten(),
+        expanded_tools,
     });
 }
 
@@ -2246,6 +2356,94 @@ mod tests {
         let auto_analysis = analyze_v3_prompt_cache(&auto, model);
         assert_eq!(auto_analysis.breakpoints.len(), 1);
         assert_eq!(auto_analysis.breakpoints[0].path, "tools[0]");
+    }
+
+    #[test]
+    fn deferred_definition_joins_the_prefix_where_it_is_referenced() {
+        let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
+        let marked = json!({"type":"text","text":"hi","cache_control":{"type":"ephemeral"}});
+        let request = |reference: &Value, description: &str, unreferenced: &str| {
+            json!({
+                "model": "claude-sonnet-4-5",
+                "tools": [
+                    {"name":"Search","input_schema":{"type":"object"}},
+                    {"name":"mcp__b","description":unreferenced,"defer_loading":true},
+                    {"name":"mcp__a","description":description,"defer_loading":true}
+                ],
+                "messages": [
+                    {"role":"user","content":[marked]},
+                    {"role":"user","content":[reference, marked]}
+                ]
+            })
+        };
+        let references = [
+            json!({"type":"tool_result","tool_use_id":"t","content":[
+                {"type":"tool_reference","tool_name":"mcp__a"}
+            ]}),
+            json!({"type":"tool_search_tool_result","tool_use_id":"t","content":{
+                "type":"tool_search_tool_search_result",
+                "tool_references":[{"type":"tool_reference","tool_name":"mcp__a"}]
+            }}),
+            json!({"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__a"}}),
+        ];
+        for reference in &references {
+            let base = analyze_v3_prompt_cache(&request(reference, "one", "x"), model);
+            assert_eq!(
+                base.breakpoints,
+                analyze_v3_prompt_cache(&request(reference, "one", "longer"), model).breakpoints,
+                "{reference}: an unreferenced definition is not in the prompt"
+            );
+
+            let edited = analyze_v3_prompt_cache(&request(reference, "one more", "x"), model);
+            assert_eq!(base.breakpoints[0], edited.breakpoints[0], "{reference}");
+            assert_ne!(
+                base.breakpoints[1].prefix_key, edited.breakpoints[1].prefix_key,
+                "{reference}: the referenced definition is in the prompt"
+            );
+            assert_eq!(
+                edited.breakpoints[1].prefix_bytes.get() - base.breakpoints[1].prefix_bytes.get(),
+                " more".len() as u64,
+                "{reference}: the size estimate counts the referenced definition"
+            );
+
+            // A threshold inside the tokenizer band serializes the owned blocks,
+            // which must match the size measured from the borrowed ones.
+            let threshold = base.breakpoints[0].prefix_bytes.get() as usize;
+            cacheable_breakpoint_prefix_keys(&base, model, threshold);
+        }
+    }
+
+    #[test]
+    fn toolset_is_excluded_only_when_every_enabled_member_defers() {
+        let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
+        let has_toolset_block = |toolset: Value| {
+            let request = json!({
+                "model": "claude-sonnet-4-5",
+                "tools": [{"name":"Read"}, toolset],
+                "messages": [{"role":"user","content":"hi"}]
+            });
+            analyze_v3_prompt_cache(&request, model).blocks.len() == 3
+        };
+        for deferred in [
+            json!({"type":"mcp_toolset","default_config":{"defer_loading":true}}),
+            json!({"type":"mcp_toolset","default_config":{"defer_loading":true},
+                "configs":{"a":{"enabled":false,"defer_loading":false},"b":{"enabled":true}}}),
+            json!({"type":"computer_toolset_20260801",
+                "configs":{"screenshot":{"defer_loading":true},"wait":{"enabled":false}}}),
+        ] {
+            assert!(!has_toolset_block(deferred.clone()), "{deferred}");
+        }
+        for loaded in [
+            json!({"type":"mcp_toolset"}),
+            json!({"type":"mcp_toolset","configs":{"a":{"defer_loading":true}}}),
+            json!({"type":"mcp_toolset","default_config":{"defer_loading":true},
+                "configs":{"a":{"defer_loading":false}}}),
+            json!({"type":"computer_toolset_20260801"}),
+            json!({"type":"browser_toolset_20260801",
+                "configs":{"javascript_exec":{"enabled":false,"defer_loading":true}}}),
+        ] {
+            assert!(has_toolset_block(loaded.clone()), "{loaded}");
+        }
     }
 
     #[test]

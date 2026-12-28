@@ -114,6 +114,27 @@ fn v8_blake3_prefix_key_golden() {
 }
 
 #[test]
+fn v8_deferred_tool_reference_golden() {
+    let request = json!({
+        "model": CANONICAL_MODEL,
+        "tools": [
+            {"name":"lookup","input_schema":{"type":"object"},"defer_loading":true},
+            {"name":"search","input_schema":{"type":"object"}}
+        ],
+        "messages": [{"role":"user","content":[{
+            "type":"tool_result",
+            "tool_use_id":"toolu_1",
+            "content":[{"type":"tool_reference","tool_name":"lookup"}],
+            "cache_control":{"type":"ephemeral"}
+        }]}]
+    });
+    assert_eq!(
+        breakpoint_prefix_key(&request, V3PromptCacheBlockSource::Message),
+        "443eeff8bf758013fb2e25c47a89ec209d56b8ba54f69b88db006e8a9e5f2d53"
+    );
+}
+
+#[test]
 fn v8_tools_scope_salt_golden() {
     let request = salt_scope_request();
     let baseline = breakpoint_prefix_key(&request, V3PromptCacheBlockSource::Tools);

@@ -4,7 +4,13 @@ use serde_json::{Value, json};
 pub fn prefix_oracle_bytes(model: &str, blocks: &[V3PromptCacheBlock]) -> Vec<u8> {
     let content_blocks = blocks
         .iter()
-        .map(|block| json!({"source": source_name(block.source), "value": block.value}))
+        .map(|block| {
+            let mut entry = json!({"source": source_name(block.source), "value": block.value});
+            if !block.expanded_tools.is_empty() {
+                entry["expanded_tools"] = json!(block.expanded_tools);
+            }
+            entry
+        })
         .collect::<Vec<_>>();
     serde_json::to_vec(&json!({"model": model, "content_blocks": content_blocks}))
         .expect("prefix oracle serializes")
