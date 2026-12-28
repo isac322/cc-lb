@@ -70,9 +70,6 @@ async fn renewal_is_priced_only_after_terminal() {
             duration_ms: 12,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -81,13 +78,14 @@ async fn renewal_is_priced_only_after_terminal() {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -132,6 +130,7 @@ fn install_renewal_pricing() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
@@ -145,6 +144,7 @@ async fn send_renewal_pricing_inputs(tx: &mpsc::Sender<LifecycleEvent>, event_id
         stream: false,
         source_kind: Some("renewal".to_owned()),
         source_ref_id: Some(format!("session-{event_id}")),
+        ingress_provider: None,
         event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
         protocol: None,
     })

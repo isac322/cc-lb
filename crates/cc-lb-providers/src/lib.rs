@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use cc_lb_provider_anthropic::AnthropicProviderAdapter;
 use cc_lb_provider_gemini::GeminiProviderAdapter;
+use cc_lb_provider_muse::MuseProviderAdapter;
 use cc_lb_provider_openai::OpenaiProviderAdapter;
 use cc_lb_provider_spi::ProviderRegistry;
 use cc_lb_provider_vertex::VertexProviderAdapter;
@@ -32,6 +33,9 @@ pub fn build_builtin_provider_registry() -> ProviderRegistry {
     if let Err(error) = registry.register(Arc::new(XaiProviderAdapter)) {
         panic!("invalid built-in xAI adapter: {error}");
     }
+    registry
+        .register(Arc::new(MuseProviderAdapter))
+        .expect("muse adapter registers cleanly");
     registry
 }
 

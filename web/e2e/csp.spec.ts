@@ -232,7 +232,7 @@ for (const width of [390, 1440]) {
     await assertNoOverlayCspEvents(page, testInfo, 'upstreams-overlays');
 
     await page.goto('/logs');
-    await page.getByRole('button', { name: 'Filters', exact: true }).press('Enter');
+    await page.getByRole('button', { name: 'Filter', exact: true }).press('Enter');
     const status = page.getByRole('combobox').filter({ hasText: 'All statuses' });
     const statusBox = await visibleBox(status);
     await status.press('Enter');

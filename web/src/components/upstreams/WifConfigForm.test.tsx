@@ -196,8 +196,8 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
     expect(sources.filter((source) => source === 'agent')).toHaveLength(3);
 
     fireEvent.click(screen.getByRole('button', { name: /Advanced options/i }));
-    const skip = 'Skip live token preflight';
-    const control = screen.getByRole<HTMLInputElement>('checkbox', {
+    const skip = 'Save without checking';
+    const control = screen.getByRole<HTMLInputElement>('switch', {
       name: new RegExp(skip),
     });
     const toggle = agent
@@ -376,15 +376,15 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
       'removed-identity',
     );
     fireEvent.click(screen.getByRole('button', { name: /Advanced options/i }));
-    const skipToggle = screen.getByRole('checkbox', {
-      name: /Skip live token preflight/i,
+    const skipToggle = screen.getByRole('switch', {
+      name: /Save without checking/i,
     }) as HTMLInputElement;
     expect(skipToggle.checked).toBe(true);
     expect(skipToggle.disabled).toBe(true);
     expect(createSdkTestAgent().snapshot()).toContainEqual(
       expect.objectContaining({
         component: 'switch',
-        label: expect.stringContaining('Skip live token preflight'),
+        label: expect.stringContaining('Save without checking'),
         checked: true,
         disabled: true,
         actions: [],

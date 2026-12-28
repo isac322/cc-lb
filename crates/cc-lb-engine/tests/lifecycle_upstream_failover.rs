@@ -18,8 +18,8 @@ use cc_lb_control::{
     DynamicViewBuilder, DynamicViewHolder, RequestEventBus, SubscriptionQuotaCacheLike,
 };
 use cc_lb_domain::{
-    ANTHROPIC_WORKSPACE_ID_HEADER, SubscriptionQuotaCandidateSnapshot, SubscriptionQuotaDataState,
-    TerminalStrategy, Upstream,
+    ANTHROPIC_WORKSPACE_ID_HEADER, Principal, SubscriptionQuotaCandidateSnapshot,
+    SubscriptionQuotaDataState, TerminalStrategy, Upstream, UpstreamCandidate,
 };
 use cc_lb_engine::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
 use cc_lb_engine::{
@@ -30,11 +30,13 @@ use cc_lb_event_pipeline::{
     spawn_lifecycle_limit_reconcile_subscriber, spawn_lifecycle_subscription_quota_subscriber,
 };
 use cc_lb_lifecycle::{LifecycleEvent, LimitDecisionKind};
+use cc_lb_routing::{FilterError, FilterOutput, FilterPlugin, RoutingContext};
 use cc_lb_signers::{AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory};
 use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
 use cc_lb_storage_api::{
-    KeyStatus, MetaStore, Storage as StorageTrait, StoredApiKeyRecord, SubscriptionQuotaSample,
+    KeyStatus, MetaStore, PromptCacheObservationStore, ProviderPromptCacheObservationRecord,
+    Storage as StorageTrait, StorageResult, StoredApiKeyRecord, SubscriptionQuotaSample,
     SubscriptionQuotaStatus, SubscriptionQuotaWindow,
 };
 use cc_lb_storage_sqlite::SqliteStorage;
@@ -244,6 +246,14 @@ impl Fixture {
         upstreams: Vec<TestUpstream>,
         principal_view: Arc<PrincipalView>,
     ) -> Self {
+        Self::with_view(upstreams, principal_view, |view| view)
+    }
+
+    fn with_view(
+        upstreams: Vec<TestUpstream>,
+        principal_view: Arc<PrincipalView>,
+        configure: impl FnOnce(DynamicViewBuilder) -> DynamicViewBuilder,
+    ) -> Self {
         let mut records = Vec::new();
         let mut credentials = HashMap::new();
         let mut replies = HashMap::new();
@@ -268,15 +278,17 @@ impl Fixture {
         });
         let authn =
             TestAuthn::with_principal_view(TestState::default(), Arc::clone(&principal_view));
-        let view = DynamicViewBuilder::new(0)
-            .signer_factory(Arc::new(ScriptedSignerFactory {
-                credentials: Arc::new(credentials),
-            }))
-            .principal_view(principal_view)
-            .subscription_quota_cache(quota_cache.clone())
-            .subscription_quota_routing_max_staleness_secs(60)
-            .upstream_records(records)
-            .build();
+        let view = configure(
+            DynamicViewBuilder::new(0)
+                .signer_factory(Arc::new(ScriptedSignerFactory {
+                    credentials: Arc::new(credentials),
+                }))
+                .principal_view(principal_view)
+                .subscription_quota_cache(quota_cache.clone())
+                .subscription_quota_routing_max_staleness_secs(60)
+                .upstream_records(records),
+        )
+        .build();
         let dynamic_view = Arc::new(DynamicViewHolder::new(view));
         let lifecycle = Lifecycle::new_with_dynamic_view(
             authn.authn,
@@ -337,10 +349,20 @@ impl Fixture {
 }
 
 fn principal_view(limits: Vec<Limit>) -> Arc<PrincipalView> {
+    principal_view_with_filter(
+        limits,
+        Arc::new(SubscriptionPreferenceFilter::with_clock(Arc::new(
+            TestClock::new_at_secs(NOW),
+        ))),
+    )
+}
+
+fn principal_view_with_filter(
+    limits: Vec<Limit>,
+    filter: Arc<dyn FilterPlugin>,
+) -> Arc<PrincipalView> {
     let pipeline = Arc::new(RouterPipelineCache {
-        user_filters: vec![Arc::new(SubscriptionPreferenceFilter::with_clock(
-            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW)),
-        ))],
+        user_filters: vec![filter],
         terminal: TerminalStrategy::FirstPick,
         instantiation_error: None,
         provider_filters: None,
@@ -1293,6 +1315,125 @@ async fn openai_second_oauth_is_tried_before_final_api_key() {
         fixture.hosts(),
         vec![host("openai-oauth-1"), host("openai-oauth-2")]
     );
+}
+
+/// Reports the same live provider-native read for every lookup of a listed upstream.
+struct NativeReads(Vec<(Uuid, u64)>);
+
+#[async_trait]
+impl PromptCacheObservationStore for NativeReads {
+    async fn list_active_provider_observations_for_candidates(
+        &self,
+        upstream_ids: &[Uuid],
+        provider: &str,
+        canonical_model_id: &str,
+        mode: &str,
+        isolation_scope: &str,
+        identity_hash: &str,
+        required_retention_secs: Option<u64>,
+        _not_expired_at_unix_secs: u64,
+    ) -> StorageResult<Vec<ProviderPromptCacheObservationRecord>> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|(id, _)| upstream_ids.contains(id))
+            .map(
+                |&(upstream_id, tokens)| ProviderPromptCacheObservationRecord {
+                    upstream_id,
+                    provider: provider.to_owned(),
+                    canonical_model_id: canonical_model_id.to_owned(),
+                    mode: mode.to_owned(),
+                    isolation_scope: isolation_scope.to_owned(),
+                    identity_hash: identity_hash.to_owned(),
+                    boundary: "opaque_provider_boundary".to_owned(),
+                    evidence_source: "test".to_owned(),
+                    observed_cached_tokens: Some(tokens),
+                    observed_write_tokens: None,
+                    retention_secs: required_retention_secs,
+                    expires_at_unix_secs: Some(NOW + 3_600),
+                    last_observed_at_unix_secs: NOW,
+                },
+            )
+            .collect())
+    }
+}
+
+/// Keeps the candidates with the largest predicted cache read, so the choice does not depend on
+/// the process-wide price catalog.
+struct WarmestFilter;
+
+impl FilterPlugin for WarmestFilter {
+    fn filter(
+        &self,
+        _ctx: &RoutingContext,
+        _principal: &Principal,
+        candidates: &[UpstreamCandidate],
+    ) -> Result<FilterOutput, FilterError> {
+        let read = |candidate: &UpstreamCandidate| {
+            candidate
+                .cache_score
+                .as_ref()
+                .map_or(0, |score| score.predicted_cache_read_tokens)
+        };
+        let warmest = candidates.iter().map(read).max().unwrap_or(0);
+        Ok(FilterOutput {
+            kept_upstream_ids: candidates
+                .iter()
+                .filter(|candidate| read(candidate) == warmest)
+                .map(|candidate| candidate.upstream_id)
+                .collect(),
+            reason: "warmest".to_owned(),
+            per_candidate_reasons: Vec::new(),
+            subscription_preference: None,
+        })
+    }
+
+    fn plugin_id(&self) -> Uuid {
+        Uuid::from_u128(0x3601)
+    }
+
+    fn plugin_name(&self) -> &str {
+        "warmest"
+    }
+}
+
+#[tokio::test]
+async fn openai_failover_keeps_provider_native_cache_scores() {
+    // The cold account sorts first, so only a cached read can win the first pick or the retry.
+    for (reads, retry) in [
+        (vec![(41, 9_000), (42, 8_000)], "openai-warm"),
+        (vec![(41, 9_000)], "openai-cold"),
+    ] {
+        let reads = reads
+            .into_iter()
+            .map(|(id, tokens)| (Uuid::from_u128(id), tokens))
+            .collect();
+        let fixture = Fixture::with_view(
+            vec![
+                openai_oauth(40, "openai-cold"),
+                openai_oauth(41, "openai-limited")
+                    .replies(vec![Reply::Status(StatusCode::TOO_MANY_REQUESTS)]),
+                openai_oauth(42, "openai-warm"),
+            ],
+            principal_view_with_filter(Vec::new(), Arc::new(WarmestFilter)),
+            |view| view.prompt_cache_observation_store(Arc::new(NativeReads(reads))),
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("x-api-key", managed_api_key())
+            .header("openai-organization", "org-test")
+            .header("openai-processing-region", "us")
+            .body(Bytes::from_static(
+                br#"{"model":"gpt-5-codex","input":"hi","prompt_cache_key":"k","prompt_cache_retention":"24h"}"#,
+            ))
+            .expect("OpenAI Responses request builds");
+
+        let (status, _body) = fixture.send_request(request).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fixture.hosts(), vec![host("openai-limited"), host(retry)]);
+    }
 }
 
 #[tokio::test]
@@ -6047,6 +6188,7 @@ fn wif_upstream(id: u128, name: &str, kind: UpstreamKind) -> TestUpstream {
                 location: "us-central1".to_owned().into(),
             },
             api_version: Default::default(),
+            fallback_locations: Vec::new(),
         });
     }
     upstream

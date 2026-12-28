@@ -1,10 +1,10 @@
 ---
 title: Operate and extend cc-lb
-description: Install and operate cc-lb with Anthropic, OpenAI, Gemini, Vertex, and xAI upstreams.
+description: Install and operate cc-lb with Anthropic, OpenAI, Gemini, Vertex, xAI, and Muse upstreams.
 slug: docs
 ---
 
-cc-lb is a self-hosted reverse proxy and load balancer for pooled upstreams, including Anthropic, OpenAI, Gemini, Vertex, and xAI.
+cc-lb is a self-hosted reverse proxy and load balancer for pooled upstreams, including Anthropic, OpenAI, Gemini, Vertex, xAI, and Muse.
 
 Use the docs to:
 
@@ -17,7 +17,7 @@ Use the docs to:
 
 ## Supported scope
 
-The supported upstream kinds are `anthropic_api_key`, `anthropic_oauth`, `openai_api_key`, `openai_oauth`, `gemini_api_key`, `gemini_oauth`, `vertex_api_key`, `vertex_credential`, `xai_api_key`, and `xai_oauth`.
+The supported upstream kinds are `anthropic_api_key`, `anthropic_oauth`, `openai_api_key`, `openai_oauth`, `gemini_api_key`, `gemini_oauth`, `vertex_api_key`, `vertex_credential`, `xai_api_key`, `xai_oauth`, `muse_api_key`, and `muse_oauth`. A Muse Code subscription (`muse_oauth`) serves only the Muse Code client; other clients need a pay-as-you-go `muse_api_key` upstream.
 
 These routes preserve each provider's native request and response format:
 
@@ -26,6 +26,7 @@ These routes preserve each provider's native request and response format:
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | OpenAI | `POST /v1/responses`, `GET /v1/responses` WebSocket |
 | xAI | Scoped [HTTP routes and Responses WebSocket mode](/docs/reference/source/runtime-management/#xai-endpoint-reference) under `/xai/v1/` |
+| Muse | Scoped [HTTP and voice routes](/docs/reference/source/runtime-management/#muse-endpoint-reference) under `/muse/v1/` |
 | Gemini | `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, `POST /v1beta/models/{model}:countTokens` (also under `/v1/models/{model}`) |
 
 Provider-prefixed routes select a provider explicitly. See the [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) for supported operations and eligible credentials.

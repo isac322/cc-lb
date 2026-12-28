@@ -62,8 +62,9 @@ use super::add_dynamic_rebind_headers;
 use super::api_key::access::{ApiKeyAccessResponse, api_key_access_response};
 use super::api_key::preflight::{
     ApiKeyUpdateRequest, KeyCheck, PREFLIGHT_ROUTE, PreparedApiKeyUpdate, configured_project_id,
-    gate_key, no_store, normalize_key_input, prepare_api_key_update, validate_base_url_input,
-    validate_workspace_input, vertex_api_key_preflight, vertex_config, vertex_credential_preflight,
+    gate_key, no_store, normalize_key_input, prepare_api_key_update,
+    reject_fallbacks_with_custom_base_url, validate_base_url_input, validate_workspace_input,
+    vertex_api_key_preflight, vertex_config, vertex_credential_preflight,
 };
 use super::oauth::{
     OAuthReconnectProjection, oauth_inventory_credential, provider_account_identity_from_bootstrap,
@@ -101,10 +102,11 @@ fn vertex_preflight_failure_code(
         .unwrap_or(RemediationCode::KeyInvalid)
 }
 fn warmup_unsupported_detail(kind: UpstreamKind) -> String {
-    if kind.provider() == Provider::Xai {
-        format!("warmup is not supported for {}", kind.as_str())
-    } else {
-        "warmup is supported only for OAuth upstreams".to_owned()
+    match kind.provider() {
+        Provider::Xai => format!("warmup is not supported for {}", kind.as_str()),
+        Provider::Anthropic | Provider::Openai | Provider::Gemini | Provider::Muse => {
+            "warmup is supported only for OAuth upstreams".to_owned()
+        }
     }
 }
 
@@ -325,6 +327,7 @@ struct UpstreamCreateBody {
     location: Option<String>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    fallback_locations: Option<Vec<Box<str>>>,
     vertex_credential_type: Option<VertexCredentialType>,
     project_id: Option<String>,
     warmup_enabled: Option<bool>,
@@ -348,6 +351,8 @@ struct UpstreamUpdateBody {
     location: Option<String>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    /// Missing or explicit `null` preserves the list; an empty list clears it.
+    fallback_locations: Option<Vec<Box<str>>>,
     project_id: Option<String>,
     enabled: Option<bool>,
     warmup_enabled: Option<bool>,
@@ -407,8 +412,11 @@ struct PutGoogleCredentialBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PutOAuthCredentialBody {
-    #[serde(alias = "oauth_token_bundle", with = "ImportedOAuthBundle")]
-    oauth_tokens: OAuthTokenBundle,
+    /// The accepted shape depends on the upstream kind, so it is parsed only
+    /// after the upstream is loaded. The raw text keeps duplicate fields, which
+    /// the typed parse rejects.
+    #[serde(alias = "oauth_token_bundle")]
+    oauth_tokens: Box<serde_json::value::RawValue>,
     project_id: Option<String>,
     base_url: Option<String>,
     #[serde(default)]
@@ -439,6 +447,9 @@ struct ImportedOAuthBundle {
     scopes: Vec<String>,
     #[serde(default)]
     never_refresh: bool,
+    /// Only the key exchange may set the inference key.
+    #[serde(skip)]
+    muse: Option<cc_lb_aead::MuseMintedKey>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -455,6 +466,7 @@ struct VertexResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     api_version: Option<VertexApiVersion>,
     express: bool,
+    fallback_locations: Vec<Box<str>>,
     credential_type: Option<VertexCredentialType>,
     quota_project_id: Option<String>,
 }
@@ -511,6 +523,9 @@ pub(super) struct UpstreamResponse {
     /// Inventory only: absent without account access, null for an unknown plan.
     #[serde(skip_serializing_if = "Option::is_none")]
     subscription_plan: Option<Option<SubscriptionPlanProjection>>,
+    /// Inventory only: absent without account access or for an unknown email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_email: Option<String>,
     /// API-key upstreams with a details row only.
     #[serde(skip_serializing_if = "Option::is_none")]
     api_key_access: Option<ApiKeyAccessResponse>,
@@ -1020,8 +1035,12 @@ fn validate_vertex_fields(
     location: Option<&str>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    fallback_locations: Option<Vec<Box<str>>>,
 ) -> Result<Option<VertexUpstreamConfig>, UpstreamError> {
-    let has_vertex_fields = location.is_some() || express.is_some() || api_version.is_some();
+    let has_vertex_fields = location.is_some()
+        || express.is_some()
+        || api_version.is_some()
+        || fallback_locations.is_some();
     if !matches!(
         kind,
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
@@ -1034,7 +1053,15 @@ fn validate_vertex_fields(
         }
         return Ok(None);
     }
-    vertex_config(kind, project_id, location, express, api_version).map(Some)
+    vertex_config(
+        kind,
+        project_id,
+        location,
+        express,
+        api_version,
+        fallback_locations.unwrap_or_default(),
+    )
+    .map(Some)
 }
 
 async fn validate_warmup_plugin(
@@ -1050,6 +1077,7 @@ async fn validate_warmup_plugin(
     let hook = match kind {
         UpstreamKind::OpenaiOauth => "shape_openai",
         UpstreamKind::GeminiOauth => "shape_gemini",
+        UpstreamKind::MuseOauth => "shape_muse",
         _ => return Ok(()),
     };
     let registry = storage
@@ -1135,6 +1163,7 @@ async fn create_upstream(
         body.location.as_deref(),
         body.express,
         body.api_version,
+        body.fallback_locations,
     )?;
     validate_workspace_fields(kind, body.workspace_id.as_deref(), false)?;
     let openai_org_id = match body.openai_org_id.as_deref().map(str::trim) {
@@ -1188,7 +1217,9 @@ async fn create_upstream(
                 openai_org_id,
                 project_id: openai_project_id,
                 vertex,
-                warmup_enabled: body.warmup_enabled.unwrap_or(supports_warmup),
+                warmup_enabled: body
+                    .warmup_enabled
+                    .unwrap_or_else(|| WarmupLane::enabled_by_default(kind)),
                 warmup_dialect_plugin: body.warmup_dialect_plugin,
                 wif_config,
                 skip_preflight: body.skip_preflight.unwrap_or(false),
@@ -1223,7 +1254,9 @@ async fn create_upstream(
             base_url: None,
             api_key_ciphertext: None,
             oauth_tokens: None,
-            warmup_enabled: body.warmup_enabled.unwrap_or(supports_warmup),
+            warmup_enabled: body
+                .warmup_enabled
+                .unwrap_or_else(|| WarmupLane::enabled_by_default(kind)),
             warmup_dialect_plugin: body.warmup_dialect_plugin,
             workspace_id: body.workspace_id,
             vertex,
@@ -1354,6 +1387,7 @@ async fn list_upstreams(
                         | UpstreamKind::OpenaiApiKey
                         | UpstreamKind::GeminiApiKey
                         | UpstreamKind::XaiApiKey
+                        | UpstreamKind::MuseApiKey
                         | UpstreamKind::VertexApiKey
                         | UpstreamKind::VertexCredential
                 )
@@ -1393,9 +1427,18 @@ async fn list_upstreams(
                 projection_now.and_then(|now| oauth_inventory_credential(&state, record, now))
             {
                 response.oauth_reconnect = Some(reconnect);
-                response.subscription_plan = Some(plan_inputs.as_mut().and_then(|rows| {
-                    subscription_plan_projection(record, bundle.as_ref(), rows.remove(&record.id))
-                }));
+                let (plan, account_email) = plan_inputs
+                    .as_mut()
+                    .map(|rows| {
+                        subscription_account_projection(
+                            record,
+                            bundle.as_ref(),
+                            rows.remove(&record.id),
+                        )
+                    })
+                    .unwrap_or_default();
+                response.subscription_plan = Some(plan);
+                response.account_email = account_email.filter(|email| !email.trim().is_empty());
             }
             response
         })
@@ -1421,7 +1464,10 @@ async fn subscription_plan_inputs(
     for record in page {
         match record.kind {
             UpstreamKind::AnthropicOauth => anthropic_ids.push(record.id),
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
+            UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => {
                 identity_ids.push(record.id);
             }
             _ => {}
@@ -1443,38 +1489,43 @@ async fn subscription_plan_inputs(
     }
 }
 
-fn subscription_plan_projection(
+/// The plan and the account email, from the same sources as the account detail.
+fn subscription_account_projection(
     upstream: &UpstreamRecord,
     bundle: Option<&OAuthTokenBundle>,
     inputs: Option<UpstreamSubscriptionPlanInputs>,
-) -> Option<SubscriptionPlanProjection> {
+) -> (Option<SubscriptionPlanProjection>, Option<String>) {
     if upstream.kind == UpstreamKind::AnthropicOauth {
-        let inputs = inputs?;
-        if inputs.organization_type.is_none() && inputs.rate_limit_tier.is_none() {
-            return None;
-        }
-        return Some(SubscriptionPlanProjection {
-            plan: None,
-            plan_name: None,
-            organization_metadata: Some(OrganizationPlanProjection {
-                organization_type: inputs.organization_type,
-                rate_limit_tier: inputs.rate_limit_tier,
-            }),
-        });
+        let Some(inputs) = inputs else {
+            return (None, None);
+        };
+        let plan = (inputs.organization_type.is_some() || inputs.rate_limit_tier.is_some())
+            .then_some(SubscriptionPlanProjection {
+                plan: None,
+                plan_name: None,
+                organization_metadata: Some(OrganizationPlanProjection {
+                    organization_type: inputs.organization_type,
+                    rate_limit_tier: inputs.rate_limit_tier,
+                }),
+            });
+        return (plan, inputs.account_email);
     }
-
+    let Some(bundle) = bundle else {
+        return (None, None);
+    };
     let identity = provider_account_identity_from_bootstrap(
         upstream,
-        bundle?,
+        bundle,
         inputs.as_ref().and_then(|row| row.raw_bootstrap.as_deref()),
     );
-    (identity.plan.is_some() || identity.plan_name.is_some()).then_some(
+    let plan = (identity.plan.is_some() || identity.plan_name.is_some()).then_some(
         SubscriptionPlanProjection {
             plan: identity.plan,
             plan_name: identity.plan_name,
             organization_metadata: None,
         },
-    )
+    );
+    (plan, identity.account_email)
 }
 
 #[derive(Deserialize)]
@@ -1551,7 +1602,7 @@ async fn get_upstream_subscription_metadata(
                     }
                 }
             }
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth => {
                 if let Ok(bundle) = decrypt_oauth_bundle(&state, &upstream) {
                     response.account_identity =
                         super::oauth::provider_account_identity(storage, &upstream, &bundle).await;
@@ -1613,7 +1664,7 @@ where
     // One deadline covers the fetch and both metadata writes, as before the
     // writes were split around the post-commit boundary.
     let deadline = tokio::time::Instant::now() + METADATA_REFRESH_TIMEOUT;
-    let records = tokio::time::timeout_at(deadline, async {
+    let (written, records) = tokio::time::timeout_at(deadline, async {
         let records = fetch(
             upstream_id,
             bundle.access_token,
@@ -1621,9 +1672,9 @@ where
             state.clock.clone(),
         )
         .await;
-        store_subscription_metadata(storage.as_ref(), &records)
+        store_subscription_metadata(storage.as_ref(), upstream.oauth_token_generation, &records)
             .await
-            .map(|()| records)
+            .map(|written| (written, records))
     })
     .await
     .map_err(|_| UpstreamError::MetadataRefreshTimeout)?
@@ -1635,10 +1686,14 @@ where
     // audit and the response read outlive a dropped request.
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        match tokio::time::timeout_at(
-            deadline,
-            store_organization_metadata(storage.as_ref(), &records),
-        )
+        match tokio::time::timeout_at(deadline, async {
+            // The credential or the record changed meanwhile: what is stored
+            // is newer than this read.
+            if !written {
+                return Ok(());
+            }
+            store_organization_metadata(storage.as_ref(), &records).await
+        })
         .await
         {
             Ok(Ok(())) => {}
@@ -2188,7 +2243,7 @@ async fn fire_now_upstream_warmup_inner(
         } else {
             return Err(UpstreamError::WarmupUnavailable);
         };
-    if upstream.kind == UpstreamKind::GeminiOauth
+    if WarmupLane::start_needs_usage_poll(upstream.kind)
         && matches!(
             &dispatch_attempt,
             FireNowDispatchAttempt::Response { status, .. } if status.is_success()
@@ -2293,7 +2348,7 @@ async fn fire_now_upstream_warmup_inner(
         observed_next_reset,
         oauth_token_generation: matches!(
             upstream.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth
         )
         .then_some(upstream.oauth_token_generation),
         holder,
@@ -2523,7 +2578,8 @@ fn window_secs(window: SubscriptionQuotaWindow) -> i64 {
     match window {
         SubscriptionQuotaWindow::FiveHour
         | SubscriptionQuotaWindow::GeminiFiveHour
-        | SubscriptionQuotaWindow::ThirdPartyFiveHour => 5 * 60 * 60,
+        | SubscriptionQuotaWindow::ThirdPartyFiveHour
+        | SubscriptionQuotaWindow::MuseFiveHour => 5 * 60 * 60,
         _ => 7 * 24 * 60 * 60,
     }
 }
@@ -2689,7 +2745,7 @@ fn fire_now_response_attempt(
 ) -> FireNowDispatchAttempt {
     let observations = match kind {
         UpstreamKind::OpenaiOauth => cc_lb_quota::parse_openai_codex_quota_headers(&headers),
-        UpstreamKind::GeminiOauth => Vec::new(),
+        UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth => Vec::new(),
         _ => parse_anthropic_unified_headers(&headers),
     };
     FireNowDispatchAttempt::Response {
@@ -2915,6 +2971,9 @@ async fn update_upstream(
             body.location.as_deref().or(location),
             Some(current_express),
             body.api_version.or(Some(config.api_version)),
+            body.fallback_locations
+                .clone()
+                .unwrap_or_else(|| config.fallback_locations.clone()),
         )?)
     } else {
         validate_vertex_fields(
@@ -2923,8 +2982,10 @@ async fn update_upstream(
             body.location.as_deref(),
             body.express,
             body.api_version,
+            body.fallback_locations.clone(),
         )?
     };
+    reject_fallbacks_with_custom_base_url(vertex.as_ref(), current.base_url.as_ref())?;
     let supports_warmup = !WarmupLane::lanes_for_kind(current.kind).is_empty();
     if !supports_warmup
         && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
@@ -2963,7 +3024,8 @@ async fn update_upstream(
         UpstreamKind::AnthropicApiKey
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
-        | UpstreamKind::XaiApiKey => {
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::MuseApiKey => {
             if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
                 if body.project_id.is_some() && current.kind != UpstreamKind::OpenaiApiKey {
                     return Err(UpstreamError::BadRequest {
@@ -2980,10 +3042,8 @@ async fn update_upstream(
                     body.workspace_id.clone().map(Some)
                 };
                 PreparedApiKeyUpdate {
-                    new_key: None,
                     workspace_id,
-                    check: None,
-                    reset_poll_state: false,
+                    ..PreparedApiKeyUpdate::default()
                 }
             } else if body.workspace_id.is_some()
                 || body.clear_workspace_id
@@ -3128,6 +3188,7 @@ async fn update_upstream_destination(
             field: "base_url".to_owned(),
             reason: "provide base_url or clear_base_url: true".to_owned(),
         })?;
+    reject_fallbacks_with_custom_base_url(current.vertex.as_ref(), base_url.as_ref())?;
     let mut reset_api_key_poll_state = false;
     let check = if base_url == current.base_url {
         None
@@ -3147,7 +3208,8 @@ async fn update_upstream_destination(
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
-            | UpstreamKind::XaiApiKey => {
+            | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey => {
                 let existing_details = storage(&state)?.get_api_key_details(current.id).await?;
                 let prepared = prepare_api_key_update(
                     &state,
@@ -3169,7 +3231,8 @@ async fn update_upstream_destination(
             UpstreamKind::AnthropicOauth
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
-            | UpstreamKind::XaiOauth => {
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => {
                 if current.oauth_credentials.is_some() {
                     let bundle = decrypt_oauth_bundle(&state, &current)?;
                     probe_oauth_destination(&state, current.kind, base_url.as_ref(), &bundle)
@@ -3283,6 +3346,7 @@ async fn install_upstream_api_key(
     let current = upstream_for_write(&state, id, headers).await?;
     let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
     let target = base_url.as_ref().unwrap_or(&current.base_url).as_ref();
+    reject_fallbacks_with_custom_base_url(current.vertex.as_ref(), target)?;
     validate_workspace_fields(
         current.kind,
         body.workspace_id.as_deref(),
@@ -3316,15 +3380,16 @@ async fn install_upstream_api_key(
             };
             PreparedApiKeyUpdate {
                 new_key: Some(key),
-                workspace_id: None,
                 check: Some(check),
                 reset_poll_state: true,
+                ..PreparedApiKeyUpdate::default()
             }
         }
         UpstreamKind::AnthropicApiKey
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
-        | UpstreamKind::XaiApiKey => {
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::MuseApiKey => {
             let existing_details = if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
                 None
             } else {
@@ -3365,6 +3430,7 @@ async fn install_upstream_api_key(
             api_key_ciphertext,
             workspace_id: api_key.workspace_id,
             reset_api_key_poll_state: api_key.reset_poll_state,
+            same_account: api_key.same_account,
             ..UpstreamUpdate::default()
         },
         fields_changed,
@@ -3421,6 +3487,7 @@ async fn install_upstream_google_credential(
     let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
     let target = base_url.as_ref().unwrap_or(&current.base_url).as_ref();
     let config = vertex_config_for_write(&current)?;
+    reject_fallbacks_with_custom_base_url(Some(config), target)?;
     let check = if body.skip_preflight {
         let project_id = match &config.target {
             VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
@@ -3529,22 +3596,43 @@ async fn install_upstream_oauth_credential(
     id: &str,
     headers: &HeaderMap,
     identity: AdminIdentity,
-    mut body: PutOAuthCredentialBody,
+    body: PutOAuthCredentialBody,
 ) -> Result<Response, UpstreamError> {
     let current = upstream_for_write(&state, id, headers).await?;
+    let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
+    // The parser's message could quote a credential.
+    let invalid_tokens = |_: serde_json::Error| UpstreamError::BadRequest {
+        error: "invalid_oauth_credential_request",
+        detail: "Request body does not match the expected JSON schema".to_owned(),
+    };
+    if current.kind == UpstreamKind::MuseOauth {
+        let oauth_tokens = serde_json::from_str(body.oauth_tokens.get()).map_err(invalid_tokens)?;
+        return install_muse_credential(
+            state,
+            identity,
+            current,
+            oauth_tokens,
+            body.project_id.is_some(),
+            base_url,
+        )
+        .await;
+    }
+    let mut bundle = ImportedOAuthBundle::deserialize(&mut serde_json::Deserializer::from_str(
+        body.oauth_tokens.get(),
+    ))
+    .map_err(invalid_tokens)?;
     prepare_imported_oauth_bundle(
         current.kind,
-        &mut body.oauth_tokens,
+        &mut bundle,
         body.project_id.as_deref(),
         cc_lb_clock::unix_secs(state.clock.now()),
     )?;
-    let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
     if let Some(target) = base_url.as_ref() {
-        probe_oauth_destination(&state, current.kind, target.as_ref(), &body.oauth_tokens).await?;
+        probe_oauth_destination(&state, current.kind, target.as_ref(), &bundle).await?;
     }
-    let oauth_expires_at = body.oauth_tokens.expires_at_unix_secs;
-    let oauth_tokens = encrypt_oauth_tokens(&state, current.id, &body.oauth_tokens)?;
-    drop(body);
+    let oauth_expires_at = bundle.expires_at_unix_secs;
+    let oauth_tokens = encrypt_oauth_tokens(&state, current.id, &bundle)?;
+    drop(bundle);
     let mut fields_changed = vec!["oauth_tokens"];
     if current.kind == UpstreamKind::GeminiOauth {
         fields_changed.push("project_id");
@@ -3563,6 +3651,60 @@ async fn install_upstream_oauth_credential(
         ("/oauth-credential", Some(oauth_expires_at)),
     )
     .await
+}
+
+/// Imports a Muse Code login. The key exchange proves the token and names the
+/// account; the OAuth token itself never goes to an inference destination.
+async fn install_muse_credential(
+    state: AdminState,
+    identity: AdminIdentity,
+    current: UpstreamRecord,
+    oauth_tokens: serde_json::Value,
+    has_project_id: bool,
+    base_url: Option<Option<Url>>,
+) -> Result<Response, UpstreamError> {
+    if has_project_id {
+        return Err(UpstreamError::BadRequest {
+            error: "unexpected_project_id",
+            detail: "Muse OAuth does not accept project_id".to_owned(),
+        });
+    }
+    let destination = base_url
+        .as_ref()
+        .map_or(current.base_url.as_ref(), Option::as_ref);
+    let import =
+        match super::oauth::prepare_muse_import(&state, &current, destination, &oauth_tokens).await
+        {
+            Ok(import) => import,
+            Err(response) => return Ok(response),
+        };
+    drop(oauth_tokens);
+    if let Some(target) = base_url.as_ref() {
+        probe_oauth_destination(&state, current.kind, target.as_ref(), &import.bundle).await?;
+    }
+    let tokens = encrypt_oauth_tokens(&state, current.id, &import.bundle)?;
+    let expires_at = import.bundle.expires_at_unix_secs;
+    // `prepare_muse_import` rejects any other account than the stored one.
+    let same_account = current.oauth_credentials.is_some();
+    let (updated, response) = write_upstream_record(
+        state.clone(),
+        identity,
+        current,
+        UpstreamUpdate {
+            base_url,
+            oauth_tokens: Some(tokens),
+            same_account,
+            ..UpstreamUpdate::default()
+        },
+        vec!["oauth_tokens"],
+        None,
+        ("/oauth-credential", Some(expires_at)),
+    )
+    .await?;
+    // A newer login may already own the upstream. Only the record this import
+    // committed may fence the readings of its exchange.
+    super::oauth::publish_muse_import(&state, &updated, &import).await;
+    Ok(response)
 }
 
 /// Check the proposed request destination with a read-only catalog call. The
@@ -3625,6 +3767,8 @@ async fn probe_oauth_destination(
                 url.set_path(&path);
             }
             UpstreamKind::AnthropicOauth | UpstreamKind::XaiOauth => url.set_path("/v1/models"),
+            // Only the exchanged key may leave for an inference destination.
+            UpstreamKind::MuseOauth if bundle.muse.is_some() => url.set_path("/v1/models"),
             _ => return Err(UpstreamError::NotOauthUpstream),
         }
         url.set_query(None);
@@ -3635,7 +3779,7 @@ async fn probe_oauth_destination(
         .method(method)
         .header(
             header::AUTHORIZATION,
-            format!("Bearer {}", bundle.access_token),
+            format!("Bearer {}", bundle.inference_secret()),
         )
         .header(header::ACCEPT, "application/json");
     match kind {
@@ -3671,6 +3815,7 @@ async fn probe_oauth_destination(
         UpstreamKind::XaiOauth => {
             request = request.header("x-grok-client-version", XAI_GROK_CLIENT_VERSION);
         }
+        UpstreamKind::MuseOauth => {}
         _ => return Err(UpstreamError::NotOauthUpstream),
     }
     let request = request
@@ -3832,6 +3977,10 @@ fn validate_workspace_fields(
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::XaiApiKey => workspace_id.map_or(Ok(()), validate_workspace_input),
+        UpstreamKind::MuseApiKey => Err(UpstreamError::InvalidInput {
+            field: "workspace_id".to_owned(),
+            reason: "workspace_id is not supported for Muse".to_owned(),
+        }),
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
             Err(UpstreamError::InvalidInput {
                 field: "workspace_id".to_owned(),
@@ -3889,11 +4038,34 @@ async fn write_upstream(
     state: AdminState,
     identity: AdminIdentity,
     current: UpstreamRecord,
+    update: UpstreamUpdate,
+    fields_changed: Vec<&'static str>,
+    check: Option<KeyCheck>,
+    route: (&'static str, Option<u64>),
+) -> Result<Response, UpstreamError> {
+    write_upstream_record(
+        state,
+        identity,
+        current,
+        update,
+        fields_changed,
+        check,
+        route,
+    )
+    .await
+    .map(|(_, response)| response)
+}
+
+/// Like [`write_upstream`], and also returns the record this write committed.
+async fn write_upstream_record(
+    state: AdminState,
+    identity: AdminIdentity,
+    current: UpstreamRecord,
     mut update: UpstreamUpdate,
     mut fields_changed: Vec<&'static str>,
     check: Option<KeyCheck>,
     (route_suffix, oauth_expires_at): (&'static str, Option<u64>),
-) -> Result<Response, UpstreamError> {
+) -> Result<(UpstreamRecord, Response), UpstreamError> {
     let storage = storage_arc(&state)?;
     let (old_host, new_host) = update.base_url.as_ref().map_or((None, None), |url| {
         (
@@ -3934,7 +4106,8 @@ async fn write_upstream(
                     current.revision,
                     message,
                 )
-                .await;
+                .await
+                .map(|response| (current, response));
             }
             Err(error) => return Err(error.into()),
         };
@@ -3988,7 +4161,8 @@ async fn write_upstream(
         let details = api_key_details_after_commit(storage.as_ref(), &updated).await;
         let mut response = respond_with_etag(&updated, details.as_ref());
         add_dynamic_rebind_headers(&mut response, &state).await;
-        Ok(key_handling_response(&updated, response))
+        let response = key_handling_response(&updated, response);
+        Ok((updated, response))
     })
     .await?
 }
@@ -4002,6 +4176,7 @@ pub(super) fn key_handling_response(record: &UpstreamRecord, response: Response)
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
             | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {
@@ -4300,6 +4475,7 @@ async fn api_key_details(
                 | UpstreamKind::OpenaiApiKey
                 | UpstreamKind::GeminiApiKey
                 | UpstreamKind::XaiApiKey
+                | UpstreamKind::MuseApiKey
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential
         )
@@ -4375,16 +4551,37 @@ async fn subscription_metadata_response(
     storage: &dyn Storage,
     upstream_id: Uuid,
 ) -> Result<SubscriptionMetadataResponse, UpstreamError> {
-    let subscription_metadata = storage
+    let mut subscription_metadata = storage
         .get_upstream_subscription_metadata(upstream_id)
         .await?;
-    let organization_metadata = match subscription_metadata
+    let mut organization_metadata = match subscription_metadata
         .as_ref()
         .and_then(|metadata| metadata.organization_uuid.as_deref())
     {
         Some(organization_uuid) => storage.get_organization_metadata(organization_uuid).await?,
         None => None,
     };
+    // Members of one organization share its row, which names the account read
+    // last. Never present another member's account as this upstream's.
+    if let Some(organization) = organization_metadata.as_mut() {
+        let own_email = storage
+            .list_upstream_subscription_plan_inputs(&[upstream_id], &[])
+            .await?
+            .pop()
+            .and_then(|inputs| inputs.account_email);
+        if own_email.is_none() || organization.account_email != own_email {
+            organization.account_email = own_email;
+            organization.account_display_name = None;
+            organization.account_uuid = None;
+            organization.raw_profile = None;
+        }
+    }
+    if let Some(metadata) = subscription_metadata.as_mut() {
+        metadata.account_email = metadata
+            .account_email
+            .take()
+            .filter(|email| !email.is_empty());
+    }
     Ok(SubscriptionMetadataResponse {
         upstream_id: upstream_id.to_string(),
         // Provider display identity is attached only after binding it to the
@@ -4506,6 +4703,7 @@ pub(super) fn upstream_response(
             location,
             api_version: Some(config.api_version),
             express,
+            fallback_locations: config.fallback_locations.clone(),
             credential_type: record.vertex_credential_type,
             quota_project_id: record.vertex_quota_project_id.clone(),
         }
@@ -4530,6 +4728,7 @@ pub(super) fn upstream_response(
         },
         oauth_reconnect: None,
         subscription_plan: None,
+        account_email: None,
         api_key_access,
         key_hint,
         openai_org_id: details.and_then(|d| d.openai_org_id.clone()),
@@ -4553,6 +4752,7 @@ fn is_subscription_kind(kind: UpstreamKind) -> bool {
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth
     )
 }
 
@@ -4846,6 +5046,9 @@ fn changed_fields(body: &UpstreamUpdateBody) -> Vec<&'static str> {
     }
     if body.api_version.is_some() {
         fields.push("api_version");
+    }
+    if body.fallback_locations.is_some() {
+        fields.push("fallback_locations");
     }
     if body.project_id.is_some() {
         fields.push("project_id");
@@ -5869,6 +6072,7 @@ mod tests {
             project_id: Some("test-project".to_owned()),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         let tokens = AeadEncryptedField::<OAuthTokenBundle>::encrypt(aead, &bundle, id.as_bytes())
             .expect("token encryption succeeds");
@@ -6083,6 +6287,7 @@ mod tests {
             project_id: None,
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         let tokens = AeadEncryptedField::<OAuthTokenBundle>::encrypt(aead, &bundle, id.as_bytes())
             .expect("token encryption succeeds");
@@ -6308,6 +6513,7 @@ mod tests {
             "openai_oauth",
             "gemini_oauth",
             "xai_oauth",
+            "muse_oauth",
         ] {
             let (status, shell) =
                 create_upstream_response(&context, oauth_create_body(kind, None)).await;
@@ -6376,6 +6582,7 @@ mod tests {
                             observed_at_unix_millis: i64::try_from(now * 1000).unwrap(),
                             last_error: None,
                             raw_roles: None,
+                            account_email: None,
                             raw_bootstrap: None,
                         },
                         organization_metadata_record: None,
@@ -6531,6 +6738,289 @@ mod tests {
                 .unwrap()
                 .access_token,
             RENEWED
+        );
+    }
+
+    #[tokio::test]
+    async fn muse_rejects_unsupported_fields_and_wif() {
+        let context = test_context().await;
+        for (kind, rejected_fields) in [
+            (
+                "muse_api_key",
+                vec![
+                    ("warmup_enabled", json!(true), "warmup_unsupported_kind"),
+                    ("project_id", json!("project"), "unexpected_project_id"),
+                ],
+            ),
+            (
+                "muse_oauth",
+                vec![("project_id", json!("project"), "unexpected_project_id")],
+            ),
+        ] {
+            for (field, value, error) in rejected_fields {
+                let name = format!("rejected-{kind}-{field}");
+                let mut body = json!({"name": name, "kind": kind});
+                body[field] = value;
+                let (status, rejected) = create_upstream_response(&context, body).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{kind} {field}: {rejected}"
+                );
+                assert_eq!(rejected["error"], error, "{kind} {field}: {rejected}");
+                assert!(context.storage.get_by_name(&name).await.unwrap().is_none());
+            }
+        }
+        for body in [
+            json!({"name": "muse-workspace", "kind": "muse_api_key", "workspace_id": "wrkspc_01"}),
+            json!({"name": "muse-wif", "kind": "muse_api_key", "credential_mode": "wif"}),
+        ] {
+            let (status, rejected) = create_upstream_response(&context, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+            let name = body["name"].as_str().unwrap();
+            assert!(context.storage.get_by_name(name).await.unwrap().is_none());
+        }
+    }
+
+    /// Serves `GET /v1/models` and `POST /v1/messages/count_tokens` and records
+    /// every request, so a generation call would show up in the log.
+    async fn muse_probe_server(
+        models: (StatusCode, Value),
+        count_tokens: Arc<std::sync::Mutex<(StatusCode, Value)>>,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let app = Router::new().fallback(move |request: Request<AxumBody>| {
+            let call = format!("{} {}", request.method(), request.uri().path());
+            log.lock().unwrap().push(call.clone());
+            let (status, body) = match call.as_str() {
+                "GET /v1/models" => models.clone(),
+                "POST /v1/messages/count_tokens" => count_tokens.lock().unwrap().clone(),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, Value::Null),
+            };
+            async move {
+                assert_eq!(request.headers()["authorization"], "Bearer test-api-key");
+                for header in ["x-client-id", "x-tbh-session-id", "user-agent"] {
+                    assert!(!request.headers().contains_key(header), "{header}");
+                }
+                (status, Json(body))
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}/", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (base, calls, server)
+    }
+
+    async fn post_preflight(context: &TestContext, uri: &str, body: Value) -> Value {
+        let (status, body) = write_upstream_response(context, Method::POST, uri, None, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    #[tokio::test]
+    async fn muse_preflight_classifies_keys_without_any_generation_request() {
+        let models = || {
+            (
+                StatusCode::OK,
+                json!({"object": "list", "data": [
+                    {"id": "muse-image-1"}, {"id": "muse-voice-1"}, {"id": "muse-spark-1.3"},
+                ]}),
+            )
+        };
+        let error = |status, error_type: &str, code: Value| {
+            (
+                status,
+                json!({"error": {"message": "refused", "type": error_type, "code": code}}),
+            )
+        };
+        let unused = (StatusCode::INTERNAL_SERVER_ERROR, Value::Null);
+        for (models, counted, verdict, inference, call_count) in [
+            (
+                models(),
+                (StatusCode::OK, json!({"input_tokens": 1})),
+                "ok",
+                "ok",
+                2,
+            ),
+            (
+                models(),
+                error(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    json!("client_attestation_denied"),
+                ),
+                "ok",
+                "subscription_only",
+                2,
+            ),
+            (
+                models(),
+                error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    json!("rate_limit_exceeded"),
+                ),
+                "ok",
+                "ok_limited",
+                2,
+            ),
+            (
+                models(),
+                error(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    json!("model_not_found"),
+                ),
+                "ok",
+                "unverified",
+                2,
+            ),
+            (
+                models(),
+                error(
+                    StatusCode::PAYMENT_REQUIRED,
+                    "billing_error",
+                    json!("billing_not_configured"),
+                ),
+                "rejected",
+                "denied",
+                2,
+            ),
+            (
+                error(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    json!("invalid_api_key"),
+                ),
+                unused.clone(),
+                "rejected",
+                "denied",
+                1,
+            ),
+            (
+                (StatusCode::BAD_GATEWAY, Value::Null),
+                unused.clone(),
+                "unreachable",
+                "unverified",
+                1,
+            ),
+        ] {
+            let context = test_context().await;
+            let (base, calls, server) =
+                muse_probe_server(models, Arc::new(std::sync::Mutex::new(counted))).await;
+            let body = post_preflight(
+                &context,
+                PREFLIGHT_ROUTE,
+                json!({"api_key_value": "test-api-key", "kind": "muse_api_key", "base_url": base}),
+            )
+            .await;
+            server.abort();
+            assert_eq!(body["verdict"], verdict, "{body}");
+            assert_eq!(body["capabilities"]["inference"], inference, "{body}");
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), call_count, "{calls:?}");
+            assert_eq!(calls[0], "GET /v1/models");
+            assert!(
+                calls[1..]
+                    .iter()
+                    .all(|call| call == "POST /v1/messages/count_tokens"),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_recheck_clears_an_invalid_stop_and_keeps_the_subscription_mark() {
+        use cc_lb_storage_api::{ApiKeyInference, UpstreamHealthStateStore as _};
+
+        let context = test_context().await;
+        let denied = json!({"error": {
+            "message": "refused",
+            "type": "permission_error",
+            "code": "client_attestation_denied",
+        }});
+        let counted = Arc::new(std::sync::Mutex::new((StatusCode::FORBIDDEN, denied)));
+        let (base, calls, server) = muse_probe_server(
+            (
+                StatusCode::OK,
+                json!({"object": "list", "data": [{"id": "muse-spark-1.3"}]}),
+            ),
+            counted.clone(),
+        )
+        .await;
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("muse_api_key", None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let id = shell["id"].as_str().expect("upstream id");
+        let (status, installed) = write_upstream_response(
+            &context,
+            Method::PUT,
+            &format!("/admin/v1/upstreams/{id}/api-key"),
+            shell["spec_revision"].as_u64(),
+            json!({"api_key_value": "test-api-key", "base_url": base, "skip_preflight": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        let id: Uuid = id.parse().expect("uuid");
+        let record = context.storage.get_by_id(id).await.unwrap().unwrap();
+        assert!(
+            context
+                .storage
+                .record_api_key_stop(&cc_lb_storage_api::ApiKeyStop {
+                    upstream_id: id,
+                    revision: record.revision,
+                    billing_identity_revision: record.billing_identity_revision,
+                    reason: cc_lb_storage_api::ApiKeyStopReason::Invalid,
+                    billing_kind: None,
+                    model: String::new(),
+                    generation: Uuid::new_v4(),
+                    failures: 0,
+                })
+                .await
+                .unwrap()
+        );
+
+        let recheck = format!("/admin/v1/upstreams/{id}/preflight");
+        let first = post_preflight(&context, &recheck, Value::Null).await;
+        assert_eq!(first["verdict"], "ok", "{first}");
+        assert_eq!(first["capabilities"]["inference"], "subscription_only");
+        assert!(
+            context
+                .storage
+                .list_api_key_stops()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A free check that succeeds cannot withdraw Meta's refusal.
+        *counted.lock().unwrap() = (StatusCode::OK, json!({"input_tokens": 1}));
+        let second = post_preflight(&context, &recheck, Value::Null).await;
+        assert_eq!(second["capabilities"]["inference"], "subscription_only");
+        let details = context
+            .storage
+            .get_api_key_details(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            details.capabilities.inference,
+            ApiKeyInference::SubscriptionOnly
+        );
+        assert!(details.verified);
+        assert_eq!(details.last_error, None);
+        server.abort();
+        assert!(
+            calls.lock().unwrap().iter().all(|call| {
+                call == "GET /v1/models" || call == "POST /v1/messages/count_tokens"
+            })
         );
     }
 
@@ -6800,6 +7290,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muse_subscription_warmup_is_opt_in() {
+        for (requested, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let context = test_context().await;
+            let (status, body) =
+                create_upstream_response(&context, oauth_create_body("muse_oauth", requested))
+                    .await;
+            assert_eq!(status, StatusCode::CREATED, "{requested:?}: {body}");
+            assert_eq!(body["warmup_enabled"], expected, "{requested:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn create_upstream_preserves_explicitly_disabled_warmup_for_all_oauth_kinds() {
         for kind in ["anthropic_oauth", "openai_oauth", "gemini_oauth"] {
             let context = test_context().await;
@@ -7039,6 +7541,7 @@ mod tests {
             project_id: None,
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         }
     }
 

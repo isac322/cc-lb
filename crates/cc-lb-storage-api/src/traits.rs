@@ -2,13 +2,14 @@ use async_trait::async_trait;
 
 use crate::{
     ApiKeyMutation, AuditEntry, AuditPage, AuditPageQuery, AuditQueryScope, BackendKind,
-    CacheKeepaliveDecisionRow, ConfigDraftState, HistoryEntry, IssueParams,
+    CacheKeepaliveDecisionRow, ConfigDraftState, ConfigVersion, HistoryEntry, IssueParams,
     OverviewExcludedErrorBucket, PriceCatalogSnapshotFetch, RequestEvent,
     RequestEventHistogramBucket, RequestEventHistogramQuery, RequestEventKeyLastUsed,
     RequestEventKeyLastUsedQuery, RequestEventListItem, RequestEventListQuery,
     RequestEventProjections, RequestEventStreamFilters, RuntimeChangeNotifier, StorageError,
     StorageResult, StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun,
     anthropic_compatibility_kv::AnthropicCompatibilityKvStore,
+    async_job_settlement::AsyncJobSettlementStore,
     cache_keepalive_sessions::{CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStore},
     oauth_pkce::OAuthPkceStore,
     organization_metadata::OrganizationMetadataStore,
@@ -109,9 +110,10 @@ pub trait RequestEventStore: Send + Sync {
 
     /// Returns at most `min(limit, 500)` matching rows in `(after, until]`,
     /// ordered by ascending durable cursor. Cursor filters apply before the
-    /// limit, so a shorter page exhausts the matching rows within that range
-    /// and the backend's durable cursor horizon. Default filters include every
-    /// source kind, including renewals.
+    /// limit, so a shorter page exhausts the matching rows within that range.
+    /// `until` must come from `current_request_event_cursor` or
+    /// `request_event_stable_seq_ceiling`. Default filters include every source
+    /// kind, including renewals.
     async fn query_request_events_between_cursors(
         &self,
         after: u64,
@@ -175,6 +177,15 @@ pub trait RequestEventStore: Send + Sync {
         let _ = query;
         Err(StorageError::Fatal {
             message: "request_event_histogram is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
+    /// Returns the `list_ts_ms` of the oldest stored event, or `None` when
+    /// there is none. Must be an index lookup, whatever the history size.
+    async fn oldest_request_event_ts_ms(&self) -> StorageResult<Option<u64>> {
+        Err(StorageError::Fatal {
+            message: "oldest_request_event_ts_ms is not implemented for this storage backend"
                 .to_owned(),
         })
     }
@@ -262,6 +273,21 @@ pub trait UsageRollupStore: Send + Sync {
                 && principal_id.is_none_or(|id| id == row.principal)
         });
         Ok(rows)
+    }
+
+    /// Optional read that sums the rows selected by the filtered read into one row
+    /// per `grouping` value. `None` uses that raw read instead.
+    /// Dimensions other than `grouping` are blank (`Upstream` rows carry their first
+    /// bucket start), and cost components are reported as unrecorded.
+    async fn query_collapsed_usage_rollups(
+        &self,
+        _resolution: UsageRollupResolution,
+        _window: (u64, u64),
+        _upstream_ids: Option<&[uuid::Uuid]>,
+        _principal_id: Option<&str>,
+        _grouping: crate::UsageRollupGrouping,
+    ) -> StorageResult<Option<Vec<UsageRollup>>> {
+        Ok(None)
     }
 
     /// Optional optimized projection of the same rows selected by the filtered read.
@@ -459,13 +485,18 @@ pub trait ConfigStore: Send + Sync {
         validation: serde_json::Value,
     ) -> StorageResult<()>;
 
+    /// Records a saved version. `redacted_config` is stored as given, so the
+    /// caller must have removed every secret from it.
     async fn append_config_history(
         &self,
         revision: u64,
         applied_at_unix_secs: u64,
+        redacted_config: &serde_json::Value,
     ) -> StorageResult<()>;
 
     async fn list_config_history(&self, limit: usize) -> StorageResult<Vec<HistoryEntry>>;
+
+    async fn get_config_version(&self, revision: u64) -> StorageResult<Option<ConfigVersion>>;
 }
 
 #[async_trait]
@@ -572,6 +603,7 @@ pub trait Storage:
     + crate::upstream::WifRecheckStore
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
+    + AsyncJobSettlementStore
     + UpstreamHealthStateStore
     + RequestEventStore
     + CacheKeepaliveProjectionStore
@@ -611,6 +643,7 @@ impl<T> Storage for T where
         + crate::upstream::WifRecheckStore
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore
+        + AsyncJobSettlementStore
         + UpstreamHealthStateStore
         + RequestEventStore
         + CacheKeepaliveProjectionStore

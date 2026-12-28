@@ -162,6 +162,7 @@ impl ProxyHarness {
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
             record.id.as_bytes(),
         )
@@ -501,6 +502,60 @@ async fn oau_04_oauth_upstream_strips_client_workspace() {
         request.headers.get("authorization").map(String::as_str),
         Some(format!("Bearer {OAUTH_ACCESS_TOKEN}").as_str())
     );
+}
+
+/// A managed key is accepted in `x-api-key`, `x-goog-api-key`, or a bearer
+/// token. Whichever one carried it, the OAuth upstream sees only its own token.
+#[tokio::test]
+async fn oauth_upstream_never_receives_the_managed_key() {
+    let harness = ProxyHarness::new().await;
+    let upstream = harness.oauth_upstream("oauth").await;
+    let proxy = harness.proxy(&[&upstream]).await;
+    let carriers = [
+        ("x-api-key", proxy.managed_key.clone()),
+        ("x-goog-api-key", proxy.managed_key.clone()),
+        ("authorization", format!("Bearer {}", proxy.managed_key)),
+    ];
+
+    for (carrier, credential) in &carriers {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header(*carrier, credential)
+            .header("api-key", "client-credential")
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(Bytes::from_static(MESSAGE_BODY))
+            .expect("request builds");
+        let auth = proxy
+            .lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("managed key authenticates");
+        let response = proxy
+            .lifecycle
+            .handle(request, &auth)
+            .await
+            .expect("lifecycle responds");
+        assert_eq!(response.status(), StatusCode::OK, "{carrier}");
+        response.into_body().collect().await.expect("response body");
+    }
+
+    let requests = messages(&harness.recorder);
+    assert_eq!(requests.len(), carriers.len());
+    for (request, (carrier, _)) in requests.iter().zip(&carriers) {
+        for (name, value) in &request.headers {
+            assert!(
+                !value.contains(&proxy.managed_key) && value != "client-credential",
+                "key sent in {carrier} reached the upstream in {name}"
+            );
+        }
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {OAUTH_ACCESS_TOKEN}").as_str()),
+            "{carrier}"
+        );
+    }
 }
 
 /// ACC-07: the stored access snapshot never gates routing. A key Anthropic

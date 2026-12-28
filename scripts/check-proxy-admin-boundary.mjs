@@ -22,6 +22,7 @@ const FORBIDDEN_CARGO_CRATES = [
   'cc-lb-provider-gemini',
   'cc-lb-provider-vertex',
   'cc-lb-provider-xai',
+  'cc-lb-provider-muse',
   'cc-lb-providers',
   'cc-lb-control',
   'cc-lb-scheduler',

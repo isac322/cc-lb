@@ -4,6 +4,7 @@ use axum::{
 };
 
 pub(crate) mod api_key;
+pub(crate) mod connect;
 pub mod federation;
 pub mod keys;
 pub(crate) mod limit_resets;

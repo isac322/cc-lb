@@ -43,25 +43,21 @@ export function deriveOtherSetup(e: RequestEventWithPhase): number {
   return Math.max(
     0,
     e.proxy_setup_ms -
-      (e.auth_ms ?? 0) -
       (e.route_ms ?? 0) -
       (e.limit_reserve_ms ?? 0) -
       setupTimingTotal(e),
   );
 }
 
-// `proxy_setup_ms` wraps handle-entry → attempt-entry and includes auth,
-// route, limit reservation, the measured setup stages, and an unmeasured
-// residual. This helper returns the whole residual so group totals and SSE
-// marker offsets retain their existing meaning.
+// `proxy_setup_ms` covers request handling up to the dispatch, except shape and
+// sign: route, limit reservation, the measured setup stages, and an unmeasured
+// residual. Authentication runs earlier and is a stage of its own. This helper
+// returns the whole residual so group totals and SSE marker offsets agree.
 export function deriveSetupOverhead(e: RequestEventWithPhase): number {
   if (e._phase === 'partial' || e.proxy_setup_ms == null) return 0;
   return Math.max(
     0,
-    e.proxy_setup_ms -
-      (e.auth_ms ?? 0) -
-      (e.route_ms ?? 0) -
-      (e.limit_reserve_ms ?? 0),
+    e.proxy_setup_ms - (e.route_ms ?? 0) - (e.limit_reserve_ms ?? 0),
   );
 }
 export function deriveProxyTimelineDuration(e: RequestEventWithPhase): number {
@@ -81,13 +77,15 @@ export type LatencyResponsibilityKey =
   | 'cc-lb'
   | 'upstream-net'
   | 'upstream-wait'
+  | 'live-session'
   | 'unattributed'
   | 'renewal';
 
 export interface LatencyResponsibilityMeta {
   label: string;
   color: string;
-  description: string;
+  /** Only where the label alone would be misread. */
+  description?: string;
 }
 
 export const LATENCY_RESPONSIBILITY_META: Record<
@@ -95,43 +93,43 @@ export const LATENCY_RESPONSIBILITY_META: Record<
   LatencyResponsibilityMeta
 > = {
   downstream: {
-    label: 'Downstream',
+    label: 'Client',
     color: 'bg-series-latency-downstream',
-    description:
-      'Combines client pacing and downstream transit with runtime scheduling after handler entry. It is not a network RTT measurement.',
+    description: 'Not a network round-trip time.',
   },
   'cc-lb': {
     label: 'cc-lb',
     color: 'bg-series-latency-cclb',
-    description:
-      'Local request handling, routing, cache analysis, queueing, relay processing, and finalization.',
   },
   'upstream-net': {
-    label: 'Upstream net',
+    label: 'Connecting',
     color: 'bg-series-latency-net',
-    description:
-      'DNS resolution and TCP/TLS connection establishment. Reused connections report no connector timing.',
+    description: 'None when the connection is reused.',
   },
   'upstream-wait': {
-    label: 'Upstream wait',
+    label: 'Waiting for provider',
     color: 'bg-series-latency-wait',
+    description: 'Provider and network together.',
+  },
+  'live-session': {
+    label: 'Live session',
+    color: 'bg-neutral',
     description:
-      'Combines provider generation, upstream transit, and runtime scheduling. Those parts cannot be separated.',
+      'Open while the provider owed no answer. If the client never signals the end of its input, the wait for the first output counts here too.',
   },
   unattributed: {
-    label: 'Unattributed',
+    label: 'Not attributed',
     color:
       'bg-overlay-6 bg-[repeating-linear-gradient(45deg,_transparent_0_4px,_var(--color-border-strong)_4px_8px)]',
-    description:
-      'Time that cannot be assigned to one responsibility with the available timing witnesses.',
   },
   renewal: {
     label: 'Renewal cycle',
     color: 'bg-series-latency-cclb',
-    description:
-      'The complete cache-keepalive renewal cycle performed by the scheduler.',
   },
 };
+
+/** Name of unattributed time that is mostly the response itself. */
+export const RESPONSE_BODY_LABEL = 'Response body';
 
 export interface LatencyResponsibilityGroup extends LatencyResponsibilityMeta {
   key: LatencyResponsibilityKey;
@@ -159,6 +157,7 @@ export interface LatencyAttribution {
   ccLbMs: number;
   upstreamNetMs: number;
   upstreamWaitMs: number;
+  liveSessionMs: number;
   unattributedMs: number;
   isFinalRenewal: boolean;
   isCancelledPartial: boolean;
@@ -175,6 +174,19 @@ function timingField(
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
     ? value
     : null;
+}
+
+// Gemini serves WebSockets only for Live. An OpenAI Responses turn shares its
+// protocol and kind with OpenAI Realtime, but it always times local relay work,
+// which a Realtime connection never does. Only Muse serves audio WebSockets.
+function isLiveConnection(event: RequestEventWithPhase): boolean {
+  return (
+    event.protocol === 'websocket' &&
+    (event.event_kind === 'gemini_generate_content' ||
+      event.event_kind === 'audio' ||
+      (event.response_body_wait_ms != null &&
+        event.response_body_process_ms == null))
+  );
 }
 
 export function computeLatencyAttribution(
@@ -207,6 +219,7 @@ export function computeLatencyAttribution(
       ccLbMs: 0,
       upstreamNetMs: 0,
       upstreamWaitMs: 0,
+      liveSessionMs: 0,
       unattributedMs: 0,
       isFinalRenewal,
       isCancelledPartial: false,
@@ -249,8 +262,7 @@ export function computeLatencyAttribution(
   const hasSetupBreakdown = hasSetupTimingBreakdown(event);
   const proxySetupMs =
     proxySetupValue ??
-    (event.auth_ms ?? 0) +
-      (event.route_ms ?? 0) +
+    (event.route_ms ?? 0) +
       (event.limit_reserve_ms ?? 0) +
       (hasSetupBreakdown
         ? setupTimingTotal(event)
@@ -279,7 +291,7 @@ export function computeLatencyAttribution(
   const hasResponseBodyParent =
     event._phase === 'final' &&
     (event.stream_total_ms != null || event.upstream_body_ms != null);
-  const responseBodyOtherMs = hasResponseBodyParent
+  const responseBodyRemainderMs = hasResponseBodyParent
     ? Math.max(
         0,
         responseBodyMs -
@@ -288,8 +300,12 @@ export function computeLatencyAttribution(
           downstreamPollGapMs,
       )
     : 0;
+  const isLiveSession = hasResponseBodyParent && isLiveConnection(event);
+  const liveSessionMs = isLiveSession ? responseBodyRemainderMs : 0;
+  const responseBodyOtherMs = isLiveSession ? 0 : responseBodyRemainderMs;
   const downstreamMs = requestBodyWaitMs + downstreamPollGapMs;
   const ccLbMs =
+    (event.auth_ms ?? 0) +
     requestBodyProcessMs +
     proxySetupMs +
     (event.shape_ms ?? 0) +
@@ -305,10 +321,7 @@ export function computeLatencyAttribution(
       ? 0
       : Math.max(
           0,
-          proxySetupMs -
-            (event.auth_ms ?? 0) -
-            (event.route_ms ?? 0) -
-            (event.limit_reserve_ms ?? 0),
+          proxySetupMs - (event.route_ms ?? 0) - (event.limit_reserve_ms ?? 0),
         );
   const requestBodyTimingOutsideParent =
     timingField(event, 'request_body_read_ms') == null
@@ -323,7 +336,6 @@ export function computeLatencyAttribution(
           0,
           totalMs -
             stageGroups.accounted -
-            retryOverheadMs -
             setupTimingOutsideParent -
             requestBodyTimingOutsideParent -
             responseBodyTimingOutsideParent,
@@ -371,6 +383,15 @@ export function computeLatencyAttribution(
       timingField(event, 'upstream_ttfb_ms') != null ||
         responseBodyWaitValue != null,
     ],
+    ...(isLiveSession
+      ? [
+          ['live-session', liveSessionMs, true] as [
+            LatencyResponsibilityKey,
+            number,
+            boolean,
+          ],
+        ]
+      : []),
     [
       'unattributed',
       unattributedMs,
@@ -401,6 +422,7 @@ export function computeLatencyAttribution(
     ccLbMs,
     upstreamNetMs,
     upstreamWaitMs,
+    liveSessionMs,
     unattributedMs,
     isFinalRenewal,
     isCancelledPartial,
@@ -409,6 +431,11 @@ export function computeLatencyAttribution(
     responsibilities: responsibilityValues.map(([key, valueMs, observed]) => ({
       key,
       ...LATENCY_RESPONSIBILITY_META[key],
+      // Older events time the response as a whole. That is the response being
+      // sent, not a gap in the measurement.
+      ...(key === 'unattributed' && responseBodyOtherMs > unattributedMs / 2
+        ? { label: RESPONSE_BODY_LABEL }
+        : null),
       valueMs,
       observed,
     })),
@@ -418,25 +445,27 @@ export function computeLatencyAttribution(
 export function latencyResponsibilityDescription(
   key: LatencyResponsibilityKey,
   attribution: LatencyAttribution,
-): string {
-  const details = [LATENCY_RESPONSIBILITY_META[key].description];
-  if (key !== 'unattributed') return details[0];
-  if (attribution.retryOverheadMs > 0) {
-    details.push(
-      'Retry overhead is one aggregate across prior attempts; its cc-lb, network, and upstream portions cannot be separated.',
-    );
-  }
+): string | undefined {
+  if (key !== 'unattributed')
+    return LATENCY_RESPONSIBILITY_META[key].description;
+  const retried = attribution.retryOverheadMs > 0;
+  const withRetries = 'It also holds the time of earlier attempts.';
   if (
-    attribution.requestBodyOtherMs > 0 ||
+    attribution.responsibilities.some(
+      (group) => group.label === RESPONSE_BODY_LABEL,
+    )
+  ) {
+    const parts = 'Provider, network and client together.';
+    return retried ? `${parts} ${withRetries}` : parts;
+  }
+  if (!retried) return undefined;
+  return attribution.requestBodyOtherMs > 0 ||
     attribution.responseBodyOtherMs > 0 ||
     attribution.topLevelResidualMs > 0
-  ) {
-    details.push(
-      'Residual time has no finer timing witness available for responsibility attribution.',
-    );
-  }
-  return details.join(' ');
+    ? withRetries
+    : 'All earlier attempts together.';
 }
+
 export function computeStageGroups(e: RequestEventWithPhase): StageGroups {
   if (e._phase === 'partial') {
     return {
@@ -476,7 +505,8 @@ export function computeStageGroups(e: RequestEventWithPhase): StageGroups {
     setupOverhead +
     (e.shape_ms ?? 0) +
     (e.sign_ms ?? 0);
-  const wait = (e.bulkhead_wait_ms ?? 0) + (e.dns_ms ?? 0);
+  const wait =
+    (e.retry_overhead_ms ?? 0) + (e.bulkhead_wait_ms ?? 0) + (e.dns_ms ?? 0);
   const upstreamPostHandshake = Math.max(
     0,
     (e.upstream_ttfb_ms ?? 0) -

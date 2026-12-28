@@ -76,6 +76,7 @@ fn install_regression_catalog() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });

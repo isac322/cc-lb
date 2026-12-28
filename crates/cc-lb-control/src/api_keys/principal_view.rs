@@ -34,6 +34,7 @@ pub struct ProviderFilterChains {
     pub openai: Vec<Arc<dyn FilterPlugin>>,
     pub gemini: Vec<Arc<dyn FilterPlugin>>,
     pub xai: Vec<Arc<dyn FilterPlugin>>,
+    pub muse: Vec<Arc<dyn FilterPlugin>>,
 }
 
 impl ProviderFilterChains {
@@ -43,6 +44,7 @@ impl ProviderFilterChains {
             Provider::Openai => &self.openai,
             Provider::Gemini => &self.gemini,
             Provider::Xai => &self.xai,
+            Provider::Muse => &self.muse,
         }
     }
 
@@ -52,6 +54,7 @@ impl ProviderFilterChains {
             Provider::Openai => &mut self.openai,
             Provider::Gemini => &mut self.gemini,
             Provider::Xai => &mut self.xai,
+            Provider::Muse => &mut self.muse,
         }
     }
 }

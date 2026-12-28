@@ -83,7 +83,9 @@ fn upstream(provider: ProviderFamily) -> Upstream {
     let base_url = Some(Box::from("https://example.test"));
     match provider {
         ProviderFamily::Anthropic => Upstream::AnthropicDirect { base_url },
-        ProviderFamily::Openai | ProviderFamily::Xai => Upstream::OpenaiDirect { base_url },
+        ProviderFamily::Openai | ProviderFamily::Xai | ProviderFamily::Muse => {
+            Upstream::OpenaiDirect { base_url }
+        }
         ProviderFamily::Gemini => Upstream::GeminiDirect { base_url },
     }
 }
@@ -127,7 +129,7 @@ fn sample_response(provider: ProviderFamily) -> TransformResponseRequest {
         response_headers: Box::new([header("application/json")]),
         body: Box::from(match provider {
             ProviderFamily::Anthropic => &br#"{"content":[]}"#[..],
-            ProviderFamily::Openai | ProviderFamily::Xai => {
+            ProviderFamily::Openai | ProviderFamily::Xai | ProviderFamily::Muse => {
                 &br#"{"id":"resp_probe","output":[]}"#[..]
             }
             ProviderFamily::Gemini => &br#"{"candidates":[]}"#[..],
@@ -149,12 +151,14 @@ fn sample_sse(provider: ProviderFamily) -> TransformSseEventRequest {
         event: SseEvent {
             event: Box::from(match provider {
                 ProviderFamily::Anthropic => "content_block_start",
-                ProviderFamily::Openai | ProviderFamily::Xai => "response.created",
+                ProviderFamily::Openai | ProviderFamily::Xai | ProviderFamily::Muse => {
+                    "response.created"
+                }
                 ProviderFamily::Gemini => "",
             }),
             data: Box::from(match provider {
                 ProviderFamily::Anthropic => &br#"{"type":"content_block_start"}"#[..],
-                ProviderFamily::Openai | ProviderFamily::Xai => {
+                ProviderFamily::Openai | ProviderFamily::Xai | ProviderFamily::Muse => {
                     &br#"{"type":"response.created","response":{"id":"resp_probe","output":[]}}"#[..]
                 }
                 ProviderFamily::Gemini => &br#"{"candidates":[]}"#[..],
@@ -174,6 +178,7 @@ fn sample_frame(provider: ProviderFamily) -> TransformRealtimeFrameRequest {
                 "/v1/realtime"
             }
             ProviderFamily::Gemini => "/v1beta.BidiGenerateContent",
+            ProviderFamily::Muse => "/v1/voice/realtime",
         }),
         canonical_model_id: Box::from(sample_model(provider)),
         direction: Box::from("provider_to_client"),

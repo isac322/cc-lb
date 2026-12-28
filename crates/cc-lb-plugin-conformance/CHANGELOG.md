@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Muse fixtures for every provider-qualified hook, plus `sample_filter_request_v5` and `PluginSession::call_filter_v5` for Filter Wire V5.
+
 ## [0.5.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-conformance-v0.4.0...cc-lb-plugin-conformance-v0.5.0) - 2026-12-07
 
 ### Added

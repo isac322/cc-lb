@@ -53,8 +53,9 @@ pub(crate) const UPSTREAM_ACCOUNT_READ: &str = "upstreams:read_account";
 #[derive(Clone, Copy)]
 pub(crate) struct GrantedProjection(pub &'static str);
 
-const ORDINARY_ROUTES: [Route; 117] = [
+const ORDINARY_ROUTES: [Route; 122] = [
     route!(GET "/auth/session", RouteRule::Session),
+    route!(GET "/connect", RouteRule::Session),
     route!(GET "/audit" => "audit_logs:read"),
     route!(GET "/config/editor" => "config:read"),
     route!(PUT "/config/draft" => "config:update"),
@@ -62,10 +63,12 @@ const ORDINARY_ROUTES: [Route; 117] = [
     route!(POST "/config/save" => "config:update"),
     route!(POST "/config/draft/download" => "config:export"),
     route!(GET "/config/history" => "config:read"),
+    route!(GET "/config/history/{revision}" => "config:read"),
     route!(GET "/dashboard/summary" => "usage:read"),
     route!(GET "/dashboard/usage" => "usage:read"),
     route!(GET "/events/recent" => "request_events:list"),
     route!(GET "/events/histogram" => "request_events:list"),
+    route!(GET "/events/oldest" => "request_events:list"),
     route!(GET "/events/delta" => "request_events:get"),
     route!(GET "/events/stream" => "request_events:get"),
     route!(GET "/events/detail" => "request_events:get"),
@@ -152,6 +155,8 @@ const ORDINARY_ROUTES: [Route; 117] = [
     route!(GET "/federation/issuers/{id}" => "federation_issuers:read"),
     route!(PATCH "/federation/issuers/{id}" => "federation_issuers:write"),
     route!(DELETE "/federation/issuers/{id}" => "federation_issuers:write"),
+    route!(GET "/federation/connect" => "federation_issuers:read"),
+    route!(PUT "/federation/connect" => "federation_issuers:write"),
     route!(GET "/federation/rules" => "federation_rules:read"),
     route!(POST "/federation/rules" => "federation_rules:write"),
     route!(GET "/federation/rules/{id}" => "federation_rules:read"),
@@ -376,9 +381,10 @@ mod tests {
                     RouteRule::Management(names) => {
                         assert!(names.iter().all(|name| CATALOG.permission(name).is_some()))
                     }
-                    RouteRule::Session => {
-                        assert_eq!((method, path), ("GET", "/admin/v1/auth/session"))
-                    }
+                    RouteRule::Session => assert!(matches!(
+                        (method, path),
+                        ("GET", "/admin/v1/auth/session" | "/admin/v1/connect")
+                    )),
                     RouteRule::ModeTransition => {
                         assert!(
                             MANAGER

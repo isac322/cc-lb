@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
+    FederationConnectChange, FederationConnectChoice, FederationConnectRecord,
     FederationIssuerCreate, FederationIssuerRecord, FederationIssuerUpdate, FederationMappingMode,
     FederationMatchClaims, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
     FederationSigningKeyCreate, FederationSigningKeyRecord, FederationStore, JitIdentityOutcome,
@@ -231,6 +232,7 @@ impl FederationStore for PostgresStorage {
         expected_revision: u64,
     ) -> StorageResult<bool> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        lock_connect(&mut tx).await?;
         let Some(current_rev) = sqlx::query_scalar::<_, i64>(
             "SELECT revision FROM federation_issuers_v1 WHERE id = $1 FOR UPDATE",
         )
@@ -250,6 +252,15 @@ impl FederationStore for PostgresStorage {
             )));
         }
 
+        // The foreign keys drop the issuer from the choice; count that change.
+        sqlx::query(
+            "UPDATE federation_connect_v1 SET revision = revision + 1 WHERE default_issuer_id = $1 OR EXISTS (SELECT 1 FROM federation_connect_hidden_v1 WHERE issuer_id = $1)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
         let result =
             sqlx::query("DELETE FROM federation_issuers_v1 WHERE id = $1 AND revision = $2")
                 .bind(id)
@@ -264,6 +275,64 @@ impl FederationStore for PostgresStorage {
         notify_federation_changed(&mut tx, id).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(true)
+    }
+
+    async fn get_federation_connect(&self) -> StorageResult<FederationConnectRecord> {
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
+        read_connect(&mut conn).await
+    }
+
+    async fn update_federation_connect(
+        &self,
+        expected_revision: u64,
+        choice: FederationConnectChoice,
+    ) -> StorageResult<FederationConnectChange> {
+        choice.validate()?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        lock_connect(&mut tx).await?;
+        let current = read_connect(&mut tx).await?;
+        if current.revision != expected_revision {
+            return Err(conflict(format!(
+                "federation connect revision conflict; current revision is {}",
+                current.revision
+            )));
+        }
+        let unknown: Option<String> = sqlx::query_scalar(
+            "SELECT wanted FROM unnest($1::text[]) AS wanted WHERE NOT EXISTS (SELECT 1 FROM federation_issuers_v1 WHERE id = wanted) LIMIT 1",
+        )
+        .bind(choice.issuer_ids())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if let Some(id) = unknown {
+            return Err(choice.unknown_issuer(&id));
+        }
+        sqlx::query(
+            "UPDATE federation_connect_v1 SET default_issuer_id = $1, revision = revision + 1 WHERE id = 1",
+        )
+        .bind(&choice.default_issuer_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::query("DELETE FROM federation_connect_hidden_v1")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::query(
+            "INSERT INTO federation_connect_hidden_v1 (issuer_id) SELECT unnest($1::text[])",
+        )
+        .bind(choice.hidden_issuer_ids.iter().collect::<Vec<_>>())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(FederationConnectChange {
+            before: current.choice,
+            after: FederationConnectRecord {
+                choice,
+                revision: expected_revision + 1,
+            },
+        })
     }
 
     // Rule writes lock the issuer before updating a rule row so they serialize
@@ -1176,6 +1245,33 @@ fn validate_signing_key_create(input: &FederationSigningKeyCreate) -> StorageRes
         &input.private_key_ciphertext,
     )?;
     Ok(())
+}
+
+/// Serializes writes of the Connect choice with issuer deletes. Always the
+/// first lock taken, so the two cannot deadlock over an issuer row.
+async fn lock_connect(conn: &mut sqlx::PgConnection) -> StorageResult<()> {
+    sqlx::query("SELECT id FROM federation_connect_v1 WHERE id = 1 FOR UPDATE")
+        .execute(conn)
+        .await
+        .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+async fn read_connect(conn: &mut sqlx::PgConnection) -> StorageResult<FederationConnectRecord> {
+    let (default_issuer_id, hidden, revision): (Option<String>, Vec<String>, i64) =
+        sqlx::query_as(
+            "SELECT default_issuer_id, ARRAY(SELECT issuer_id FROM federation_connect_hidden_v1), revision FROM federation_connect_v1 WHERE id = 1",
+        )
+        .fetch_one(conn)
+        .await
+        .map_err(map_sqlx_error)?;
+    Ok(FederationConnectRecord {
+        choice: FederationConnectChoice {
+            default_issuer_id,
+            hidden_issuer_ids: hidden.into_iter().collect(),
+        },
+        revision: i64_to_u64(revision, "federation_connect.revision")?,
+    })
 }
 
 fn issuer_from_row(row: PgRow) -> StorageResult<FederationIssuerRecord> {

@@ -221,7 +221,8 @@ describe('useWarmupAttempts', () => {
     expect(olderUrl.searchParams.get('before')).toBe('older-page');
 
     rerender({ sinceUnixSecs: since7d });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // The attempts of the old range stay until the new ones arrive.
+    await waitFor(() => expect(result.current.isPlaceholderData).toBe(false));
     expect(result.current.data?.pages).toHaveLength(1);
     expect(result.current.data?.pageParams).toEqual([undefined]);
     const weekUrl = new URL(
@@ -232,7 +233,7 @@ describe('useWarmupAttempts', () => {
     expect(weekUrl.searchParams.has('before')).toBe(false);
 
     rerender({ sinceUnixSecs: undefined });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.isPlaceholderData).toBe(false));
     expect(result.current.data?.pages).toHaveLength(1);
     expect(result.current.data?.pageParams).toEqual([undefined]);
     const allUrl = new URL(

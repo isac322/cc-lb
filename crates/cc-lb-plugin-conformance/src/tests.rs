@@ -4,7 +4,7 @@ use super::{ConformanceSuite, fixtures};
 use cc_lb_plugin_wire::{
     ProviderFamily, WireVersion,
     schema::{HookKind, WireSchema},
-    v2, v3, v4,
+    v2, v3, v4, v5,
 };
 use rkyv::rancor::Error as RkyvError;
 
@@ -105,7 +105,7 @@ fn run_sends_priority_service_tier_to_filter() {
     // Given
     let wasm = std::fs::read(wasm_fixture_path("wasmtime_filter_service_tier.wasm"))
         .expect("runtime build script produces filter service-tier fixture");
-    let suite = ConformanceSuite::for_filter(&wasm);
+    let suite = ConformanceSuite::for_filter_provider(&wasm, ProviderFamily::Anthropic);
 
     // When / Then
     suite.run();
@@ -131,7 +131,7 @@ fn dual_slot_artifact_preserves_native_requests_and_independent_roles() {
 
     let wasm = std::fs::read(wasm_fixture_path("wasmtime_dual_slot.wasm"))
         .expect("runtime build script must produce the dual-slot fixture");
-    let cases: [(ProviderFamily, &str, &[u8]); 3] = [
+    let cases: [(ProviderFamily, &str, &[u8]); 4] = [
         (
             ProviderFamily::Openai,
             "/v1/responses",
@@ -146,6 +146,11 @@ fn dual_slot_artifact_preserves_native_requests_and_independent_roles() {
             ProviderFamily::Xai,
             "/v1/responses",
             br#"{"model":"grok-4","input":[{"role":"user","content":"keep  two spaces"}],"stream":false}"#,
+        ),
+        (
+            ProviderFamily::Muse,
+            "/v1/responses",
+            br#"{"model":"muse-spark-1.3","input":[{"role":"user","content":"keep  two spaces"}],"stream":false}"#,
         ),
     ];
 
@@ -287,6 +292,11 @@ fn provider_fixtures_use_native_upstreams_and_no_credentials() {
     assert_eq!(xai.path.as_ref(), "/v1/responses");
     assert_eq!(xai.body.as_ref(), br#"{"model":"grok-4","input":"probe"}"#);
     assert!(matches!(xai.upstream, v2::Upstream::OpenaiDirect { .. }));
+
+    let muse = fixtures::sample_shape_request_v2(ProviderFamily::Muse);
+    assert_eq!(muse.upstream_identity.provider.as_ref(), "muse");
+    assert_eq!(muse.path.as_ref(), "/v1/responses");
+    assert!(matches!(muse.upstream, v2::Upstream::OpenaiDirect { .. }));
 }
 
 #[test]
@@ -296,6 +306,7 @@ fn v3_filter_fixture_uses_provider_upstream_kind_and_service_tier() {
         (ProviderFamily::Openai, "openai_api_key"),
         (ProviderFamily::Gemini, "gemini_api_key"),
         (ProviderFamily::Xai, "xai_api_key"),
+        (ProviderFamily::Muse, "muse_api_key"),
     ] {
         let request = fixtures::sample_filter_request_v3(provider);
         assert_eq!(request.service_tier.as_deref(), Some("priority"));
@@ -319,6 +330,11 @@ fn v2_realtime_frame_fixture_uses_provider_native_identity_and_path() {
             "gemini-live",
         ),
         (ProviderFamily::Xai, "/v1/realtime", "grok-4"),
+        (
+            ProviderFamily::Muse,
+            "/v1/voice/realtime",
+            "muse-realtime-voice",
+        ),
     ] {
         let request = fixtures::sample_transform_realtime_frame_request_v2(provider);
         assert_eq!(request.request_path.as_ref(), expected_path);
@@ -381,6 +397,7 @@ fn frame_only_run_selects_each_qualified_provider_export() {
             ProviderFamily::Openai,
             ProviderFamily::Gemini,
             ProviderFamily::Xai,
+            ProviderFamily::Muse,
         ],
         &cc_lb_plugin_wire::v2::TransformRealtimeFrameResult::Unchanged,
         None,
@@ -389,6 +406,7 @@ fn frame_only_run_selects_each_qualified_provider_export() {
     ConformanceSuite::for_shape_provider(&wasm, ProviderFamily::Openai).run();
     ConformanceSuite::for_shape_provider(&wasm, ProviderFamily::Gemini).run();
     ConformanceSuite::for_shape_provider(&wasm, ProviderFamily::Xai).run();
+    ConformanceSuite::for_shape_provider(&wasm, ProviderFamily::Muse).run();
 }
 
 #[test]
@@ -498,6 +516,8 @@ fn prelude_exports_provider_conformance_surface() {
     let _: TransformSseEventResultV2 = TransformSseEventResultV2::Unchanged;
     let _: FilterRequestV4 = sample_filter_request_v4(ProviderFamily::Xai);
     let _: NativeCachePricingProviderV4 = NativeCachePricingProviderV4::Xai;
+    let _: FilterRequestV5 = sample_filter_request_v5(ProviderFamily::Muse);
+    let _: NativeCachePricingProviderV5 = NativeCachePricingProviderV5::Muse;
 }
 
 #[test]
@@ -510,6 +530,7 @@ fn v4_filter_fixture_uses_xai_native_pricing_provider_and_round_trips() {
         rkyv::access::<v4::ArchivedFilterRequest, RkyvError>(&bytes).expect("access V4 fixture");
     let owned: v4::FilterRequest = rkyv::deserialize::<v4::FilterRequest, RkyvError>(archived)
         .expect("deserialize V4 fixture");
+    assert_eq!(owned.now_unix_millis, 1_700_000_000_123);
     assert_eq!(
         owned.native_pricing.provider,
         v4::NativeCachePricingProvider::Xai
@@ -523,6 +544,91 @@ fn v4_filter_fixture_uses_xai_native_pricing_provider_and_round_trips() {
         owned.native_pricing.rates[1].micros_per_million,
         Some(500_000)
     );
+}
+
+#[test]
+fn filter_fixtures_identify_muse_pricing_only_on_v5() {
+    let v3_muse = fixtures::sample_filter_request_v3(ProviderFamily::Muse);
+    assert_eq!(
+        v3_muse.native_pricing.provider,
+        v3::NativeCachePricingProvider::Unknown
+    );
+    let v4_muse = fixtures::sample_filter_request_v4(ProviderFamily::Muse);
+    assert_eq!(
+        v4_muse.native_pricing.provider,
+        v4::NativeCachePricingProvider::Unknown
+    );
+    let v5_muse = fixtures::sample_filter_request_v5(ProviderFamily::Muse);
+    let bytes = rkyv::to_bytes::<RkyvError>(&v5_muse).expect("encode V5 fixture");
+    let owned =
+        rkyv::from_bytes::<v5::FilterRequest, RkyvError>(&bytes).expect("decode V5 fixture");
+    assert_eq!(owned.candidates[0].kind.as_ref(), "muse_api_key");
+    assert_eq!(
+        owned.native_pricing.provider,
+        v5::NativeCachePricingProvider::Muse
+    );
+    assert_eq!(owned.native_pricing.rates.len(), 2);
+}
+
+#[test]
+fn muse_filter_conformance_session_runs_on_every_supported_wire() {
+    let response = v2::FilterResponse {
+        results: Box::new([v2::PerCandidateReason {
+            upstream_id: Box::from("conformance-upstream"),
+            decision: Box::from("accept"),
+            reason: Box::from("muse-ok"),
+        }]),
+    };
+    let output = rkyv::to_bytes::<RkyvError>(&response).expect("encode filter response");
+    let data: String = output.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let packed = cc_lb_plugin_wire::schema::pack_ret(16, output.len() as u32) as i64;
+    for (version, fingerprint) in [
+        (
+            WireVersion::V3,
+            <v3::FilterRequest as WireSchema>::FINGERPRINT,
+        ),
+        (
+            WireVersion::V4,
+            <v4::FilterRequest as WireSchema>::FINGERPRINT,
+        ),
+        (
+            WireVersion::V5,
+            <v5::FilterRequest as WireSchema>::FINGERPRINT,
+        ),
+    ] {
+        let mut bytes = wat::parse_str(format!(
+            "(module (memory (export \"memory\") 1) \
+             (data (i32.const 16) \"{data}\") \
+             (func (export \"cc_lb_alloc\") (param i32 i32) (result i32) i32.const 8192) \
+             (func (export \"cc_lb_free\") (param i32 i32 i32)) \
+             (func (export \"cc_lb_filter_muse\") (param i32 i32) (result i64) i64.const {packed}))"
+        ))
+        .expect("valid muse filter wat");
+        let metadata = format!(
+            r#"{{"name":"conformance-muse","version":"1.0.0","description":"conformance muse","usage":"conformance muse","hooks":{{"filter_muse":{{"wire_version":{},"description":"muse","usage":"muse","mode":"active"}}}}}}"#,
+            version.as_u8()
+        );
+        custom_section(&mut bytes, "cc_lb.plugin.v2", metadata.as_bytes());
+        custom_section(
+            &mut bytes,
+            &format!("cc_lb.schema.filter.{version}"),
+            &fingerprint,
+        );
+
+        let suite = ConformanceSuite::for_filter_provider(&bytes, ProviderFamily::Muse);
+        assert_eq!(
+            suite.inspect().hook_versions.get(&HookKind::Filter),
+            Some(&version)
+        );
+        suite.assert_recognisable_by_current_host();
+        suite.run();
+        if version == WireVersion::V5 {
+            let decoded = suite
+                .session()
+                .call_filter_v5(fixtures::sample_filter_request_v5(ProviderFamily::Muse));
+            assert_eq!(decoded.results[0].reason.as_ref(), "muse-ok");
+        }
+    }
 }
 
 #[test]

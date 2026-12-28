@@ -217,6 +217,7 @@ mod tests {
                 location: "us-central1".into(),
             },
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         }
     }
 

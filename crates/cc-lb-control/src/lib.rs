@@ -18,6 +18,8 @@ pub mod event_bus;
 pub mod gemini_cache;
 pub mod gemini_period_unknown_quota;
 pub mod model_support;
+pub mod muse_key_exchange;
+pub mod muse_subscription;
 pub mod openai_limit_resets;
 pub mod openai_org_api;
 pub mod post_commit;
@@ -77,7 +79,7 @@ pub use traits::{
     NoopPromptCacheObservationSink, NoopSubscriptionQuotaCache, PromptCacheObservationEnqueueError,
     PromptCacheObservationSinkLike, SubscriptionQuotaCacheLike,
 };
-pub use upstream_validation::validate_upstream;
+pub use upstream_validation::{has_decryptable_oauth_credential, validate_upstream};
 pub use warmup_ports::{
     LimitResetUsageRefresh, LimitResetUsageRefreshPort, WarmupWindowCheck, WarmupWindowVerifier,
 };

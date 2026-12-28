@@ -1646,15 +1646,17 @@ fn provider_as_str(provider: Provider) -> &'static str {
         Provider::Openai => "openai",
         Provider::Gemini => "gemini",
         Provider::Xai => "xai",
+        Provider::Muse => "muse",
     }
 }
 
-fn parse_provider(value: &str) -> Option<Provider> {
+pub(super) fn parse_provider(value: &str) -> Option<Provider> {
     match value {
         "anthropic" => Some(Provider::Anthropic),
         "openai" => Some(Provider::Openai),
         "gemini" => Some(Provider::Gemini),
         "xai" => Some(Provider::Xai),
+        "muse" => Some(Provider::Muse),
         _ => None,
     }
 }

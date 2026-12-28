@@ -240,6 +240,32 @@ fn costs_more_than_five_percent_choose_cheaper_candidate() {
 }
 
 #[test]
+fn gemini_implicit_reads_use_native_rates_before_oauth_selection() {
+    let mut warm = with_cache_tokens(
+        on_pace_candidate("warm", 2),
+        CacheTokenEstimate {
+            read: 8_000,
+            ..CacheTokenEstimate::zero()
+        },
+    );
+    warm.kind = UpstreamKind::GeminiOauth;
+    warm.cache_score.as_mut().unwrap().ambiguity_reason =
+        Some("gemini_implicit_prefix_estimate".to_owned());
+    let mut cold = urgent_candidate("cold", 1);
+    cold.kind = UpstreamKind::GeminiOauth;
+    cold.cache_score = None;
+    let mut pricing = native_pricing(Some(750_000), Some(75_000));
+    pricing.native.as_mut().unwrap().provider = NativeCachePricingProvider::Gemini;
+    assert_eq!(candidate_cache_value_micros(&warm, &pricing), Some(5_400));
+    let mut ctx = ctx_with_request_id("gemini-3.8-flash", "gemini-cost");
+    ctx.cache_pricing = pricing;
+    let winner = filter_at_t0()
+        .filter(&ctx, &principal(), &[cold, warm.clone()])
+        .unwrap();
+    assert_eq!(winner.kept_upstream_ids, [warm.upstream_id]);
+}
+
+#[test]
 fn native_observation_respects_the_five_percent_cost_gate() {
     // Given: a native warm candidate and an urgent candidate with no observed
     // warmth, the shared native baseline makes the urgent candidate costlier.

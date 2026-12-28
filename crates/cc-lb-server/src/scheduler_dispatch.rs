@@ -4,6 +4,7 @@ mod cron;
 mod http;
 mod limit_resets;
 mod model_support;
+mod muse_usage;
 mod oauth;
 mod outcomes;
 mod storage;

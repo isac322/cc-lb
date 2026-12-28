@@ -20,12 +20,12 @@ export const USAGE_CATEGORIES = [
   },
   {
     key: 'cache_create_5m',
-    label: 'Cache create 5m',
+    label: 'Cache write 5m',
     color: 'var(--color-series-cache-create-5m)',
   },
   {
     key: 'cache_create_1h',
-    label: 'Cache create 1h',
+    label: 'Cache write 1h',
     color: 'var(--color-series-cache-create-1h)',
   },
   {
@@ -38,7 +38,11 @@ export const USAGE_CATEGORIES = [
     label: 'Cache write 12h',
     color: 'var(--color-series-cache-create-1h)',
   },
-  { key: 'input', label: 'Input', color: 'var(--color-series-input)' },
+  {
+    key: 'input',
+    label: 'Uncached input',
+    color: 'var(--color-series-input)',
+  },
   { key: 'output', label: 'Output', color: 'var(--color-series-output)' },
 ] as const;
 

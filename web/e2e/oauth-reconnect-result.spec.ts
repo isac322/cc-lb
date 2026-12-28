@@ -2,7 +2,7 @@ import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { expect, test, type Locator, type Page, uiSdkFor } from './ui-sdk';
 import { catalogWithoutWif } from './upstreamCatalog';
 
-type Provider = 'anthropic' | 'openai' | 'gemini';
+type Provider = 'anthropic' | 'openai' | 'gemini' | 'muse';
 type Scenario = 'same' | 'different' | 'mismatch' | 'unknown' | 'lifetime';
 
 type CurrentCase = {
@@ -26,7 +26,9 @@ function upstream(provider: Provider) {
         ? 'https://api.anthropic.com'
         : provider === 'openai'
           ? 'https://api.openai.com'
-          : 'https://generativelanguage.googleapis.com',
+          : provider === 'muse'
+            ? 'https://api.meta.ai'
+            : 'https://generativelanguage.googleapis.com',
     warmup_enabled: false,
     warmup_dialect_plugin: null,
     status: {
@@ -74,7 +76,10 @@ function completionFor(current: CurrentCase) {
       : 'refreshing',
     long_lived_fallback: false,
     fallback_reason: null,
-    granted_expires_in_secs: null,
+    granted_expires_in_secs:
+      current.scenario === 'lifetime' && current.provider === 'anthropic'
+        ? 365 * 86_400
+        : null,
   };
 }
 
@@ -181,6 +186,21 @@ async function installFixtures(page: Page, current: CurrentCase) {
     }
     if (pathname === '/admin/v1/subscription-quotas/series')
       return json(200, { since_unix_secs: 0, until_unix_secs: 0, bucket_secs: 60, source: 'merged', series: [] });
+    if (current.provider === 'muse' && method === 'POST') {
+      if (pathname === `/admin/v1/upstreams/${UPSTREAM_ID}/oauth/start`)
+        return json(200, {
+          authorize_url: null,
+          verification_url: 'https://auth.meta.com/oauth/device/',
+          user_code: 'ABCD-EFGH',
+          poll_interval_secs: 1,
+          state_token: 'qa-state-token',
+          provider: 'muse',
+          flow: 'device_code',
+          expires_at_unix_secs: Math.floor(Date.now() / 1000) + 600,
+        });
+      if (pathname === `/admin/v1/upstreams/${UPSTREAM_ID}/oauth/complete`)
+        return json(202, { status: 'pending', poll_interval_secs: 1 });
+    }
     if (pathname === `/admin/v1/upstreams/${UPSTREAM_ID}/oauth/start` && method === 'POST')
       return json(200, {
         authorize_url: 'https://provider.example/oauth/authorize?state=qa-state',
@@ -223,6 +243,11 @@ function openReconnectDialogs(page: Page, provider: Provider) {
     label: `Reconnect ${provider} reconnect QA`,
     state: { open: true },
   });
+}
+
+/** The dialog has left history too, so that a new page load is not undone. */
+async function expectNoOverlayEntry(page: Page) {
+  await expect.poll(() => page.evaluate(() => window.history.state?.overlayEntry)).toBeUndefined();
 }
 
 async function openReconnect(page: Page, current: CurrentCase) {
@@ -297,31 +322,27 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
           await expect(dialog).toContainText('Now');
           await expect(dialog).toContainText('bills the new account');
         } else if (current.scenario === 'unknown') {
-          await expect(dialog).toContainText('Account details are still loading');
+          await expect(dialog).toContainText('Could not load the account');
+          await expect(dialog.getByRole('button', { name: 'Retry' })).toBeVisible();
         } else if (current.scenario === 'same') {
-          const sameCopy =
-            current.provider === 'anthropic'
-              ? 'Same account as before — nothing else changed.'
-              : current.provider === 'openai'
-                ? 'Same ChatGPT account as before — nothing else changed.'
-                : 'Same Google account as before — nothing else changed.';
-          await expect(dialog).toContainText(sameCopy);
+          await expect(dialog).toContainText('Same account as before.');
           if (current.provider !== 'anthropic')
             await expect(dialog).not.toContainText('Claude');
         } else if (current.scenario === 'lifetime' && current.provider === 'anthropic') {
-          await expect(dialog).toContainText('Long-lived connection');
+          await expect(dialog).toContainText('Sign in again in about 365 days.');
         } else {
-          await expect(dialog).toContainText('Refreshing connection — renews automatically.');
+          await expect(dialog).not.toContainText('Sign in again');
         }
         await assertGeometry(page, dialog);
         await dialog.getByRole('button', { name: 'Done' }).click();
       }
       await expect.poll(() => openReconnectDialogs(page, current.provider)).toHaveLength(0);
+      await expectNoOverlayEntry(page);
     }
   }
 });
 
-test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, and Gemini', async ({
+test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, Gemini, and Muse', async ({
   page,
 }) => {
   const current: CurrentCase = {
@@ -333,10 +354,10 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, and Ge
 
   for (const width of [390, 1440] as const) {
     await page.setViewportSize({ width, height: 900 });
-    for (const provider of ['anthropic', 'openai', 'gemini'] as const) {
+    for (const provider of ['anthropic', 'openai', 'gemini', 'muse'] as const) {
       current.provider = provider;
       current.completed = false;
-      await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}`);
+      await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}&view=setup`);
       await expect(page.getByRole('alert')).toHaveCount(0);
       const reconnect = page.getByRole('button', { name: 'Reconnect', exact: true });
       await expect(reconnect).toBeVisible();
@@ -349,6 +370,8 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, and Ge
       await assertGeometry(page, dialog);
       await expect.poll(() => openReconnectDialogs(page, provider)).toHaveLength(1);
       await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await expect(dialog).toBeHidden();
+      await expectNoOverlayEntry(page);
     }
   }
 });

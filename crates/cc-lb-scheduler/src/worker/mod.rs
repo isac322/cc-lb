@@ -23,9 +23,9 @@ mod dispatch;
 mod jobs;
 mod layers;
 
-pub use backend::SchedulerBackend;
 #[cfg(feature = "postgres")]
-pub use backend::{PostgresApalisStorage, PostgresSchedulerBackend};
+pub use backend::PostgresSchedulerBackend;
+pub use backend::SchedulerBackend;
 #[cfg(feature = "sqlite")]
 pub use backend::{SqliteApalisStorage, SqliteSchedulerBackend};
 pub use backend_api::{

@@ -264,6 +264,7 @@ Terminal metrics, recorded once per request by the lifecycle event logger from t
 - `cc_lb_request_completion_duration_seconds{source_kind,upstream,model,status,terminal_outcome}` records terminal duration. It deliberately omits `principal`: per-principal latency would multiply the histogram buckets past a safe series budget; per-principal detail lives on `cclb_api_key_*`.
 - `cc_lb_request_decisions_total{stage,outcome}` records only observed `route` and `limit` decisions; route and limit outcomes use fixed vocabularies.
 - `cc_lb_request_retry_attempts{source_kind,terminal_outcome}` records `max_attempt_num - 1` from the terminal request aggregate, including an observed zero-retry value.
+- `cc_lb_audio_tokens_total{principal,upstream,model,direction}` counts audio tokens once per finished request. `direction` is `input`, `cache_read`, `tool_input` or `output`. It is a subset of `cc_lb_tokens_total` and has no series when the provider reports no audio.
 - `cc_lb_request_body_size_bytes{source_kind,outcome}` records the request body size of terminal requests that carried one.
 - `cc_lb_request_unaccounted_duration_seconds{source_kind,outcome}` records proxy request time not covered by the accounted parent stages, only for proxy requests with complete parent timing.
 
@@ -308,7 +309,7 @@ sum by (upstream, cause) (rate(cc_lb_stream_terminations_total{outcome="upstream
 
 - `source_kind` ∈ `{proxy, renewal, unknown}`
 - `outcome` ∈ `{success, client_cancelled, error, timeout}`
-- Parent `stage` ∈ `{request_body_read, proxy_setup, shape, sign, upstream_ttfb, response_body, finalize, renewal_cycle}`
+- Parent `stage` ∈ `{auth, request_body_read, proxy_setup, shape, sign, upstream_ttfb, response_body, finalize, renewal_cycle}`
 - Overlapping diagnostic components `stage` ∈ `{bulkhead_wait, dns, connect}`
 - Elapsed markers inside `response_body`, `stage` ∈ `{first_body_chunk, first_content_delta}`
 - Diagnostic I/O `stage` ∈ `{request_body_first_chunk_marker, request_body_receive_marker, request_body_wait_mixed, request_body_process, response_body_wait_mixed, response_body_process, downstream_poll_gap_mixed, retry_overhead_mixed}`
@@ -319,8 +320,9 @@ The logger emits only stages available in its bounded per-request aggregate when
 
 The parent intervals preserve request chronology. Diagnostic components and elapsed markers overlap these intervals; do not sum all stage values to estimate request duration.
 
+- `auth` covers authentication, which finishes before the request body is read.
 - `request_body_read` covers handler-side request-body collection.
-- `proxy_setup`, `shape`, and `sign` cover the local pre-dispatch parent intervals.
+- `proxy_setup`, `shape`, and `sign` cover the local pre-dispatch parent intervals. `proxy_setup` includes cache keep-alive registration.
 - `response_body` selects one parent: completed `stream_total_ms`, buffered `upstream_body_ms`, or partial `upstream_body_ms` for `client_cancelled`.
 - `finalize` covers the final local parent interval.
 - `retry_overhead_mixed` covers the earlier attempt path only when a retry starts. The final attempt's stage values are reset, so parent accounting includes retry overhead once.
@@ -336,7 +338,7 @@ The diagnostic I/O stages have narrower meanings:
 - `request_body_first_chunk_marker` and `request_body_receive_marker` are overlapping markers. Do not add them to the request-body parent or to its wait/process split.
 - `request_body_wait_mixed` combines client pacing, downstream transit, and runtime scheduling after handler entry. It is not RTT.
 - `request_body_process` is elapsed local frame handling, copying, and validation, not CPU time.
-- `response_body_wait_mixed` combines provider generation, upstream transit, and runtime scheduling. It is not a pure provider-processing metric.
+- `response_body_wait_mixed` combines provider generation, upstream transit, and runtime scheduling. It is not a pure provider-processing metric. For a realtime or Live connection it covers only the time from the end of an input to the end of its answer.
 - `response_body_process` is local relay or buffered-body work contained in the response-body parent.
 - `downstream_poll_gap_mixed` is the streamed consumer/backpressure/scheduler gap between a yielded item and the next downstream poll. It is not a TCP acknowledgement, wire delivery, or RTT. Buffered non-stream delivery after finalization is unobserved.
 

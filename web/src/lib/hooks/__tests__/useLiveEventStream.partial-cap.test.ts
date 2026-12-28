@@ -74,7 +74,7 @@ function makeFinalMessage(index: number): EventSourceMessage {
       cursor: index,
     },
   };
-  return { data: JSON.stringify(update) };
+  return { id: index.toString(), data: JSON.stringify(update) };
 }
 
 describe('useLiveEventStream partial cap', () => {

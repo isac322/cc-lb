@@ -348,7 +348,13 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.websocket = info.method == "GET"
                 && (matches!(
                     info.path.as_str(),
-                    "/v1/responses" | "/xai/v1/responses" | "/v1/realtime" | "/v1/live"
+                    "/v1/responses"
+                        | "/xai/v1/responses"
+                        | "/v1/realtime"
+                        | "/v1/live"
+                        // The Muse socket handler reports scope-relative paths.
+                        | "/v1/asr/realtime"
+                        | "/v1/voice/realtime"
                 ) || info.path.starts_with("/v1/live/")
                     || info.path.starts_with("/ws/"));
         }
@@ -736,40 +742,46 @@ mod tests {
     }
 
     #[test]
-    fn xai_websocket_failure_reconciles_measured_usage() {
-        let (engine, view, record, concurrency) = accounting_fixture();
-        let mut partial = reserved_partial(
-            &engine,
-            &view,
-            &record,
-            "GET",
-            Some(UsageSnapshot {
-                input_tokens: 7,
-                output_tokens: 11,
-                ..Default::default()
-            }),
-        );
-        merge(
-            &mut partial,
-            LifecycleEvent::ParseCompleted {
-                event_id: eid("ws-accounting"),
-                result: Ok(cc_lb_lifecycle::ParseInfo {
-                    path: "/xai/v1/responses".to_owned(),
-                    method: "GET".to_owned(),
-                    stream: true,
+    fn provider_scoped_websocket_failure_reconciles_measured_usage() {
+        for path in [
+            "/xai/v1/responses",
+            "/v1/asr/realtime",
+            "/v1/voice/realtime",
+        ] {
+            let (engine, view, record, concurrency) = accounting_fixture();
+            let mut partial = reserved_partial(
+                &engine,
+                &view,
+                &record,
+                "GET",
+                Some(UsageSnapshot {
+                    input_tokens: 7,
+                    output_tokens: 11,
                     ..Default::default()
                 }),
-            },
-        );
+            );
+            merge(
+                &mut partial,
+                LifecycleEvent::ParseCompleted {
+                    event_id: eid("ws-accounting"),
+                    result: Ok(cc_lb_lifecycle::ParseInfo {
+                        path: path.to_owned(),
+                        method: "GET".to_owned(),
+                        stream: true,
+                        ..Default::default()
+                    }),
+                },
+            );
 
-        finalize(
-            engine.as_ref(),
-            partial,
-            &TerminationReason::ErrorCode("upstream_stream_error".to_owned()),
-        );
+            finalize(
+                engine.as_ref(),
+                partial,
+                &TerminationReason::ErrorCode("upstream_stream_error".to_owned()),
+            );
 
-        assert_eq!(remaining_tokens(&engine, &record), "982");
-        assert_eq!(concurrency.current(&record.key_hash_b64), 0);
+            assert_eq!(remaining_tokens(&engine, &record), "982", "{path}");
+            assert_eq!(concurrency.current(&record.key_hash_b64), 0);
+        }
     }
 
     #[test]
@@ -844,9 +856,6 @@ mod tests {
                 duration_ms: 20,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -855,13 +864,14 @@ mod tests {
                 request_body_read_ms: None,
                 request_body_bytes: None,
                 finalize_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         );
@@ -920,9 +930,6 @@ mod tests {
             duration_ms: 20,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -931,13 +938,14 @@ mod tests {
             request_body_read_ms: None,
             request_body_bytes: None,
             finalize_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -969,9 +977,6 @@ mod tests {
             duration_ms: 20,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -980,13 +985,14 @@ mod tests {
             request_body_read_ms: None,
             request_body_bytes: None,
             finalize_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -1008,9 +1014,6 @@ mod tests {
             duration_ms: 1,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -1019,13 +1022,14 @@ mod tests {
             request_body_read_ms: None,
             request_body_bytes: None,
             finalize_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -1075,9 +1079,6 @@ mod tests {
             duration_ms: 20,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -1086,13 +1087,14 @@ mod tests {
             request_body_read_ms: None,
             request_body_bytes: None,
             finalize_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }

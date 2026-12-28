@@ -146,6 +146,67 @@ pub struct OAuthTokenBundle {
     /// access token and hand back a short-lived one instead.
     #[serde(default)]
     pub never_refresh: bool,
+    /// Inference key of a Muse Code login. `access_token` then only
+    /// authenticates the exchange that renews this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muse: Option<MuseMintedKey>,
+}
+
+/// API key returned by the Muse Code key exchange.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MuseMintedKey {
+    pub api_key: String,
+    pub minted_at_unix_secs: i64,
+    pub api_origin: String,
+}
+
+impl fmt::Debug for MuseMintedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuseMintedKey")
+            .field("api_key", &"[REDACTED]")
+            .field("minted_at_unix_secs", &self.minted_at_unix_secs)
+            .field("api_origin", &self.api_origin)
+            .finish()
+    }
+}
+
+impl OAuthTokenBundle {
+    /// Stored when the provider reports no token lifetime. It fits every signed
+    /// 64-bit column and compares as unexpired.
+    pub const EXPIRY_UNKNOWN: u64 = i64::MAX as u64;
+
+    /// Builds a Muse Code bundle. Meta reports no token lifetime and offers no
+    /// refresh grant, so the bundle is excluded from token refresh.
+    pub fn for_muse(
+        access_token: String,
+        refresh_token: Option<String>,
+        account_id: Option<String>,
+        key: MuseMintedKey,
+    ) -> Self {
+        Self {
+            access_token,
+            refresh_token: refresh_token.unwrap_or_default(),
+            expires_at_unix_secs: Self::EXPIRY_UNKNOWN,
+            refresh_token_expires_at_unix_secs: None,
+            account_id,
+            project_id: None,
+            oauth_profile: cc_lb_oauth_protocol::GeminiOAuthProfile::default(),
+            scopes: Vec::new(),
+            never_refresh: true,
+            muse: Some(key),
+        }
+    }
+
+    pub fn known_expires_at_unix_secs(&self) -> Option<u64> {
+        (self.expires_at_unix_secs != Self::EXPIRY_UNKNOWN).then_some(self.expires_at_unix_secs)
+    }
+
+    /// The secret that signs inference requests.
+    pub fn inference_secret(&self) -> &str {
+        self.muse
+            .as_ref()
+            .map_or(self.access_token.as_str(), |key| key.api_key.as_str())
+    }
 }
 
 /// Type alias for encrypted OAuth tokens.
@@ -172,6 +233,7 @@ mod tests {
             account_id: None,
             project_id: None,
             never_refresh: false,
+            muse: None,
         };
         let aad = b"upstream-id-001";
 
@@ -201,6 +263,7 @@ mod tests {
             account_id: None,
             project_id: None,
             never_refresh: false,
+            muse: None,
         };
 
         let encrypted = AeadEncryptedField::encrypt(&aead, &bundle, b"upstream-001")
@@ -223,6 +286,7 @@ mod tests {
             account_id: None,
             project_id: None,
             never_refresh: false,
+            muse: None,
         };
         let aad = b"upstream-001";
 
@@ -250,6 +314,7 @@ mod tests {
             account_id: None,
             project_id: None,
             never_refresh: false,
+            muse: None,
         };
         let aad = b"upstream-001";
 
@@ -286,6 +351,7 @@ mod tests {
             account_id: None,
             project_id: None,
             never_refresh: false,
+            muse: None,
         };
         let aad = b"upstream-001";
 
@@ -316,6 +382,7 @@ mod tests {
             account_id: None,
             project_id: None,
             never_refresh: false,
+            muse: None,
         };
         let aad = b"upstream-001";
 
@@ -360,6 +427,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn muse_key_roundtrips_and_bundles_without_it_still_decrypt() {
+        let aead = test_service();
+        let aad = b"upstream-muse";
+        let bundle = OAuthTokenBundle::for_muse(
+            "oauth-test".to_owned(),
+            None,
+            Some("alice@example.com".to_owned()),
+            MuseMintedKey {
+                api_key: "LLM_1_test".to_owned(),
+                minted_at_unix_secs: 7,
+                api_origin: "https://api.meta.ai/".to_owned(),
+            },
+        );
+        let decrypted = AeadEncryptedField::encrypt(&aead, &bundle, aad)
+            .expect("encrypt")
+            .decrypt(&aead, aad)
+            .expect("decrypt");
+        assert_eq!(decrypted, bundle);
+        assert_eq!(decrypted.inference_secret(), "LLM_1_test");
+        assert_eq!(decrypted.known_expires_at_unix_secs(), None);
+        assert!(!format!("{:?}", decrypted.muse).contains("LLM_1_test"));
+
+        let legacy =
+            br#"{"access_token":"a","refresh_token":"r","expires_at_unix_secs":9,"scopes":[]}"#;
+        let old = AeadEncryptedField::<OAuthTokenBundle>::from_ciphertext(
+            aead.encrypt(legacy, aad).expect("encrypt legacy plaintext"),
+        )
+        .decrypt(&aead, aad)
+        .expect("a bundle written before the field existed decrypts");
+        assert_eq!(old.muse, None);
+        assert_eq!(old.inference_secret(), "a");
+        assert_eq!(old.known_expires_at_unix_secs(), Some(9));
+        // Other providers' bundles keep the shape older replicas wrote.
+        assert!(!serde_json::to_string(&old).expect("json").contains("muse"));
+    }
+
     /// The other legacy shape: written after refresh-token expiry tracking landed
     /// but before the long-lived mode.
     #[test]
@@ -393,6 +497,7 @@ mod tests {
             never_refresh: false,
             account_id: Some("account-123".to_owned()),
             project_id: None,
+            muse: None,
         };
 
         let encrypted = AeadEncryptedField::encrypt(&aead, &bundle, aad).expect("encrypt");
@@ -422,6 +527,7 @@ mod tests {
             never_refresh: false,
             account_id: None,
             project_id: Some("gemini-project".to_owned()),
+            muse: None,
         };
 
         let encrypted = AeadEncryptedField::encrypt(&aead, &bundle, aad).expect("encrypt");

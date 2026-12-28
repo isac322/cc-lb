@@ -112,11 +112,11 @@ describe('reasoningBadgeText', () => {
   });
 
   it('returns effort + tokens', () => {
-    expect(reasoningBadgeText('max', null, 8200)).toBe('max · 8.2k');
+    expect(reasoningBadgeText('max', null, 8200)).toBe('max · 8,200');
   });
 
   it('returns legacy budget + tokens', () => {
-    expect(reasoningBadgeText(null, 18000, 8200)).toBe('high · 8.2k');
+    expect(reasoningBadgeText(null, 18000, 8200)).toBe('high · 8,200');
   });
 
   it('returns legacy budget only', () => {
@@ -124,7 +124,7 @@ describe('reasoningBadgeText', () => {
   });
 
   it('returns tokens only', () => {
-    expect(reasoningBadgeText(null, null, 8200)).toBe('8.2k');
+    expect(reasoningBadgeText(null, null, 8200)).toBe('8,200');
   });
 
   it('returns nothing', () => {
@@ -133,7 +133,7 @@ describe('reasoningBadgeText', () => {
 
   it('normalizes explicit tiers and uses the budget only when both are absent', () => {
     expect(reasoningBadgeText(' MAX ', 1024, null, 'HIGH')).toBe('max');
-    expect(reasoningBadgeText('  ', 1024, 8200, ' HIGH ')).toBe('high · 8.2k');
+    expect(reasoningBadgeText('  ', 1024, 8200, ' HIGH ')).toBe('high · 8,200');
     expect(reasoningBadgeText(null, 18000, null, 'MINIMAL')).toBe('minimal');
     expect(reasoningBadgeText(null, 1024, null, '  ')).toBe('low');
   });

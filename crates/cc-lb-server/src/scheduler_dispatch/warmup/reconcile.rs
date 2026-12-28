@@ -107,8 +107,9 @@ impl SchedulerDispatch {
             } else {
                 None
             };
-            let mut snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+            let mut snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                 upstream.id,
+                cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                 now_unix_millis,
                 max_staleness_secs,
             );
@@ -145,8 +146,9 @@ impl SchedulerDispatch {
                             "warmup reconcile quota hydration failed; keeping existing schedule",
                         );
                     } else {
-                        snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+                        snapshots = self.subscription_quota_cache.snapshot_for_upstream_kind(
                             upstream.id,
+                            cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                             now_unix_millis,
                             max_staleness_secs,
                         );
@@ -263,7 +265,10 @@ impl SchedulerDispatch {
                         let Ok(cycle_key_u64) = u64::try_from(cycle_key) else {
                             continue;
                         };
-                        if has_busy_or_retrying_task(lane_tasks) {
+                        // A poll can report the new window before the job for the
+                        // reset that opened it has run. That job records the cycle
+                        // and schedules the next one, so moving it loses the cycle.
+                        if has_busy_or_imminent_task(lane_tasks, now_u64) {
                             stats.skipped_busy += 1;
                             continue;
                         }
@@ -321,10 +326,6 @@ fn task_is_busy_or_retrying(task: &ActiveAdaptiveTaskSummary) -> bool {
     matches!(task.status, TaskStatus::Queued | TaskStatus::Running)
         || (task.status == TaskStatus::Failed && task.attempts < task.max_attempts)
         || (task.status == TaskStatus::Pending && task.attempts > 0)
-}
-
-fn has_busy_or_retrying_task(tasks: &[ActiveAdaptiveTaskSummary]) -> bool {
-    tasks.iter().any(task_is_busy_or_retrying)
 }
 
 fn has_busy_or_imminent_task(tasks: &[ActiveAdaptiveTaskSummary], now_unix_secs: u64) -> bool {

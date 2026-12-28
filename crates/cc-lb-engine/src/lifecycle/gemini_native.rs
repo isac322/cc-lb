@@ -1,4 +1,10 @@
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::identity::{metadata_identity, request_session_identity_for_capability};
 use super::{Body, RequestContext, Response, StorageUpstreamKind};
+use crate::provider_capability::{ProviderCapability, canonical_gemini_model_id};
 
 pub(super) const JSON_SSE_FRAMING_ERROR_MESSAGE: &str =
     "upstream Gemini SSE response used application/json instead of text/event-stream";
@@ -24,9 +30,80 @@ fn requests_sse(path: &str, query: Option<&str>) -> bool {
         && query.is_some_and(|query| query.split('&').any(|pair| pair == "alt=sse"))
 }
 
+/// Request fields that must not appear beside a wrapped `request`: upstreams
+/// disagree on which of the two they run.
+const NATIVE_REQUEST_FIELDS: [&str; 8] = [
+    "contents",
+    "tools",
+    "generationConfig",
+    "generation_config",
+    "systemInstruction",
+    "system_instruction",
+    "cachedContent",
+    "cached_content",
+];
+
+/// Fields that can hold a session ID.
+const SESSION_FIELDS: [&str; 6] = [
+    "labels",
+    "metadata",
+    "client_metadata",
+    "tags",
+    "session_id",
+    "sessionId",
+];
+
+/// Replaces a parsed Code Assist envelope (`model` beside `request`) with the
+/// request inside it, so that every later reader sees what the provider runs.
+/// A session beside a request that names none is kept. The bytes to forward keep
+/// the envelope and its model, which must therefore be `path_model`, the
+/// canonical model of the path.
+///
+/// Returns the message of the client error for an envelope that is not valid.
+pub(super) fn unwrap_envelope(
+    body: &mut Arc<Value>,
+    path_model: Option<&str>,
+) -> Result<(), &'static str> {
+    let Some(model) = body.get("request").and_then(|_| body.get("model")) else {
+        return Ok(());
+    };
+    if model.as_str().map(canonical_gemini_model_id) != path_model {
+        return Err("model in the request body must match the model in the path");
+    }
+    if NATIVE_REQUEST_FIELDS
+        .iter()
+        .any(|field| body.get(field).is_some())
+    {
+        return Err("a request body with `request` must not also have native request fields");
+    }
+    let envelope = Arc::make_mut(body);
+    let mut request = envelope["request"].take();
+    let has_session = request_session_identity_for_capability(
+        &http::HeaderMap::new(),
+        &metadata_identity(&request),
+        Some(&request),
+        Some(ProviderCapability::GeminiGenerateContent),
+    )
+    .is_some();
+    if !has_session && let Some(request) = request.as_object_mut() {
+        for field in SESSION_FIELDS {
+            if let Some(value) = envelope.get_mut(field) {
+                request.insert(field.to_owned(), value.take());
+            }
+        }
+    }
+    *body = Arc::new(request);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::requests_sse;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::super::identity::request_identity_metadata;
+    use super::{ProviderCapability, requests_sse, unwrap_envelope};
 
     #[test]
     fn native_sse_requires_exact_action_and_query_pair() {
@@ -53,5 +130,53 @@ mod tests {
             "/v1beta/models/gemini-test:streamGenerateContent/extra",
             Some("alt=sse"),
         ));
+    }
+
+    #[test]
+    fn a_wrapped_request_keeps_the_session_beside_it() {
+        let session = |fields: serde_json::Value, request: serde_json::Value| {
+            let mut body = json!({"model": "gemini-test", "request": request});
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let mut body = Arc::new(body);
+            unwrap_envelope(&mut body, Some("gemini-test")).unwrap();
+            assert_eq!(body["contents"], json!([]));
+            let identity = request_identity_metadata(
+                &http::HeaderMap::new(),
+                Some(&body),
+                Some(ProviderCapability::GeminiGenerateContent),
+            );
+            (identity.observed_session_id, identity.session_id_source)
+        };
+        let found = |id: &str, source: &str| (Some(id.to_owned()), Some(source.to_owned()));
+        let bare = json!({"contents": []});
+        for (fields, source) in [
+            (json!({"sessionId": "outer"}), "sessionId"),
+            (json!({"session_id": "outer"}), "session_id"),
+            (
+                json!({"labels": {"session_id": "outer"}}),
+                "labels.session_id",
+            ),
+            (
+                json!({"metadata": {"sessionId": "outer"}}),
+                "metadata.sessionId",
+            ),
+            (
+                json!({"client_metadata": {"session_id": "outer"}}),
+                "client_metadata.session_id",
+            ),
+        ] {
+            assert_eq!(
+                session(fields.clone(), bare.clone()),
+                found("outer", source)
+            );
+            // Unrelated labels inside the request do not hide it.
+            let labelled = json!({"contents": [], "labels": {"team": "a"}});
+            assert_eq!(session(fields.clone(), labelled), found("outer", source));
+            let own = json!({"contents": [], "sessionId": "inner"});
+            assert_eq!(session(fields, own), found("inner", "sessionId"));
+        }
+        assert_eq!(session(json!({}), bare), (None, None));
     }
 }

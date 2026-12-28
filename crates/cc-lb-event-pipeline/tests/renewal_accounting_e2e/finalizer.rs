@@ -93,6 +93,7 @@ pub(crate) async fn persist_finalization(input: FinalizeInput<'_>) -> Completion
             stream: false,
             source_kind: Some("renewal".to_owned()),
             source_ref_id: Some(source_ref_id.to_owned()),
+            ingress_provider: None,
             event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
             protocol: None,
         });
@@ -138,6 +139,7 @@ pub(crate) fn install_test_pricing() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });

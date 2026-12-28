@@ -121,6 +121,141 @@ pub async fn billing_fence<B: ConformanceBackend>(backend: Arc<B>) -> Result<()>
     .await
 }
 
+pub async fn vertex_fallback_locations<B: ConformanceBackend>(backend: Arc<B>) -> Result<()> {
+    with_conformance_fixture(Arc::clone(&backend), |storage| async move {
+        let store = storage.as_ref();
+        let vertex = |location: &str, fallbacks: &[&str]| VertexUpstreamConfig {
+            fallback_locations: fallbacks.iter().map(|&location| location.into()).collect(),
+            ..vertex("project-one", location)
+        };
+        let edit = |config| UpstreamUpdate {
+            vertex: Some(Some(config)),
+            ..Default::default()
+        };
+        let created = create_stored(
+            store,
+            UpstreamKind::VertexCredential,
+            Some(vertex("global", &["us", "eu"])),
+        )
+        .await?;
+        ensure!(created.vertex == Some(vertex("global", &["us", "eu"])));
+        ensure!(current(store, created.id).await? == created);
+        ensure!(store.list(None, 10).await? == std::slice::from_ref(&created));
+
+        let reordered = update(store, &created, edit(vertex("global", &["eu", "us"]))).await?;
+        ensure!(reordered.vertex == Some(vertex("global", &["eu", "us"])));
+        ensure!(reordered.revision == created.revision + 1);
+        ensure!(reordered.owner_epoch == created.owner_epoch);
+        let renamed = update(
+            store,
+            &reordered,
+            UpstreamUpdate {
+                name: Some("renamed".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        ensure!(renamed.vertex == reordered.vertex);
+        let moved = update(store, &renamed, edit(vertex("us-east1", &["eu", "us"]))).await?;
+        ensure!(moved.owner_epoch == renamed.owner_epoch + 1);
+
+        let base_url = UpstreamUpdate {
+            base_url: Some(Some("https://vertex.example.test".parse()?)),
+            ..Default::default()
+        };
+        ensure!(update(store, &moved, base_url.clone()).await.is_err());
+        let cleared = update(store, &moved, edit(vertex("us-east1", &[]))).await?;
+        ensure!(cleared.vertex == Some(vertex("us-east1", &[])));
+        ensure!(cleared.owner_epoch == moved.owner_epoch);
+        update(store, &cleared, base_url).await?;
+        Ok(())
+    })
+    .await?;
+    with_conformance_fixture(backend, |storage| async move {
+        let store = storage.as_ref();
+        let config = WifConfig::inline(
+            WifSubjectSource::GcpMetadata {
+                service_account: None,
+                audience: String::new(),
+            },
+            WifExchangeConfig::GoogleDirectMetadata {
+                service_account: None,
+                quota_project_id: None,
+                scopes: Vec::new(),
+            },
+        );
+        let fallbacks = |record: &UpstreamRecord| {
+            record
+                .vertex
+                .as_ref()
+                .map(|vertex| vertex.fallback_locations.clone())
+                .unwrap_or_default()
+        };
+        let created = create_wif(
+            store,
+            UpstreamKind::VertexCredential,
+            Some(VertexUpstreamConfig {
+                fallback_locations: vec!["us".into()],
+                ..vertex("project-one", "global")
+            }),
+            config.clone(),
+        )
+        .await?;
+        ensure!(fallbacks(&created) == ["us".into()]);
+
+        // The admin edit resubmits the unchanged target and verifies the exchange.
+        let extended = store
+            .set_wif_credential_with_options(
+                created.id,
+                created.revision,
+                config.clone(),
+                WifCredentialWriteOptions {
+                    base_url_update: Some(None),
+                    vertex_project_id: Some("project-one".to_owned()),
+                    vertex_location: Some("global".to_owned()),
+                    vertex_fallback_locations: Some(vec!["us".into(), "eu".into()]),
+                    verified_exchange: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(fallbacks(&extended) == ["us".into(), "eu".into()]);
+        ensure!(extended.revision == created.revision + 1);
+        ensure!(extended.owner_epoch == created.owner_epoch);
+
+        let moved = store
+            .set_wif_credential_with_options(
+                extended.id,
+                extended.revision,
+                config.clone(),
+                WifCredentialWriteOptions {
+                    vertex_location: Some("us-east1".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(fallbacks(&moved) == fallbacks(&extended));
+        ensure!(moved.owner_epoch == extended.owner_epoch + 1);
+
+        let moved_and_cleared = store
+            .set_wif_credential_with_options(
+                moved.id,
+                moved.revision,
+                config,
+                WifCredentialWriteOptions {
+                    vertex_location: Some("global".to_owned()),
+                    vertex_fallback_locations: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(fallbacks(&moved_and_cleared).is_empty());
+        ensure!(moved_and_cleared.owner_epoch == moved.owner_epoch + 1);
+        Ok(())
+    })
+    .await
+}
+
 pub async fn vertex_target_parity<B: ConformanceBackend>(backend: Arc<B>) -> Result<()> {
     with_conformance_fixture(backend, |storage| async move {
         let store = storage.as_ref();
@@ -429,6 +564,7 @@ fn vertex(project: &str, location: &str) -> VertexUpstreamConfig {
             location: location.into(),
         },
         api_version: VertexApiVersion::V1,
+        fallback_locations: Vec::new(),
     }
 }
 

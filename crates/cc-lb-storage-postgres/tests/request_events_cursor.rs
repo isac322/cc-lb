@@ -8,8 +8,9 @@ use chrono::{DateTime, Utc};
 use anyhow::{Context, Result, ensure};
 
 use cc_lb_storage_api::{
-    MetaStore, RequestEvent, RequestEventHistogramQuery, RequestEventKeyLastUsedQuery,
-    RequestEventKind, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
+    AudioActivity, MetaStore, Provider, RequestEvent, RequestEventHistogramQuery,
+    RequestEventKeyLastUsedQuery, RequestEventKind, RequestEventListQuery, RequestEventStore,
+    RequestEventStreamFilters, StorageError, UsageRollupStore as _,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -18,8 +19,7 @@ use uuid::Uuid;
 const BASE_TS_SECS: u64 = 1_800_000_000;
 const TIED_TS_SECS: u64 = BASE_TS_SECS + 1;
 const TIED_TS_MS: u64 = TIED_TS_SECS * 1_000 + 777;
-const CURRENT_REQUEST_EVENT_CURSOR_SQL: &str =
-    include_str!("../src/adapter/current_request_event_cursor.sql");
+const LIVE_CURSOR_SQL: &str = include_str!("../src/adapter/live_cursor.sql");
 const PAGE_LIMIT: usize = 2;
 
 fn postgres_url() -> Option<String> {
@@ -51,6 +51,8 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
         .execute(&mut *connection)
         .await?;
         migrator.run_direct(Some(194), &mut *connection, false).await?;
+        // The reader selects every current column, so finish the upgrade first.
+        migrator.run_direct(None, &mut *connection, false).await?;
         drop(connection);
 
         let storage = PostgresStorage::new(pool, Arc::new(cc_lb_clock::SystemClock));
@@ -61,6 +63,101 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
         assert_eq!(detail.harness_identity, None);
         assert_eq!(detail.thread_id.as_deref(), Some("legacy-thread"));
         assert_eq!(detail.request_kind.as_deref(), Some("legacy-kind"));
+        assert_eq!(detail.audio_activity, None);
+        assert_eq!(detail.input_audio_tokens, None);
+        Ok(())
+    }
+    .await;
+    isolated.drop().await?;
+    result
+}
+
+/// 0207 is the newest migration released before the audio columns.
+#[tokio::test]
+async fn audio_columns_upgrade_a_populated_0207_database() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!(
+            "skip: CI_POSTGRES_URL or PG_URL not set; requires isolated local/test postgres DSN"
+        );
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_empty(&url).await?;
+    let result: Result<()> = async {
+        let pool = isolated.pool(2).await?;
+        let migrator = sqlx::migrate!("./migrations");
+        let mut connection = pool.acquire().await?;
+        migrator
+            .run_direct(Some(207), &mut *connection, false)
+            .await?;
+        sqlx::query(
+            "INSERT INTO request_events_v1 \
+             (request_id, event_id, ts, list_ts_ms, list_event_key, list_status, duration_ms, \
+              event_kind, ingress_provider, media_usage_json, input_tokens, list_cost_usd_micros) \
+             VALUES ('muse-request', 'muse-event', to_timestamp(1800000000), 1800000000000, \
+                     'muse-event', 200, 1, 'images', 'muse', '{\"images\":2}', 7, 120)",
+        )
+        .execute(&mut *connection)
+        .await?;
+        drop(connection);
+
+        let storage = PostgresStorage::new(pool, Arc::new(cc_lb_clock::SystemClock));
+        storage.initialize().await?;
+        let kept = storage
+            .get_request_event("muse-event")
+            .await?
+            .ok_or_else(|| std::io::Error::other("request event was lost in the upgrade"))?;
+        assert_eq!(kept.ingress_provider, Some(Provider::Muse));
+        assert_eq!(
+            kept.media_usage.as_ref().and_then(|usage| usage.images),
+            Some(2)
+        );
+        assert_eq!(kept.input_tokens, Some(7));
+        assert_eq!(kept.cost_usd_micros, Some(120));
+        // Rows from before the columns existed say "not reported", never zero.
+        assert_eq!(kept.audio_activity, None);
+        assert_eq!(kept.input_audio_tokens, None);
+        assert_eq!(kept.output_audio_tokens, None);
+        assert_eq!(kept.first_meaningful_output_ms, None);
+
+        let audio = RequestEvent {
+            ts: 1_800_000_001,
+            ts_ms: Some(1_800_000_001_000),
+            request_id: "audio-request".to_owned(),
+            event_id: Some("audio-event".to_owned()),
+            status: 200,
+            event_kind: Some(RequestEventKind::GeminiGenerateContent),
+            ingress_provider: Some(Provider::Gemini),
+            audio_activity: Some(AudioActivity::Live),
+            input_tokens: Some(110),
+            input_audio_tokens: Some(107),
+            ..Default::default()
+        };
+        storage.append_request_event(&audio).await?;
+        let page = storage
+            .list_request_events(&RequestEventListQuery {
+                until_unix_secs: u64::MAX,
+                limit: 10,
+                ..Default::default()
+            })
+            .await?;
+        let rows: Vec<_> = page
+            .iter()
+            .map(|row| {
+                (
+                    row.event_id.as_deref(),
+                    row.ingress_provider,
+                    row.media_usage.as_ref().and_then(|usage| usage.images),
+                    row.input_audio_tokens,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("audio-event"), Some(Provider::Gemini), None, Some(107)),
+                (Some("muse-event"), Some(Provider::Muse), Some(2), None),
+            ]
+        );
         Ok(())
     }
     .await;
@@ -413,7 +510,40 @@ async fn run_regression(pool: &PgPool) -> Result<()> {
     assert_order_index_is_usable(pool).await?;
     assert_histogram_matches_list(&storage).await?;
     assert_idempotent_append_keeps_cursor_columns(&storage).await?;
+    assert_list_time_limit_stays_on_its_query(&storage).await?;
 
+    Ok(())
+}
+
+async fn assert_list_time_limit_stays_on_its_query(storage: &PostgresStorage) -> Result<()> {
+    let query = RequestEventListQuery {
+        until_unix_secs: u64::MAX,
+        limit: 1,
+        source_kind: Some("all".to_owned()),
+        time_limit: Some(std::time::Duration::from_millis(200)),
+        ..Default::default()
+    };
+    let mut lock = storage.pool().begin().await?;
+    sqlx::query("LOCK TABLE request_events_v1 IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let blocked = storage.list_request_events(&query).await;
+    ensure!(
+        matches!(blocked, Err(StorageError::TimedOut)),
+        "blocked list returned {blocked:?}"
+    );
+    lock.rollback().await?;
+
+    ensure!(storage.list_request_events(&query).await?.len() == 1);
+    let mut connections = Vec::new();
+    while let Some(mut connection) = storage.pool().try_acquire() {
+        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut *connection)
+            .await?;
+        ensure!(timeout != "200ms", "a pooled connection kept the limit");
+        connections.push(connection);
+    }
+    ensure!(!connections.is_empty(), "no idle connection to check");
     Ok(())
 }
 
@@ -466,6 +596,7 @@ async fn assert_materialized_schema(pool: &PgPool) -> Result<()> {
         ("list_event_key", "text", "NO", true),
         ("list_status", "integer", "YES", false),
         ("event_kind", "text", "YES", false),
+        ("ingress_provider", "text", "YES", false),
     ];
     for (name, expected_type, expected_nullable, expects_default) in expected_columns {
         let Some((data_type, nullable, default)) = columns.get(name) else {
@@ -614,6 +745,7 @@ async fn assert_relational_list_semantics(storage: &PostgresStorage) -> Result<(
             ..Default::default()
         },
         source_kind: Some("all".to_owned()),
+        ..Default::default()
     };
 
     let page = storage.list_request_events(&query()).await?;
@@ -733,6 +865,7 @@ async fn assert_cursor_pages(storage: &PostgresStorage, expected_keys: &[String]
                 limit: PAGE_LIMIT,
                 filters: RequestEventStreamFilters::default(),
                 source_kind: Some("all".to_owned()),
+                ..Default::default()
             })
             .await?;
         if page.is_empty() {
@@ -821,8 +954,9 @@ async fn assert_order_index_is_usable(pool: &PgPool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     let cursor_plan = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
-        "EXPLAIN (COSTS OFF) {CURRENT_REQUEST_EVENT_CURSOR_SQL}"
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {LIVE_CURSOR_SQL}"
     )))
+    .bind(i64::MAX)
     .fetch_all(&mut *tx)
     .await?;
     tx.rollback().await?;
@@ -841,12 +975,18 @@ async fn assert_order_index_is_usable(pool: &PgPool) -> Result<()> {
     ensure!(
         cursor_plan
             .iter()
-            .any(|line| { line.contains("Index Scan Backward using request_events_v1_pkey") }),
+            .any(|line| { line.contains("Scan Backward using request_events_v1_pkey") }),
         "current request-event cursor must stop at the first visible row in descending seq order: {cursor_plan:?}"
     );
     ensure!(
         cursor_plan.iter().all(|line| !line.contains("Aggregate")),
         "current request-event cursor must not aggregate the full table: {cursor_plan:?}"
+    );
+    ensure!(
+        cursor_plan
+            .iter()
+            .any(|line| line.contains("pg_lock_status") && line.contains("never executed")),
+        "an idle live log must not read the lock table: {cursor_plan:?}"
     );
     Ok(())
 }
@@ -1150,11 +1290,6 @@ async fn assert_event_kind_filters(pool: &PgPool) -> Result<()> {
     );
 
     // The delta/cursor path applies the same effective-kind filter.
-    // `current_request_event_cursor` is capped at the snapshot xmin horizon,
-    // which is cluster-wide: an open transaction in ANY schema or database
-    // (a sibling test process) hides these freshly committed rows. Wait for
-    // the horizon to pass them instead of assuming no concurrent writer.
-    wait_until_rows_below_xmin(storage.pool()).await?;
     let until_cursor = storage.current_request_event_cursor().await?;
     let delta_ids = |event_kind: Option<RequestEventKind>| async move {
         let events = storage
@@ -1240,23 +1375,472 @@ impl Fixture {
     }
 }
 
-/// Waits (bounded) until every row in this schema's `request_events_v1` is
-/// below the cluster-wide snapshot xmin horizon, i.e. visible to the
-/// xmin-guarded cursor and delta reads.
-async fn wait_until_rows_below_xmin(pool: &PgPool) -> Result<()> {
-    for _ in 0..1_200 {
-        let settled = sqlx::query_scalar::<_, bool>(
-            "SELECT NOT EXISTS ( \
-                 SELECT 1 FROM request_events_v1 \
-                 WHERE tx_id >= pg_snapshot_xmin(pg_current_snapshot()) \
-             )",
-        )
+/// Drops the pools before their databases.
+async fn drop_databases(
+    databases: [(crate::pg_test_support::IsolatedPg, PgPool); 2],
+) -> Result<()> {
+    for (database, pool) in databases {
+        pool.close().await;
+        database.drop().await?;
+    }
+    Ok(())
+}
+
+async fn migrated_and_foreign() -> Result<
+    Option<(
+        PostgresStorage,
+        [(crate::pg_test_support::IsolatedPg, PgPool); 2],
+    )>,
+> {
+    let Some(url) = postgres_url() else {
+        return Ok(None);
+    };
+    let mine = crate::pg_test_support::IsolatedPg::create_empty(&url).await?;
+    let other = crate::pg_test_support::IsolatedPg::create_empty(&url).await?;
+    let (pool, foreign) = (mine.pool(20).await?, other.pool(4).await?);
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    storage.initialize().await?;
+    // Finish the initial reconciliation so only new events matter below.
+    for _ in 0..4 {
+        storage.rollup_usage_once().await?;
+    }
+    Ok(Some((storage, [(mine, pool), (other, foreign)])))
+}
+
+fn horizon_event(id: &str) -> RequestEvent {
+    RequestEvent {
+        ts: BASE_TS_SECS,
+        ts_ms: Some(BASE_TS_SECS * 1_000),
+        request_id: id.to_owned(),
+        event_id: Some(id.to_owned()),
+        status: 200,
+        model: Some("claude-sonnet-4-5".to_owned()),
+        ..Default::default()
+    }
+}
+
+/// Starts and ends transactions in the other database until stopped.
+fn churn_foreign_xids(
+    pool: &PgPool,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<tokio::task::JoinHandle<Result<()>>> {
+    (0..3)
+        .map(|_| {
+            let (pool, stop) = (pool.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut tx = pool.begin().await?;
+                    sqlx::query("SELECT pg_current_xact_id()")
+                        .execute(&mut *tx)
+                        .await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    tx.commit().await?;
+                }
+                Ok(())
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn transactions_in_other_databases_do_not_hold_back_events() -> Result<()> {
+    use std::time::Duration;
+    let Some((storage, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let (pool, foreign) = (&databases[0].1, &databases[1].1);
+    let mut held = foreign.begin().await?;
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *held)
+        .await?;
+
+    let first = storage
+        .append_request_event(&horizon_event("first"))
+        .await?;
+    ensure!(
+        storage
+            .request_event_stable_seq_ceiling(Duration::from_secs(10))
+            .await?
+            == first
+    );
+    ensure!(storage.current_request_event_cursor().await? == first);
+    let page = storage
+        .query_request_events_between_cursors(0, first, 10, &Default::default())
+        .await?;
+    ensure!(page.len() == 1);
+    ensure!(storage.rollup_usage_once().await?.processed_events == 1);
+
+    // A writer in this database still blocks while the foreign one is older. It
+    // takes its xid before inserting, as v2.2.1 does.
+    let mut late = pool.begin().await?;
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *late)
+        .await?;
+    let second = storage
+        .append_request_event(&horizon_event("second"))
+        .await?;
+    ensure!(
+        storage
+            .request_event_stable_seq_ceiling(Duration::from_millis(300))
+            .await
+            .is_err()
+    );
+    ensure!(storage.rollup_usage_once().await?.processed_events == 0);
+    sqlx::query(
+        "INSERT INTO request_events_v1 (request_id, event_id, ts, list_ts_ms, list_status, duration_ms) \
+         VALUES ('late', 'late', to_timestamp(1), 1000, 200, 1)",
+    )
+    .execute(&mut *late)
+    .await?;
+    late.commit().await?;
+    let ceiling = storage
+        .request_event_stable_seq_ceiling(Duration::from_secs(10))
+        .await?;
+    ensure!(ceiling > second);
+    let page = storage
+        .query_request_events_between_cursors(first, ceiling, 10, &Default::default())
+        .await?;
+    ensure!(page.len() == 2);
+    ensure!(storage.rollup_usage_once().await?.processed_events == 2);
+    held.rollback().await?;
+    drop_databases(databases).await
+}
+
+#[tokio::test]
+async fn prepared_transactions_in_other_databases_do_not_hold_back_rollups() -> Result<()> {
+    let Some((storage, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let foreign = &databases[1].1;
+    let slots: i32 = sqlx::query_scalar("SELECT current_setting('max_prepared_transactions')::int")
+        .fetch_one(foreign)
+        .await?;
+    if slots == 0 {
+        eprintln!("skipped: the server sets max_prepared_transactions = 0");
+        return drop_databases(databases).await;
+    }
+    let mut held = foreign.acquire().await?;
+    sqlx::query("BEGIN").execute(&mut *held).await?;
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *held)
+        .await?;
+    let gid = Uuid::new_v4();
+    sqlx::query(AssertSqlSafe(format!("PREPARE TRANSACTION '{gid}'")))
+        .execute(&mut *held)
+        .await?;
+    storage
+        .append_request_event(&horizon_event("prepared"))
+        .await?;
+    let ceiling = storage
+        .request_event_stable_seq_ceiling(std::time::Duration::from_secs(10))
+        .await;
+    let rolled = storage.rollup_usage_once().await;
+    sqlx::query(AssertSqlSafe(format!("ROLLBACK PREPARED '{gid}'")))
+        .execute(&mut *held)
+        .await?;
+    drop(held);
+    ceiling?;
+    ensure!(rolled?.processed_events == 1);
+    drop_databases(databases).await
+}
+
+/// A foreign transaction stays oldest for the whole run, so the horizon is the
+/// oldest running writer here rather than the snapshot xmin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollups_and_live_log_include_every_event_from_concurrent_writers() -> Result<()> {
+    use std::time::Duration;
+    const WRITERS: u64 = 12;
+    const EVENTS: u64 = 60;
+    let Some((storage, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let (pool, foreign) = (&databases[0].1, &databases[1].1);
+    let mut held = foreign.begin().await?;
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *held)
+        .await?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = churn_foreign_xids(foreign, &stop);
+    let writers: Vec<tokio::task::JoinHandle<Result<()>>> = (0..WRITERS)
+        .map(|writer| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                for event in 0..EVENTS {
+                    let mut tx = pool.begin().await?;
+                    // Half take the xid first, as v2.2.1 does.
+                    if (writer + event) % 2 == 0 {
+                        sqlx::query("SELECT pg_current_xact_id()")
+                            .execute(&mut *tx)
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis((writer * 7 + event * 13) % 19))
+                            .await;
+                    }
+                    sqlx::query(
+                        "INSERT INTO request_events_v1 \
+                         (request_id, event_id, ts, list_ts_ms, list_status, duration_ms, model) \
+                         VALUES ($1, $1, to_timestamp(1800000000), 1800000000000, 200, 1, 'm')",
+                    )
+                    .bind(format!("w{writer}-{event}"))
+                    .execute(&mut *tx)
+                    .await?;
+                    tokio::time::sleep(Duration::from_millis((writer * 11 + event * 5) % 23)).await;
+                    tx.commit().await?;
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    let mut rolled = 0;
+    let start = storage.current_request_event_cursor().await?;
+    let (mut bookmark, mut live) = (start, Vec::new());
+    while writers.iter().any(|task| !task.is_finished()) {
+        rolled += storage.rollup_usage_once().await?.processed_events;
+        let cursor = storage.current_request_event_cursor().await?;
+        live.extend(seqs_between(&storage, bookmark, cursor).await?);
+        bookmark = cursor;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    for task in writers {
+        task.await??;
+    }
+    ensure!(rolled > 0, "no rollup ran alongside the writers");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for task in churn {
+        task.await??;
+    }
+    storage
+        .request_event_stable_seq_ceiling(Duration::from_secs(10))
+        .await?;
+    for _ in 0..5 {
+        rolled += storage.rollup_usage_once().await?.processed_events;
+    }
+    let cursor = storage.current_request_event_cursor().await?;
+    ensure!(
+        !live.is_empty(),
+        "the live log read nothing alongside the writers"
+    );
+    live.extend(seqs_between(&storage, bookmark, cursor).await?);
+    let stored: Vec<i64> =
+        sqlx::query_scalar("SELECT seq FROM request_events_v1 WHERE seq > $1 ORDER BY seq")
+            .bind(i64::try_from(start)?)
+            .fetch_all(pool)
+            .await?;
+    ensure!(
+        live.iter()
+            .copied()
+            .eq(stored.into_iter().map(i64::unsigned_abs)),
+        "the live log returned {} events",
+        live.len()
+    );
+    held.rollback().await?;
+    ensure!(rolled == WRITERS * EVENTS, "rolled up {rolled} events");
+    drop_databases(databases).await
+}
+
+/// Opens a transaction that inserts an event and stays open. With `xid_first`
+/// it takes its xid in a separate round trip, as v2.2.1 does.
+async fn open_writer(
+    pool: &PgPool,
+    id: &str,
+    xid_first: bool,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, u64)> {
+    let mut tx = pool.begin().await?;
+    if xid_first {
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *tx)
+            .await?;
+    }
+    let seq = insert_raw_event(&mut tx, id).await?;
+    Ok((tx, seq))
+}
+
+async fn insert_raw_event(tx: &mut sqlx::PgConnection, id: &str) -> Result<u64> {
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO request_events_v1 (request_id, event_id, ts, list_ts_ms, list_status, duration_ms) \
+         VALUES ($1, $1, to_timestamp(1800000000), 1800000000000, 200, 1) RETURNING seq",
+    )
+    .bind(id)
+    .fetch_one(tx)
+    .await?;
+    Ok(u64::try_from(seq)?)
+}
+
+async fn seqs_between(storage: &PostgresStorage, after: u64, until: u64) -> Result<Vec<u64>> {
+    Ok(storage
+        .query_request_events_between_cursors(after, until, 500, &Default::default())
+        .await?
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect())
+}
+
+#[tokio::test]
+async fn cursor_waits_for_a_lower_seq_that_commits_late() -> Result<()> {
+    for (xid_first, commit) in [(false, true), (true, true), (false, false)] {
+        let Some((storage, databases)) = migrated_and_foreign().await? else {
+            return Ok(());
+        };
+        let pool = &databases[0].1;
+        let start = storage.current_request_event_cursor().await?;
+
+        // `early` has the lower xid but inserts last.
+        let mut early = pool.begin().await?;
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *early)
+            .await?;
+        let (late, low) = open_writer(pool, "low", xid_first).await?;
+        let high = insert_raw_event(&mut early, "high").await?;
+        early.commit().await?;
+        ensure!(low < high);
+
+        for _ in 0..3 {
+            let cursor = storage.current_request_event_cursor().await?;
+            ensure!(cursor < low, "cursor {cursor} passed open seq {low}");
+        }
+        let expected = if commit {
+            late.commit().await?;
+            vec![low, high]
+        } else {
+            late.rollback().await?;
+            vec![high]
+        };
+        ensure!(storage.current_request_event_cursor().await? == high);
+        ensure!(seqs_between(&storage, start, high).await? == expected);
+        drop_databases(databases).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_writers_do_not_starve_the_cursor() -> Result<()> {
+    let Some((storage, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let pool = &databases[0].1;
+    storage.current_request_event_cursor().await?;
+    let (first, _) = open_writer(pool, "first", false).await?;
+    let published = storage.append_request_event(&horizon_event("a")).await?;
+    ensure!(storage.current_request_event_cursor().await? < published);
+
+    // `second` opens before `first` ends, so a writer is active at every read.
+    let (second, second_seq) = open_writer(pool, "second", false).await?;
+    first.commit().await?;
+    ensure!(storage.current_request_event_cursor().await? == published);
+    let last = storage.append_request_event(&horizon_event("b")).await?;
+    ensure!(storage.current_request_event_cursor().await? < second_seq);
+    second.commit().await?;
+    ensure!(storage.current_request_event_cursor().await? == last);
+    drop_databases(databases).await
+}
+
+#[tokio::test]
+async fn unrelated_transactions_do_not_hold_back_the_live_log() -> Result<()> {
+    let Some((storage, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let start = storage.current_request_event_cursor().await?;
+    let mut unrelated = databases[0].1.begin().await?;
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *unrelated)
+        .await?;
+    let seq = storage
+        .append_request_event(&horizon_event("visible"))
+        .await?;
+    ensure!(storage.current_request_event_cursor().await? == seq);
+    ensure!(seqs_between(&storage, start, seq).await? == [seq]);
+    unrelated.rollback().await?;
+    drop_databases(databases).await
+}
+
+/// Databases cloned from one template share relation OIDs.
+#[tokio::test]
+async fn writers_in_a_cloned_database_do_not_hold_back_the_cursor() -> Result<()> {
+    let Some((_, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let (pool, other) = (&databases[0].1, &databases[1].1);
+    let source: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(pool)
         .await?;
-        if settled {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    anyhow::bail!("request events did not fall below the snapshot xmin horizon within 30s")
+    let clone = format!("cc_lb_clone_{}", Uuid::new_v4().simple());
+    // A template must have no other sessions.
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{clone}" TEMPLATE "{source}""#
+    )))
+    .execute(other)
+    .await?;
+    let original = databases[0].0.pool(4).await?;
+    let cloned = PgPool::connect_with(databases[0].0.connect_options().database(&clone)).await?;
+    let oid = "SELECT 'request_events_v1'::regclass::oid::bigint";
+    ensure!(
+        sqlx::query_scalar::<_, i64>(oid)
+            .fetch_one(&original)
+            .await?
+            == sqlx::query_scalar::<_, i64>(oid).fetch_one(&cloned).await?
+    );
+    let storage = PostgresStorage::new(original.clone(), Arc::new(cc_lb_clock::SystemClock));
+    // Settled first, so the startup wait cannot hide a blocked cursor.
+    storage.current_request_event_cursor().await?;
+    let (held, _) = open_writer(&cloned, "clone", false).await?;
+    let seq = storage.append_request_event(&horizon_event("mine")).await?;
+    ensure!(storage.current_request_event_cursor().await? == seq);
+    held.rollback().await?;
+    cloned.close().await;
+    original.close().await;
+    sqlx::query(AssertSqlSafe(format!(r#"DROP DATABASE "{clone}""#)))
+        .execute(other)
+        .await?;
+    drop_databases(databases).await
+}
+
+#[tokio::test]
+async fn a_client_can_resume_on_a_replica_that_is_behind() -> Result<()> {
+    let Some((ahead, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let pool = &databases[0].1;
+    let behind = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    let start = behind.current_request_event_cursor().await?;
+    let seen = ahead.append_request_event(&horizon_event("seen")).await?;
+    ensure!(ahead.current_request_event_cursor().await? == seen);
+
+    let (writer, low) = open_writer(pool, "low", false).await?;
+    let high = ahead.append_request_event(&horizon_event("high")).await?;
+    ensure!(behind.current_request_event_cursor().await? == start);
+    ensure!(seqs_between(&behind, seen, start).await?.is_empty());
+    writer.commit().await?;
+    ensure!(behind.current_request_event_cursor().await? == high);
+    ensure!(seqs_between(&behind, seen, high).await? == [low, high]);
+    drop_databases(databases).await
+}
+
+#[tokio::test]
+async fn the_first_cursor_waits_for_open_writers_but_not_forever() -> Result<()> {
+    let Some((storage, databases)) = migrated_and_foreign().await? else {
+        return Ok(());
+    };
+    let pool = &databases[0].1;
+    let start = || PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    let (writer, low) = open_writer(pool, "low", false).await?;
+    let high = storage.append_request_event(&horizon_event("high")).await?;
+
+    // The writer never ends: startup must still finish.
+    let stuck = start();
+    let began = std::time::Instant::now();
+    ensure!(stuck.current_request_event_cursor().await? == high);
+    ensure!(began.elapsed() >= std::time::Duration::from_secs(4));
+
+    // The writer ends: the first cursor covers its row.
+    let waiting = start();
+    let mut first = Box::pin(waiting.current_request_event_cursor());
+    ensure!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut first)
+            .await
+            .is_err()
+    );
+    writer.commit().await?;
+    ensure!(first.await? == high);
+    ensure!(seqs_between(&waiting, low - 1, high).await? == [low, high]);
+    drop_databases(databases).await
 }

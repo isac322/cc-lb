@@ -75,6 +75,7 @@ fn tier_snapshot(with_explicit_tiers: bool) -> CatalogSnapshot {
             .map(|rates| HashMap::from([(MODEL.to_owned(), rates)]))
             .unwrap_or_default(),
         above_tokens_rates: HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     }

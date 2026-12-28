@@ -52,7 +52,9 @@ fn sample_shape_request_v3(provider: ProviderFamily) -> ShapeRequest {
         },
         upstream: match provider {
             ProviderFamily::Anthropic => v3::Upstream::AnthropicDirect { base_url },
-            ProviderFamily::Openai | ProviderFamily::Xai => v3::Upstream::OpenaiDirect { base_url },
+            ProviderFamily::Openai | ProviderFamily::Xai | ProviderFamily::Muse => {
+                v3::Upstream::OpenaiDirect { base_url }
+            }
             ProviderFamily::Gemini => v3::Upstream::GeminiDirect { base_url },
         },
         upstream_identity: v3::UpstreamIdentity {

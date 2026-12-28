@@ -141,6 +141,8 @@ impl Fixture {
             aead: self.aead.clone(),
             clock: Arc::new(SystemClock),
             request_timeout: Duration::from_secs(120),
+            max_payload_hold: std::time::Duration::ZERO,
+            shutdown: CancellationToken::new(),
         })
     }
 
@@ -249,6 +251,8 @@ impl Fixture {
             aead: self.aead.clone(),
             clock: Arc::new(SystemClock),
             request_timeout: Duration::from_secs(120),
+            max_payload_hold: std::time::Duration::ZERO,
+            shutdown: CancellationToken::new(),
         })
     }
 

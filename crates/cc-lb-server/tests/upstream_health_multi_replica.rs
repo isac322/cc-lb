@@ -164,6 +164,12 @@ async fn sqlite_m3_m5_sync_hydrate_and_local_probe_fallback() {
     .await
     .expect("writer persisted demotion to SQLite");
 
+    // A single-node store has no peers to tell; the local cooldown still applies.
+    assert!(storage.subscribe_model_cooldowns().is_none());
+    let model = cc_lb_engine::ModelCooldownKey(Uuid::from_u128(7));
+    avail_a.record_model_rate_limit(model, Duration::from_secs(30));
+    assert!(avail_a.model_cooldown_remaining_ms(model) > 0);
+
     // Replica B hydrates missed updates cleanly via hydrate_from_store.
     let avail_b = UpstreamAvailability::new(cfg, clock_handle.clone()).with_replica_id("rep-b");
     hydrate_from_store(&avail_b, &*storage).await;
@@ -485,6 +491,84 @@ mod postgres_multi_replica {
         let _ = notifier_b.await;
         drop(pool_a);
         drop(pool_b);
+        drop_schema(&base_url, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn model_cooldowns_reach_peers_without_touching_upstream_health() {
+        use cc_lb_engine::ModelCooldownKey;
+
+        let Some(base_url) = pg_url() else {
+            eprintln!("skipped: no CI_POSTGRES_URL/TEST_DATABASE_URL/DATABASE_URL set");
+            return;
+        };
+        let (scoped_url, pool_opts, schema) =
+            open_isolated_pg().await.expect("open isolated PG schema");
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut replicas = Vec::new();
+        for _ in 0..2 {
+            let pool = pool_opts.clone().connect(&scoped_url).await.expect("pool");
+            let storage = Arc::new(PostgresStorage::new(pool.clone(), clock.clone()));
+            storage.initialize().await.expect("init PG schema");
+            let mut changes = storage.subscribe().await.expect("subscribe");
+            let notifier = tokio::spawn({
+                let (storage, cancel) = (storage.clone(), cancel.clone());
+                async move { storage.run(cancel).await }
+            });
+            let established = changes.recv().await.expect("listener event");
+            assert_eq!(established.payload, "postgres-listener-established");
+            // Same replica id on purpose: echoes are recognised by process, not by name.
+            let availability = Arc::new(UpstreamAvailability::new(
+                UpstreamHealthConfig::default(),
+                clock.clone(),
+            ));
+            let sync = spawn_upstream_health_sync(availability.clone(), storage.clone());
+            replicas.push((availability, storage, sync, notifier, pool));
+        }
+        let (a, b) = (replicas[0].0.clone(), replicas[1].0.clone());
+        let [x, y, z] = [1, 2, 3].map(|id| ModelCooldownKey(Uuid::from_u128(id)));
+        let arrives = async |replica: &UpstreamAvailability, key| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while replica.model_cooldown_remaining_ms(key) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("peer cooldown arrives");
+        };
+
+        // Cleared before the sender task runs, so peers must never hear about it.
+        a.record_model_rate_limit(y, Duration::from_secs(40));
+        a.record_model_success(y, a.current_rate_limit_epoch());
+        // Peers get the delay from the error body, never the longer guess before it.
+        let guess = a.record_model_fallback(x, Duration::from_secs(60));
+        a.settle_model_fallback(x, guess, Some(Duration::from_secs(40)));
+        let epoch = a.current_rate_limit_epoch();
+        arrives(&b, x).await;
+        assert!((30_000..=40_000).contains(&b.model_cooldown_remaining_ms(x)));
+        assert_eq!(b.model_cooldown_remaining_ms(y), 0);
+
+        // An invalid payload is dropped and the listener keeps going. Notifications are
+        // ordered, so once B's notice reaches A, A has also seen the echo of its own.
+        sqlx::query("SELECT pg_notify('cc_lb_gemini_cooldowns_v1', '{\"bad\":1}')")
+            .execute(&replicas[0].4)
+            .await
+            .expect("notify");
+        b.record_model_rate_limit(z, Duration::from_secs(40));
+        arrives(&a, z).await;
+        assert_eq!(a.current_rate_limit_epoch(), epoch + 1, "own echo ignored");
+
+        assert!(a.is_fast_all_healthy() && b.is_fast_all_healthy());
+        let stored = replicas[0].1.list_active_upstream_health().await;
+        assert!(stored.expect("list health").is_empty());
+
+        cancel.cancel();
+        for (_, _, sync, notifier, pool) in replicas {
+            sync.shutdown().await;
+            let _ = notifier.await;
+            pool.close().await;
+        }
         drop_schema(&base_url, &schema).await;
     }
 

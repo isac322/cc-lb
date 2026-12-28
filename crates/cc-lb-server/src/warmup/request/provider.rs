@@ -127,15 +127,38 @@ pub(crate) async fn build_provider_warmup_request(
                 "generationConfig": {"maxOutputTokens": 1},
             }),
         ),
-        (UpstreamKind::OpenaiOauth, lane) => {
+        (UpstreamKind::MuseOauth, WarmupLane::Primary) => (
+            Upstream::MuseDirect {
+                base_url: upstream.base_url.clone(),
+            },
+            "/v1/responses".to_owned(),
+            json!({
+                "model": params.config.warmup.muse_model,
+                "stream": true,
+                "max_output_tokens": 16,
+                "input": [{"role": "user", "content": "."}],
+            }),
+        ),
+        (UpstreamKind::OpenaiOauth | UpstreamKind::MuseOauth, lane) => {
             return Err(unsupported_lane_error(upstream.kind, lane));
         }
-        _ => return Err("provider warmup requires OpenAI or Gemini OAuth".to_owned()),
+        _ => return Err("provider warmup requires OpenAI, Gemini or Muse OAuth".to_owned()),
     };
+    if !cc_lb_engine::is_forwardable_path(&path) {
+        return Err("configured warm-up model is not valid in a request path".to_owned());
+    }
     let mut headers = HeaderMap::new();
     headers.insert("content-type", HeaderValue::from_static("application/json"));
     if upstream.kind == UpstreamKind::OpenaiOauth {
         headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+    }
+    if upstream.kind == UpstreamKind::MuseOauth {
+        headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+        // Names cc-lb itself; never the Muse Code client's identity.
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static(concat!("cc-lb/", env!("CARGO_PKG_VERSION"))),
+        );
     }
     let context = DialectShapeContext {
         request_id: Uuid::new_v4().to_string(),

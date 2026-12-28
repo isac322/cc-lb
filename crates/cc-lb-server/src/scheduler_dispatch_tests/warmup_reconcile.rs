@@ -45,6 +45,7 @@ async fn create_oauth_upstream(
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),
@@ -137,6 +138,203 @@ async fn pending_warmup_rows(
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn refused_muse_warmup_waits_a_window_before_the_next_request() {
+    use cc_lb_storage_api::WarmupAttemptListFilters;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let served = requests.clone();
+    let app = axum::Router::new().fallback(move || {
+        served.fetch_add(1, Ordering::SeqCst);
+        async { (http::StatusCode::FORBIDDEN, "{}") }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let origin = format!("http://{}/", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+
+    let now = now_unix_secs();
+    let fixture = Fixture::new().await;
+    let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
+    dispatch.clock = Arc::new(TestClock::new_at_secs(now));
+    let id = Uuid::new_v4();
+    let bundle = OAuthTokenBundle {
+        access_token: "muse-oauth-token".to_owned(),
+        refresh_token: String::new(),
+        expires_at_unix_secs: OAuthTokenBundle::EXPIRY_UNKNOWN,
+        refresh_token_expires_at_unix_secs: None,
+        account_id: Some("owner@example.test".to_owned()),
+        project_id: None,
+        oauth_profile: Default::default(),
+        scopes: Vec::new(),
+        never_refresh: true,
+        muse: Some(cc_lb_aead::MuseMintedKey {
+            api_key: "LLM_1_test".to_owned(),
+            minted_at_unix_secs: 1,
+            api_origin: origin.trim_end_matches('/').to_owned(),
+        }),
+    };
+    UpstreamStore::create(
+        fixture.storage.as_ref(),
+        UpstreamCreate {
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            id,
+            name: "muse-refused".to_owned(),
+            kind: UpstreamKind::MuseOauth,
+            base_url: Some(url::Url::parse(&origin).expect("base URL parses")),
+            api_key_ciphertext: None,
+            oauth_tokens: Some(OAuthTokensCreate {
+                tokens: EncryptedOAuthTokens::encrypt(
+                    &AeadService::from_master_key([9; 32]),
+                    &bundle,
+                    id.as_bytes(),
+                )
+                .expect("encrypt credentials"),
+                never_refresh: true,
+            }),
+            warmup_enabled: true,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .expect("create upstream");
+    dispatch.subscription_quota_cache.upsert_observation(
+        id,
+        &sample(
+            id,
+            SubscriptionQuotaWindow::MuseFiveHour,
+            SubscriptionQuotaSampleKind::Sample,
+            now * 1_000,
+            Some(0.0),
+            None,
+        ),
+    );
+
+    dispatch
+        .dispatch_warmup(UpstreamWarmupJob::new_for_lane(
+            id,
+            now,
+            WarmupLane::Primary,
+        ))
+        .await
+        .expect("dispatch");
+    // Reconciliation still sees an idle window and must not bring it forward.
+    dispatch
+        .reconcile_warmup_schedules_batch(&[id], false)
+        .await
+        .expect("reconcile");
+
+    let attempts = fixture
+        .storage
+        .list_warmup_attempts_for_upstream(id, WarmupAttemptListFilters::default())
+        .await
+        .expect("attempts");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].http_status, Some(403), "{attempts:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let pending = pending_warmup_rows(&fixture, id).await;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert!(pending[0].2 >= now + FIVE_HOURS_SECS, "{pending:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn muse_schedule_follows_the_cached_five_hour_and_weekly_windows() {
+    use cc_lb_scheduler::retry::JobOutcome;
+    use cc_lb_storage_api::WarmupAttemptListFilters;
+
+    let now = now_unix_secs();
+    let weekly_reset = now + 86_400;
+    // Five-hour reading, weekly use, and the run time the lane should end up with.
+    let cases = [
+        ("idle", (Some(0.0), None), 0.4, now),
+        (
+            "running",
+            (Some(0.0), Some(now + FIVE_HOURS_SECS)),
+            0.4,
+            now + FIVE_HOURS_SECS,
+        ),
+        ("weekly limit", (Some(0.0), None), 1.0, weekly_reset),
+    ];
+    for (case, (utilization, reset), weekly_use, expected_run) in cases {
+        let fixture = Fixture::new().await;
+        let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
+        dispatch.clock = Arc::new(TestClock::new_at_secs(now));
+        let id = create_oauth_upstream(
+            &fixture,
+            UpstreamKind::MuseOauth,
+            GeminiOAuthProfile::GeminiCli,
+        )
+        .await;
+        for (window, utilization, reset) in [
+            (SubscriptionQuotaWindow::MuseFiveHour, utilization, reset),
+            (
+                SubscriptionQuotaWindow::MuseWeekly,
+                Some(weekly_use),
+                Some(weekly_reset),
+            ),
+        ] {
+            dispatch.subscription_quota_cache.upsert_observation(
+                id,
+                &sample(
+                    id,
+                    window,
+                    SubscriptionQuotaSampleKind::Sample,
+                    now * 1_000,
+                    utilization,
+                    reset,
+                ),
+            );
+        }
+
+        dispatch
+            .reconcile_warmup_schedules_batch(&[id], false)
+            .await
+            .expect("reconcile");
+        let pending = pending_warmup_rows(&fixture, id).await;
+        assert_eq!(pending.len(), 1, "{case}: {pending:?}");
+        assert!(
+            (expected_run..expected_run + 60).contains(&pending[0].2),
+            "{case}: {pending:?}"
+        );
+
+        if case == "idle" {
+            continue;
+        }
+        // A job that is already due must not send while the window runs or the
+        // weekly limit is used up.
+        let outcome = dispatch
+            .dispatch_warmup(UpstreamWarmupJob::new_for_lane(
+                id,
+                now,
+                WarmupLane::Primary,
+            ))
+            .await
+            .expect("dispatch");
+        assert!(
+            matches!(outcome, JobOutcome::Done | JobOutcome::Skip),
+            "{case}: {outcome:?}"
+        );
+        let attempts = fixture
+            .storage
+            .list_warmup_attempts_for_upstream(id, WarmupAttemptListFilters::default())
+            .await
+            .expect("attempts");
+        assert_eq!(attempts.len(), 1, "{case}");
+        assert_eq!(
+            attempts[0].dispatch_kind,
+            Some(WarmupDispatchKind::NotDispatched),
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -292,6 +490,97 @@ async fn gemini_lanes_reconcile_independently_for_rolling_and_resetless_idle_win
                 && key.contains(":reconcile:")
                 && *run_at == now),
             "expected immediate reconcile task for {lane:?}: {pending:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn poll_between_reset_and_due_warmup_keeps_the_cycle_on_record() {
+    use cc_lb_storage_api::{WarmupAttemptListFilters, WarmupSuccessReason};
+
+    let reset = now_unix_secs();
+    let next_reset = reset + SEVEN_DAYS_SECS;
+    // The provider's new window, and how the due job must record the cycle.
+    let cases = [
+        (
+            0.0,
+            WarmupAttemptOutcome::Success(WarmupSuccessReason::WindowAlreadyActive),
+        ),
+        (
+            1.0,
+            WarmupAttemptOutcome::Skipped(WarmupSkipReason::SevenDayQuotaExhausted),
+        ),
+    ];
+    for (utilization, expected) in cases {
+        let fixture = Fixture::new().await;
+        let view = cc_lb_control::DynamicViewBuilder::from_view(&fixture.dynamic_view().load())
+            .subscription_quota_routing_max_staleness_secs(1_800)
+            .build();
+        fixture.dynamic_view().store(view);
+        let clock = Arc::new(TestClock::new_at_secs(reset + 5));
+        let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
+        dispatch.clock = clock.clone();
+        let id = create_oauth_upstream(
+            &fixture,
+            UpstreamKind::AnthropicOauth,
+            GeminiOAuthProfile::GeminiCli,
+        )
+        .await;
+        let due = next_warmup_task(id, reset, WarmupLane::Primary);
+        let due_at = due.run_at_unix_secs.expect("run time");
+        fixture
+            .backend
+            .backend
+            .push_adaptive_task(due)
+            .await
+            .expect("push due task");
+        dispatch.subscription_quota_cache.upsert_observation(
+            id,
+            &sample(
+                id,
+                SubscriptionQuotaWindow::SevenDay,
+                SubscriptionQuotaSampleKind::Sample,
+                (reset + 5) * 1_000,
+                Some(utilization),
+                Some(next_reset),
+            ),
+        );
+
+        dispatch
+            .reconcile_warmup_schedules_batch(&[id], false)
+            .await
+            .expect("reconcile");
+        let pending = pending_warmup_rows(&fixture, id).await;
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].2, due_at, "the due job moved: {pending:?}");
+
+        clock.advance_secs(due_at - (reset + 5));
+        dispatch
+            .dispatch_warmup(UpstreamWarmupJob::new_for_lane(
+                id,
+                reset,
+                WarmupLane::Primary,
+            ))
+            .await
+            .expect("dispatch");
+        let attempts = fixture
+            .storage
+            .list_warmup_attempts_for_upstream(id, WarmupAttemptListFilters::default())
+            .await
+            .expect("attempts");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, expected);
+        assert_eq!(
+            attempts[0].dispatch_kind,
+            Some(WarmupDispatchKind::NotDispatched)
+        );
+        let next = next_warmup_task(id, next_reset, WarmupLane::Primary);
+        assert!(
+            pending_warmup_rows(&fixture, id)
+                .await
+                .iter()
+                .any(|row| Some(row.2) == next.run_at_unix_secs),
+            "the next cycle must be scheduled"
         );
     }
 }

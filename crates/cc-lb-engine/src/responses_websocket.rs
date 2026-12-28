@@ -609,6 +609,13 @@ struct ResponsesStreamMetrics {
     turn_started: std::time::Instant,
     relay_started: Option<std::time::Instant>,
     send_started: Option<std::time::Instant>,
+    /// Start of the first attempt: dialing a provider, or using an open socket.
+    first_attempt: Option<std::time::Instant>,
+    /// Whether an attempt is under way, rather than none or a pending retry.
+    attempt_open: bool,
+    /// Whether that attempt makes its own connection.
+    dialing: bool,
+    retry_overhead: Option<std::time::Duration>,
     proxy_setup_ms: Option<u64>,
     setup_timings: cc_lb_lifecycle::RequestSetupTimings,
     io_timing: crate::body_io_timing::BodyIoTiming,
@@ -659,6 +666,10 @@ impl ResponsesStreamMetrics {
             turn_started,
             relay_started: None,
             send_started: None,
+            first_attempt: None,
+            attempt_open: false,
+            dialing: false,
+            retry_overhead: None,
             proxy_setup_ms,
             setup_timings,
             io_timing: crate::body_io_timing::BodyIoTiming::default(),
@@ -701,15 +712,125 @@ impl ResponsesStreamMetrics {
         }
     }
 
+    fn attempt_timings(&self) -> cc_lb_lifecycle::AttemptStageTimings {
+        cc_lb_lifecycle::AttemptStageTimings {
+            shape_ms: self.shape_ms,
+            sign_ms: self.sign_ms,
+            upstream_ttfb_ms: self.upstream_ttfb_ms,
+            bulkhead_wait_ms: self.bulkhead_wait_ms,
+            dns_ms: self.dns_ms,
+            connect_ms: self.connect_ms,
+            connection_reused: self.connection_reused,
+        }
+    }
+
+    /// Time since the turn began that no recorded stage covers. Each stage that
+    /// ends takes this remainder, so the stages always add up to the turn.
+    fn remainder_ms(&self, now: std::time::Instant) -> u64 {
+        [
+            self.proxy_setup_ms,
+            self.shape_ms,
+            self.sign_ms,
+            self.upstream_ttfb_ms,
+            self.retry_overhead.map(duration_to_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(
+            duration_to_ms(now.saturating_duration_since(self.turn_started)),
+            u64::saturating_sub,
+        )
+    }
+
+    /// An attempt starts. Everything since the first attempt becomes retry
+    /// overhead, and only the new attempt's own timings are reported.
+    fn begin_attempt(&mut self, now: std::time::Instant) {
+        if let Some(first) = self.first_attempt {
+            self.retry_overhead = Some(now.saturating_duration_since(first));
+            self.proxy_setup_ms = None;
+            self.setup_timings.prepare_signer_ms = None;
+            self.shape_ms = None;
+            self.sign_ms = None;
+            self.bulkhead_wait_ms = None;
+            self.dns_ms = None;
+            self.connect_ms = None;
+            self.connection_reused = None;
+            self.upstream_ttfb_ms = None;
+        } else {
+            self.first_attempt = Some(now);
+        }
+        self.attempt_open = true;
+        self.dialing = false;
+    }
+
+    fn begin_dial(&mut self, now: std::time::Instant) {
+        self.begin_attempt(now);
+        self.dialing = true;
+    }
+
+    /// The turn is about to be sent. This continues the attempt that made the
+    /// connection. Using an open connection instead is an attempt of its own,
+    /// also after a failed dial.
+    fn begin_send(&mut self, now: std::time::Instant) {
+        let reused = self.connection_reused;
+        if !self.attempt_open || (self.dialing && reused == Some(true)) {
+            self.begin_attempt(now);
+            self.connection_reused = reused;
+        }
+    }
+
+    /// The turn is written to the provider. Local work and queueing since
+    /// admission end here. A later control frame does not restart the turn.
     fn mark_sent(&mut self, timings: ResponsesDispatchTimings, send_started: std::time::Instant) {
+        if self.send_started.is_some() {
+            return;
+        }
         self.record_dispatch_timings(timings);
         self.send_started = Some(send_started);
+        self.proxy_setup_ms = None;
+        self.upstream_ttfb_ms = None;
+        let connection_ms = [self.bulkhead_wait_ms, self.dns_ms, self.connect_ms]
+            .into_iter()
+            .flatten()
+            .fold(0, u64::saturating_add);
+        self.proxy_setup_ms = Some(
+            self.remainder_ms(send_started)
+                .saturating_sub(connection_ms),
+        );
+    }
+
+    /// Close the stage a turn ends in when no provider frame arrived.
+    fn close(&mut self, now: std::time::Instant, sent: bool) {
+        if self.relay_started.is_some() {
+            return;
+        }
+        if sent {
+            self.upstream_ttfb_ms = None;
+            self.upstream_ttfb_ms = Some(self.remainder_ms(now));
+        } else if let Some(first) = self.first_attempt {
+            if self.attempt_open {
+                self.proxy_setup_ms = Some(duration_to_ms(
+                    first.saturating_duration_since(self.turn_started),
+                ));
+                self.upstream_ttfb_ms = None;
+                self.upstream_ttfb_ms = Some(self.remainder_ms(now));
+            } else {
+                // The retry never started, so the row keeps the failed attempt.
+                self.retry_overhead = None;
+                self.retry_overhead =
+                    Some(std::time::Duration::from_millis(self.remainder_ms(now)));
+            }
+        } else {
+            self.proxy_setup_ms = None;
+            self.proxy_setup_ms = Some(self.remainder_ms(now));
+        }
     }
 
     fn reset_for_retry(&mut self) {
+        self.io_timing = crate::body_io_timing::BodyIoTiming::default();
         self.relay_started = None;
         self.send_started = None;
-        self.upstream_ttfb_ms = None;
+        self.attempt_open = false;
         self.upstream_started_emitted = false;
         self.first_output_ms = None;
         self.last_output_ms = None;
@@ -756,19 +877,8 @@ impl ResponsesStreamMetrics {
             Some(start) => start,
             None => {
                 self.relay_started = Some(now);
-                let first_frame_wait = self
-                    .send_started
-                    .map(|sent| duration_to_ms(now.saturating_duration_since(sent)))
-                    .unwrap_or_else(|| {
-                        duration_to_ms(now.saturating_duration_since(self.turn_started))
-                    });
-                self.upstream_ttfb_ms = Some(
-                    self.bulkhead_wait_ms
-                        .unwrap_or(0)
-                        .saturating_add(self.dns_ms.unwrap_or(0))
-                        .saturating_add(self.connect_ms.unwrap_or(0))
-                        .saturating_add(first_frame_wait),
-                );
+                self.upstream_ttfb_ms = None;
+                self.upstream_ttfb_ms = Some(self.remainder_ms(now));
                 now
             }
         };
@@ -1653,7 +1763,9 @@ impl ResponsesWebSocketGateway {
             });
         let is_interrupt = !self.is_xai() && kind_str == Some("response.interrupt");
         let control_without_turn = repeated_steer || is_interrupt;
-        let (observer, request_id) = self.lifecycle.websocket_observer(self.request_path());
+        let (observer, request_id) = self
+            .lifecycle
+            .websocket_observer_started_at(self.request_path(), auth.request_started(turn_started));
         let mut auth_info = observer
             .as_ref()
             .map(|_| self.lifecycle.websocket_auth_info(&auth));
@@ -1689,6 +1801,12 @@ impl ResponsesWebSocketGateway {
             if let Some(info) = auth_info.take() {
                 observe_authenticated_frame(observer, info);
             }
+            // Admission ended here: all of its time is setup.
+            observer.set_termination_timings(
+                Some(duration_to_ms(turn_started.elapsed())),
+                None,
+                None,
+            );
             terminate_error(observer, error);
         }
         result
@@ -3015,6 +3133,9 @@ impl ResponsesWebSocketGateway {
                 turn.prepared.observer.clone(),
             )
         };
+        if let Some(turn) = self.turns.get_mut(&dispatch.turn_id) {
+            turn.metrics.begin_dial(std::time::Instant::now());
+        }
         self.prepare_plugin_request(dispatch.turn_id, candidate.upstream_id)?;
         let (sign_headers, provenance_headers) = self
             .turns
@@ -3600,6 +3721,7 @@ impl ResponsesWebSocketGateway {
             turn.rate_limit_epoch = rl_epoch;
             turn.attempted = true;
             turn.attempt_num = turn.attempt_num.saturating_add(1);
+            turn.metrics.begin_send(std::time::Instant::now());
             turn.funding_ambiguous = false;
             turn.matched_funding = None;
             turn.matched_funding_response_id = None;
@@ -3955,17 +4077,7 @@ impl ResponsesWebSocketGateway {
             if let Some(observer) = turn.prepared.observer.as_ref() {
                 if !turn.metrics.upstream_started_emitted {
                     turn.metrics.upstream_started_emitted = true;
-                    observer.set_attempt_bulkhead_wait_ms(turn.metrics.bulkhead_wait_ms);
-                    observer.set_attempt_connection_timings(
-                        turn.metrics.dns_ms,
-                        turn.metrics.connect_ms,
-                        turn.metrics.connection_reused,
-                    );
-                    observer.set_attempt_timings(
-                        turn.metrics.shape_ms,
-                        turn.metrics.sign_ms,
-                        turn.metrics.upstream_ttfb_ms,
-                    );
+                    observer.replace_attempt_timings(turn.metrics.attempt_timings());
                     observer.emit_lifecycle(LifecycleEvent::UpstreamResponseStarted {
                         event_id: observer.event_id().to_owned(),
                         status: StatusCode::SWITCHING_PROTOCOLS.as_u16(),
@@ -5773,6 +5885,7 @@ impl ResponsesWebSocketGateway {
         );
         turn.metrics.io_timing.stop();
         let finalize_started = std::time::Instant::now();
+        turn.metrics.close(finalize_started, turn.sent);
         let latency = turn.metrics.latency(status.as_u16());
         latency.record_on_span(&turn.prepared.span);
         let is_oauth = turn
@@ -5828,22 +5941,18 @@ impl ResponsesWebSocketGateway {
                     },
                 });
             }
-            observer.set_attempt_bulkhead_wait_ms(turn.metrics.bulkhead_wait_ms);
-            observer.set_attempt_connection_timings(
-                turn.metrics.dns_ms,
-                turn.metrics.connect_ms,
-                turn.metrics.connection_reused,
-            );
-            observer.set_attempt_timings(
-                turn.metrics.shape_ms,
-                turn.metrics.sign_ms,
-                turn.metrics.upstream_ttfb_ms,
-            );
+            observer.replace_attempt_timings(turn.metrics.attempt_timings());
             observer.set_setup_timings(turn.metrics.setup_timings);
-            observer.set_io_timings(turn.metrics.io_timing.snapshot());
+            observer.set_io_timings(cc_lb_lifecycle::RequestIoTimings {
+                retry_overhead_ms: turn
+                    .metrics
+                    .retry_overhead
+                    .map(|overhead| overhead.as_secs_f64() * 1_000.0),
+                ..turn.metrics.io_timing.snapshot()
+            });
             observer.set_termination_timings(
                 turn.metrics.proxy_setup_ms,
-                Some(latency.stream_total_ms),
+                turn.metrics.relay_started.map(|_| latency.stream_total_ms),
                 latency.stream_first_output_ms,
             );
             if let Some(delta_ms) = latency.stream_first_content_delta_ms {
@@ -5878,6 +5987,7 @@ impl ResponsesWebSocketGateway {
                             inter_token_avg_ms: latency.inter_token_avg_ms,
                             provider_session_id: latency.provider_session_id.clone(),
                             provider_connection_id: latency.provider_connection_id.clone(),
+                            first_meaningful_output_ms: None,
                         })
                     } else {
                         Err(cc_lb_lifecycle::StreamError {
@@ -7156,6 +7266,7 @@ fn transform_websocket_event(
         cc_lb_domain::Upstream::OpenaiDirect { .. } => cc_lb_domain::Provider::Openai,
         cc_lb_domain::Upstream::GeminiDirect { .. } => cc_lb_domain::Provider::Gemini,
         cc_lb_domain::Upstream::XaiDirect { .. } => cc_lb_domain::Provider::Xai,
+        cc_lb_domain::Upstream::MuseDirect { .. } => cc_lb_domain::Provider::Muse,
     };
     let error = |message: String| WebSocketError::new(502, "response_transform_error", message);
     let typeless_xai_error = provider == cc_lb_domain::Provider::Xai
@@ -7388,6 +7499,7 @@ fn terminate_error(observer: &LifecycleContext, error: &WebSocketError) {
 
 fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
     UsageSnapshot {
+        modalities: usage.modalities,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
         input_image_tokens: usage.input_image_tokens,
@@ -7411,6 +7523,7 @@ fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
         },
         cache_write_input_tokens_30m: usage.cache_write_input_tokens_30m,
         cache_write_input_tokens_12h: usage.cache_write_input_tokens_12h,
+        first_meaningful_output_ms: None,
         cache_read_evidence: match usage.cache_read_evidence {
             crate::usage_parser::CacheTokenEvidence::Unreported => None,
             crate::usage_parser::CacheTokenEvidence::Zero => {
@@ -7445,6 +7558,8 @@ fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
         num_sources_used: usage.num_sources_used,
         server_side_tool_usage: usage.server_side_tool_usage,
         prefer_provider_cost_when_zero_token: usage.prefer_provider_cost_when_zero_token,
+        media_usage: usage.media_usage,
+        input_history_unreported: usage.input_history_unreported,
     }
 }
 
@@ -9606,6 +9721,147 @@ pub(crate) mod tests {
         );
     }
 
+    fn turn_at_zero() -> (ResponsesStreamMetrics, impl Fn(u64) -> std::time::Instant) {
+        let start = std::time::Instant::now();
+        let metrics = ResponsesStreamMetrics::new_with_setup(
+            start,
+            Some(20),
+            cc_lb_lifecycle::RequestSetupTimings::default(),
+        );
+        (metrics, move |ms| {
+            start + std::time::Duration::from_millis(ms)
+        })
+    }
+
+    fn stages(metrics: &ResponsesStreamMetrics) -> [Option<u64>; 5] {
+        [
+            metrics.proxy_setup_ms,
+            metrics.shape_ms,
+            metrics.sign_ms,
+            metrics.retry_overhead.map(duration_to_ms),
+            metrics.upstream_ttfb_ms,
+        ]
+    }
+
+    #[test]
+    fn work_between_admission_and_send_is_setup() {
+        let (mut metrics, at) = turn_at_zero();
+        metrics.shape_ms = Some(5);
+        metrics.begin_send(at(70));
+        metrics.mark_sent(ResponsesDispatchTimings::reused(), at(75));
+        metrics.observe_at(b"{}", at(175), 0);
+        assert_eq!(stages(&metrics), [Some(70), Some(5), None, None, Some(100)]);
+
+        // A control frame on the running turn changes nothing.
+        metrics.mark_sent(ResponsesDispatchTimings::reused(), at(300));
+        assert_eq!(metrics.proxy_setup_ms, Some(70));
+    }
+
+    #[test]
+    fn a_replacement_attempt_reports_the_time_before_it_as_retry_overhead() {
+        let (mut metrics, at) = turn_at_zero();
+        metrics.begin_dial(at(30));
+        metrics.sign_ms = Some(10);
+        metrics.mark_sent(
+            ResponsesDispatchTimings {
+                connection_reused: Some(false),
+                connect_ms: Some(40),
+                ..Default::default()
+            },
+            at(80),
+        );
+        metrics.observe_at(b"{}", at(180), 0);
+        metrics.reset_for_retry();
+
+        // The first replacement fails to connect, the second one answers.
+        metrics.begin_dial(at(200));
+        metrics.begin_dial(at(430));
+        metrics.sign_ms = Some(5);
+        metrics.record_dispatch_timings(ResponsesDispatchTimings {
+            connection_reused: Some(false),
+            ..Default::default()
+        });
+        metrics.begin_send(at(440));
+        metrics.mark_sent(ResponsesDispatchTimings::reused(), at(440));
+        metrics.observe_at(b"{}", at(500), 0);
+        assert_eq!(
+            stages(&metrics),
+            [Some(35), None, Some(5), Some(400), Some(60)]
+        );
+        assert_eq!(metrics.connect_ms, None);
+    }
+
+    #[test]
+    fn using_an_open_connection_after_a_failed_dial_is_a_retry() {
+        let (mut metrics, at) = turn_at_zero();
+        metrics.begin_dial(at(30));
+        metrics.setup_timings.prepare_signer_ms = Some(9.0);
+        metrics.shape_ms = Some(5);
+        metrics.record_dispatch_timings(ResponsesDispatchTimings::reused());
+        metrics.begin_send(at(330));
+        metrics.mark_sent(ResponsesDispatchTimings::reused(), at(340));
+        metrics.observe_at(b"{}", at(400), 0);
+        assert_eq!(
+            stages(&metrics),
+            [Some(40), None, None, Some(300), Some(60)]
+        );
+        assert_eq!(metrics.connection_reused, Some(true));
+        assert_eq!(metrics.setup_timings.prepare_signer_ms, None);
+    }
+
+    #[test]
+    fn a_retry_restarts_the_response_body_split() {
+        let (mut metrics, at) = turn_at_zero();
+        metrics.begin_send(at(20));
+        metrics.mark_sent(ResponsesDispatchTimings::reused(), at(20));
+        metrics.observe_at(b"{}", at(30), 0);
+        metrics.reset_for_retry();
+        let split = metrics.io_timing.snapshot();
+        assert_eq!(split.response_body_process_ms, None);
+        assert_eq!(split.response_body_wait_ms, None);
+    }
+
+    #[test]
+    fn a_turn_without_a_provider_frame_keeps_the_stage_it_ended_in() {
+        let queued = {
+            let (mut metrics, at) = turn_at_zero();
+            metrics.close(at(300), false);
+            stages(&metrics)
+        };
+        assert_eq!(queued, [Some(300), None, None, None, None]);
+
+        let dialing = {
+            let (mut metrics, at) = turn_at_zero();
+            metrics.begin_attempt(at(50));
+            metrics.close(at(300), false);
+            stages(&metrics)
+        };
+        assert_eq!(dialing, [Some(50), None, None, None, Some(250)]);
+
+        let sent = {
+            let (mut metrics, at) = turn_at_zero();
+            metrics.begin_send(at(50));
+            metrics.mark_sent(ResponsesDispatchTimings::reused(), at(50));
+            metrics.close(at(300), true);
+            stages(&metrics)
+        };
+        assert_eq!(sent, [Some(50), None, None, None, Some(250)]);
+
+        let retry_never_started = {
+            let (mut metrics, at) = turn_at_zero();
+            metrics.begin_send(at(50));
+            metrics.mark_sent(ResponsesDispatchTimings::reused(), at(50));
+            metrics.observe_at(b"{}", at(100), 0);
+            metrics.reset_for_retry();
+            metrics.close(at(300), false);
+            stages(&metrics)
+        };
+        assert_eq!(
+            retry_never_started,
+            [Some(50), None, None, Some(200), Some(50)]
+        );
+    }
+
     #[test]
     fn sanitize_client_event_type_redacts_strips_control_and_truncates() {
         assert_eq!(
@@ -9684,6 +9940,67 @@ pub(crate) mod tests {
             activity_count, 2,
             "expected one throttled activity from frame and one from later ping"
         );
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_early_publishes_the_stage_it_ended_in() {
+        use cc_lb_control::RequestEventBus;
+
+        let ago = |ms| {
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(ms))
+                .expect("sub must not underflow")
+        };
+        for (sent, retried) in [(false, false), (true, false), (false, true)] {
+            let fixture = DirectAccountingFixture::new().await;
+            let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+            let mut events = bus.subscribe_lifecycle();
+            let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+            let observer = LifecycleContext::new("ws-stages".to_owned(), bus, &clock);
+            observer.mark_authn_reached();
+            let mut gateway = terminal_fixture_gateway(&fixture, Some(observer));
+            let mut turn = gateway.turns.remove(&1).expect("fixture turn");
+            turn.sent = sent;
+            turn.metrics.turn_started = ago(1_000);
+            if sent || retried {
+                turn.metrics.begin_send(ago(700));
+                turn.metrics
+                    .mark_sent(ResponsesDispatchTimings::reused(), ago(700));
+            }
+            if retried {
+                turn.metrics.reset_for_retry();
+                turn.metrics.begin_attempt(ago(300));
+            }
+            let error = WebSocketError::new(499, "client_closed_request", "client left");
+            gateway.settle_turn(turn, Some(&error));
+
+            let mut terminal = None;
+            while let Ok(event) = events.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    proxy_setup_ms,
+                    attempt_timings,
+                    io_timings,
+                    upstream_body_ms,
+                    ..
+                } = event
+                {
+                    assert_eq!(upstream_body_ms, None);
+                    terminal = Some((
+                        proxy_setup_ms.unwrap_or(0) / 100,
+                        io_timings.retry_overhead_ms.unwrap_or(0.0).round() as u64 / 100,
+                        attempt_timings.upstream_ttfb_ms.unwrap_or(0) / 100,
+                    ));
+                }
+            }
+            let expected = match (sent, retried) {
+                (false, false) => (10, 0, 0),
+                (true, _) => (3, 0, 7),
+                (_, true) => (3, 4, 3),
+            };
+            let actual = terminal.expect("terminal event");
+            assert_eq!((actual.0, actual.1), (expected.0, expected.1));
+            assert!(actual.2 >= expected.2, "{actual:?}");
+        }
     }
 
     #[tokio::test]

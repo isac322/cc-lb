@@ -2398,6 +2398,160 @@ async fn put_wif_credential_preserves_updates_and_clears_openai_reporting_scope(
 }
 
 #[tokio::test]
+async fn wif_create_and_edit_apply_vertex_fallback_location_rules() {
+    let (app, storage, _dir) = spawn_wif_harness(UpstreamWifConfig {
+        enabled: true,
+        allow_cloud_metadata: true,
+        allowed_upstream_hosts: vec!["vertex.internal.example".to_owned()],
+        identities: vec![UpstreamWifIdentityConfig {
+            id: "gcp-meta".to_owned(),
+            label: None,
+            kind: UpstreamWifIdentityKind::GcpMetadata,
+            allowed_providers: vec![WifTargetProvider::Vertex],
+            fixed_audience: None,
+            issuer_url: None,
+            jwks_public_hint: None,
+            path: None,
+            namespace: None,
+            service_account: Some("default".to_owned()),
+            expiration_seconds: None,
+            region: None,
+            client_id: None,
+            object_id: None,
+            msi_res_id: None,
+            spiffe_id: None,
+            socket_path: None,
+        }],
+        ..UpstreamWifConfig::default()
+    })
+    .await;
+    let wif_config = json!({
+        "version": 1,
+        "identity_id": "gcp-meta",
+        "exchange": {
+            "kind": "google_direct_metadata",
+            "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+        }
+    });
+    let with = |mut base: serde_json::Value, extra: serde_json::Value| {
+        base.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        base
+    };
+    let create = json!({
+        "name": "wif-fallbacks",
+        "kind": "vertex_credential",
+        "credential_mode": "wif",
+        "project_id": "fixture-project",
+        "location": "global",
+        "skip_preflight": true,
+        "wif_config": wif_config,
+    });
+    let custom_url = "https://vertex.internal.example/";
+    let invalid = [
+        json!({"fallback_locations": ["global"]}),
+        json!({"fallback_locations": ["us", "us"]}),
+        json!({"fallback_locations": ["EU"]}),
+        json!({"fallback_locations": ["us"], "base_url": custom_url}),
+    ];
+    for extra in &invalid {
+        let rejected = send(
+            &app,
+            "POST",
+            "/admin/v1/upstreams",
+            Some(with(create.clone(), extra.clone())),
+            None,
+        )
+        .await;
+        assert_eq!(rejected.status, StatusCode::BAD_REQUEST, "{extra}");
+        assert_eq!(rejected.body["field"], "fallback_locations", "{extra}");
+    }
+    let created = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(with(create, json!({"fallback_locations": ["us"]}))),
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["vertex"]["fallback_locations"], json!(["us"]));
+
+    let id: uuid::Uuid = created.body["id"].as_str().unwrap().parse().unwrap();
+    let uri = format!("/admin/v1/upstreams/{id}/wif-credential");
+    let edit = json!({"wif_config": wif_config, "skip_preflight": true});
+    for extra in invalid
+        .iter()
+        .cloned()
+        .chain([json!({"base_url": custom_url})])
+    {
+        let rejected = send(
+            &app,
+            "PUT",
+            &uri,
+            Some(with(edit.clone(), extra.clone())),
+            Some(&created.etag()),
+        )
+        .await;
+        assert_eq!(rejected.status, StatusCode::BAD_REQUEST, "{extra}");
+        assert_eq!(rejected.body["field"], "fallback_locations", "{extra}");
+    }
+
+    let epoch = async || {
+        UpstreamStore::get_by_id(storage.as_ref(), id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_epoch
+    };
+    let initial_epoch = epoch().await;
+    let extended = send(
+        &app,
+        "PUT",
+        &uri,
+        Some(with(
+            edit.clone(),
+            json!({"fallback_locations": ["us", "eu"]}),
+        )),
+        Some(&created.etag()),
+    )
+    .await;
+    assert_eq!(extended.status, StatusCode::OK, "{}", extended.body);
+    assert_eq!(
+        extended.body["vertex"]["fallback_locations"],
+        json!(["us", "eu"])
+    );
+    assert_eq!(epoch().await, initial_epoch);
+
+    let moved = send(
+        &app,
+        "PUT",
+        &uri,
+        Some(with(edit.clone(), json!({"vertex_location": "us-east1"}))),
+        Some(&extended.etag()),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    assert_eq!(
+        moved.body["vertex"]["fallback_locations"],
+        json!(["us", "eu"])
+    );
+    assert_eq!(epoch().await, initial_epoch + 1);
+
+    let cleared = send(
+        &app,
+        "PUT",
+        &uri,
+        Some(with(edit, json!({"fallback_locations": []}))),
+        Some(&moved.etag()),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["vertex"]["fallback_locations"], json!([]));
+}
+
+#[tokio::test]
 async fn put_wif_credential_updates_vertex_target_atomically_and_preserves_on_reject() {
     let wif_cfg = UpstreamWifConfig {
         enabled: true,

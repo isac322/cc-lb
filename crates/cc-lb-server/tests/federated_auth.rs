@@ -1540,6 +1540,120 @@ async fn federated_websocket_handshake_and_revocation() {
 }
 
 #[tokio::test]
+async fn hiding_an_issuer_from_connect_leaves_sign_in_alone() {
+    let server =
+        common::spawn_inprocess_server_with_fake_config("", fake_anthropic::AppConfig::default())
+            .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+    let idp = MockOidcIdp::new("hidden-kid", "https://hidden.example.test");
+    let admin = format!("http://{}/admin/v1/federation", server.admin_addr);
+    for (path, body) in [
+        (
+            "issuers",
+            json!({
+                "id": "hidden-idp",
+                "name": "hidden-idp",
+                "issuer_url": idp.issuer,
+                "inline_jwks": idp.inline_jwks_json(),
+                "audiences": ["cc-lb"],
+                "proxy_header": "x-goog-iap-jwt-assertion",
+            }),
+        ),
+        (
+            "rules",
+            json!({
+                "issuer_id": "hidden-idp",
+                "name": "everyone",
+                "mapping_mode": "jit_human",
+                "jit_template": {},
+            }),
+        ),
+    ] {
+        let created = client
+            .post(format!("{admin}/{path}"))
+            .bearer_auth(server.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+    }
+    let assertion = |subject: &str| {
+        idp.sign_assertion(json!({
+            "iss": idp.issuer,
+            "aud": "cc-lb",
+            "sub": subject,
+            "email": format!("{subject}@example.test"),
+            "exp": now + 900,
+            "iat": now,
+        }))
+    };
+    let call = async |name: &str, value: &str| {
+        client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .header(name, value)
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let exchange_url = format!("http://{}/v1/oauth/token", server.proxy_addr);
+    let exchange = async |subject: &str| -> String {
+        let response = exchange_token(
+            &client,
+            &exchange_url,
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            &assertion(subject),
+        )
+        .await;
+        assert_eq!(response.status(), 200, "{subject}");
+        let body: Value = response.json().await.unwrap();
+        body["access_token"].as_str().unwrap().to_owned()
+    };
+
+    let issued_before = exchange("before").await;
+    let header_before = assertion("before");
+    assert_eq!(call("x-goog-iap-jwt-assertion", &header_before).await, 200);
+    let fingerprint = server
+        .storage
+        .federation_revision_fingerprint()
+        .await
+        .unwrap();
+
+    let hidden = client
+        .put(format!("{admin}/connect"))
+        .bearer_auth(server.admin_token)
+        .header("if-match", "W/\"0\"")
+        .json(&json!({ "default_issuer_id": null, "hidden_issuer_ids": ["hidden-idp"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), 200);
+
+    assert_eq!(call("x-api-key", &issued_before).await, 200);
+    assert_eq!(call("x-goog-iap-jwt-assertion", &header_before).await, 200);
+    let issued_after = exchange("after").await;
+    assert_eq!(call("x-api-key", &issued_after).await, 200);
+    assert_eq!(
+        call("x-goog-iap-jwt-assertion", &assertion("after")).await,
+        200
+    );
+    // Serving state follows this fingerprint, so no cached sign-in was dropped.
+    assert_eq!(
+        server
+            .storage
+            .federation_revision_fingerprint()
+            .await
+            .unwrap(),
+        fingerprint
+    );
+}
+
+#[tokio::test]
 async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
     let dir = tempfile::tempdir().unwrap();
     let sqlite_path = dir.path().join("bootstrap_idempotency.sqlite");

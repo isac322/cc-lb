@@ -292,6 +292,7 @@ async fn qa_url_1_public_signer_routes_url_and_strips_client_credentials() {
                 location: "us-central1".into(),
             },
             api_version: VertexApiVersion::V1Beta1,
+            fallback_locations: Vec::new(),
         },
         None,
         None,

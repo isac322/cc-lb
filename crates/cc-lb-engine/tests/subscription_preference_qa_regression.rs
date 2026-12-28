@@ -272,6 +272,7 @@ fn cache_score(key: &str, read_tokens: u32, create_5m_tokens: u32) -> CacheScore
 
 fn ctx(request_id: &str) -> RoutingContext {
     RoutingContext {
+        now_unix_millis: 0,
         request_id: request_id.to_owned(),
         thread_id: Some("qa-regression-thread".to_owned()),
         requested_service_tier: None,

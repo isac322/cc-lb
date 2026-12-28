@@ -122,6 +122,7 @@ async fn attach_plan_metadata(storage: &SqliteStorage, upstream_id: uuid::Uuid) 
             observed_at_unix_millis: 1_800_000_000_000,
             last_error: None,
             raw_roles: None,
+            account_email: None,
             raw_bootstrap: None,
         },
     )
@@ -264,6 +265,7 @@ pub(super) async fn create_catalog_upstreams(
             refresh_token_expires_at_unix_secs: None,
             scopes: Vec::new(),
             never_refresh: true,
+            muse: None,
         };
         let encrypted = EncryptedOAuthTokens::encrypt(aead, &tokens, created.id.as_bytes())
             .expect("encrypt synthetic catalog credential");
@@ -468,6 +470,7 @@ async fn oauth_reconnect_error_survives_active_and_disabled_rebuilds_until_token
         refresh_token_expires_at_unix_secs: None,
         scopes: vec!["messages".to_owned()],
         never_refresh: false,
+        muse: None,
     };
     let mut upstreams = Vec::new();
     for reason in ["status_400", "status_401", "refresh_token_expired"] {
@@ -640,6 +643,7 @@ async fn xai_team_tracks_metadata_and_account_across_token_rotation() {
             refresh_token_expires_at_unix_secs: None,
             scopes: vec![],
             never_refresh: false,
+            muse: None,
         };
         let encrypted = EncryptedOAuthTokens::encrypt(&aead, &bundle, id.as_bytes()).unwrap();
         upstream = UpstreamStore::store_oauth_tokens(
@@ -657,6 +661,7 @@ async fn xai_team_tracks_metadata_and_account_across_token_rotation() {
             let metadata = UpstreamSubscriptionMetadataRecord {
                 upstream_id: id, organization_uuid: None, organization_role: None, workspace_role: None,
                 observed_at_unix_millis: 1000, last_error: None, raw_roles: None,
+                account_email: None,
                 raw_bootstrap: Some(serde_json::json!({
                     "oauth_account":{"account_id":"a"}, "oauth_account_generation":1, "xai_team_id":team
                 }).to_string()),

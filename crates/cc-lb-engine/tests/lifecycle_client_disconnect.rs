@@ -12,6 +12,8 @@ use async_trait::async_trait;
 use axum::body::Body;
 use bytes::Bytes;
 use cc_lb_control::RequestEventBus;
+use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+use cc_lb_control::api_keys::limit_engine::LimitEngine;
 use cc_lb_control::api_keys::principal_view::{
     DialectCache, PrincipalRoutingArtifacts, PrincipalView, RouterPipelineCache, ShapePluginCache,
 };
@@ -24,12 +26,14 @@ use cc_lb_domain::{
     Upstream,
 };
 use cc_lb_engine::{InternalFailure, Lifecycle, LifecycleConfig, LifecycleContext, ProviderScope};
-use cc_lb_lifecycle::{LifecycleEvent, TerminationReason, UsageSource};
-use cc_lb_storage_api::principal::{PrincipalKind as StoragePrincipalKind, PrincipalRecord};
+use cc_lb_lifecycle::{LifecycleEvent, LimitDecisionKind, TerminationReason, UsageSource};
+use cc_lb_storage_api::principal::{
+    Limit, LimitKind, PrincipalKind as StoragePrincipalKind, PrincipalRecord,
+};
 use cc_lb_storage_api::upstream::{UpstreamKind as StorageUpstreamKind, UpstreamRecord};
 use cc_lb_storage_api::{
-    PromptCacheObservationRecord, PromptCacheObservationStore, Storage as StorageTrait,
-    StorageResult,
+    KeyStatus, PromptCacheObservationRecord, PromptCacheObservationStore, Storage as StorageTrait,
+    StorageResult, StoredApiKeyRecord,
 };
 use cc_lb_upstream::{
     DialectError, DialectShapeContext, ResponseTransformError, ShapedRequest, ShapedRequestBuilder,
@@ -1778,4 +1782,106 @@ fn prompt_cache_transform_lifecycle(
         Arc::new(cc_lb_clock::SystemClock),
     )
     .with_event_bus(test_bus.bus_arc())
+}
+
+#[tokio::test]
+async fn gemini_audio_cancelled_after_the_first_chunk_keeps_its_reservation() {
+    let first = include_str!("fixtures/gemini_audio/tts-stream.sse")
+        .split_inclusive("\n\n")
+        .next()
+        .expect("captured first audio chunk");
+    cancelled_gemini_audio_keeps_its_reservation(first.to_owned()).await;
+    // A zero for one part of the request does not measure the rest.
+    let zero_cache = first.replacen(
+        "\"trafficType\"",
+        "\"cachedContentTokenCount\":0,\"trafficType\"",
+        1,
+    );
+    assert_ne!(zero_cache, first);
+    cancelled_gemini_audio_keeps_its_reservation(zero_cache).await;
+}
+
+async fn cancelled_gemini_audio_keeps_its_reservation(first: String) {
+    let upstream = async_stream::stream! {
+        yield Ok::<Bytes, Infallible>(Bytes::from(first));
+        std::future::pending::<()>().await;
+    };
+    let test_bus = TestLifecycleBus::new();
+    let mut lifecycle_rx = lifecycle_receiver(&test_bus);
+    let limit_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let lifecycle = common::with_static_limit_subject(
+        lifecycle_with_upstream_kind(
+            sse_dispatch(StatusCode::OK, Body::from_stream(upstream)),
+            &test_bus,
+            StorageUpstreamKind::GeminiApiKey,
+        ),
+        limit_engine.clone(),
+        "principal-test".to_owned(),
+        "key-test".to_owned(),
+        StoredApiKeyRecord {
+            key_hash_b64: "key-test".to_owned(),
+            status: KeyStatus::Active,
+            limit_overrides: vec![Limit {
+                kind: LimitKind::OutputTokens,
+                window_secs: 60,
+                cap_micros: 10_000,
+            }],
+            ..StoredApiKeyRecord::default()
+        },
+    );
+    let mut request = http::Request::builder()
+        .method("POST")
+        .uri("/v1beta/models/gemini-3.8-flash-tts:streamGenerateContent?alt=sse")
+        .header("x-api-key", common::managed_api_key())
+        .body(Bytes::from_static(
+            br#"{"contents":[],"generationConfig":{"maxOutputTokens":100}}"#,
+        ))
+        .expect("Gemini TTS request builds");
+    request
+        .extensions_mut()
+        .insert(ProviderScope(cc_lb_domain::Provider::Gemini));
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("Gemini TTS request authenticates");
+    let mut body = lifecycle
+        .handle(request, &auth)
+        .await
+        .expect("Gemini TTS request is handled")
+        .into_body();
+    body.frame()
+        .await
+        .expect("first audio chunk")
+        .expect("frame ok");
+    drop(body);
+
+    let mut reservation = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match lifecycle_rx.recv().await.expect("lifecycle event") {
+                LifecycleEvent::LimitDecision {
+                    decision: LimitDecisionKind::Reserved { reservation_id, .. },
+                    ..
+                } => reservation = Some(reservation_id),
+                LifecycleEvent::UsageObserved { usage, .. } => {
+                    panic!("the first chunk does not measure usage: {usage:?}")
+                }
+                LifecycleEvent::RequestTerminated { client_status, .. } => {
+                    assert_eq!(client_status, 499);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("terminal event arrives");
+    let reservation = reservation.expect("request reserved capacity");
+    assert!(
+        limit_engine.commit_reserved_by_id(&reservation),
+        "delivered audio must leave the reservation for settlement"
+    );
 }

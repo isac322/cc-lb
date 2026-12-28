@@ -1,0 +1,32 @@
+{"setupComplete":{"sessionId":"a32e5d64-f583-4176-a282-16d654eb35d6"}}
+{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.200s"}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello."}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello,"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live transcription"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live transcription test for"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live transcription test for the"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live transcription test for the United States"}}}
+{"serverContent":{"interimInputTranscription":{"text":"Hello, this is a live transcription test for the United States region."}}}
+{"serverContent":{"inputTranscription":{"text":"Hello, this is a live transcription test for the United States region.","languageCode":"en"}},"usageMetadata":{"promptTokenCount":124,"candidatesTokenCount":14,"totalTokenCount":138,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":124}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":14}]}}
+{"serverContent":{"generationComplete":true}}
+{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"4.960s"}}
+{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"6.400s"}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello,"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello,"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this is a"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this is a"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this is a live"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this is a live"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this is a live transcription test for the"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this is a live transcription test for the United States"}}}
+{"serverContent":{"interimInputTranscription":{"text":" Hello, this is a live transcription test for the United States region."}}}
+{"serverContent":{"inputTranscription":{"text":"Hello, this is a live transcription test for the United States region.","languageCode":"en"}},"usageMetadata":{"promptTokenCount":156,"candidatesTokenCount":14,"totalTokenCount":170,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":156}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":14}]}}
+{"serverContent":{"generationComplete":true}}
+{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"11.200s"}}

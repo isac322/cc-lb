@@ -33,6 +33,10 @@ that boundary's lifetime and provenance and replays the full captured input.
 This does not model every mixed-lifetime boundary or identify which prefix
 produced the provider's aggregate cached-token count.
 
+Both Muse kinds are unsupported. Muse subscriptions accept only Muse Code
+traffic, and cc-lb does not create billable renewals on Muse API keys. A
+client's `prompt_cache_retention` value is still forwarded unchanged.
+
 Enable both `cache_keepalive.enabled` and
 `cache_keepalive.classifier.openai_responses_enabled` on the principal.
 Positive native cached-token evidence must meet the 1,024-token minimum.

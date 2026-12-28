@@ -219,6 +219,7 @@ impl Fixture {
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh,
+                muse: None,
             },
         );
         self.storage
@@ -567,6 +568,7 @@ async fn long_lived_oauth_401_persists_reconnect_required_until_reconnect() {
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: true,
+            muse: None,
         },
     );
     UpstreamStore::store_oauth_tokens(
@@ -1136,6 +1138,7 @@ async fn refresh_tokens(
             refresh_token_expires_at_unix_secs: None,
             scopes: refreshed.scopes,
             never_refresh: previous.never_refresh,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )

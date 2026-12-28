@@ -73,6 +73,12 @@ pub fn stop_applies(upstream: &UpstreamRecord, reason: ApiKeyStopReason) -> bool
     }
 }
 
+/// Meta key counting how often a Muse billing stop was lifted for a trial
+/// client request without a success being known.
+pub fn muse_half_open_meta_key(upstream_id: uuid::Uuid) -> String {
+    format!("muse_billing_half_open:{upstream_id}")
+}
+
 /// Whether evidence from a spec revision still applies to this upstream.
 /// Billing evidence survives non-identity changes; invalid-key evidence is
 /// tied to the exact revision.
@@ -257,6 +263,15 @@ impl<'a> ErrorFields<'a> {
 
 fn is_invalid_key(kind: UpstreamKind, status: u16, fields: &ErrorFields<'_>) -> bool {
     match kind.provider() {
+        // A 403 `client_attestation_denied` proves the key works for another
+        // client, so only a 401 is evidence against the key.
+        cc_lb_storage_api::Provider::Muse => StatusCode::from_u16(status).is_ok_and(|status| {
+            cc_lb_provider_muse::error::is_muse_invalid_api_key(
+                status,
+                fields.error_type,
+                fields.code,
+            )
+        }),
         // Anthropic documents revoked and expired keys as 401
         // `authentication_error` without a distinct message, and the same
         // status/type also covers CORS and cloud-credential failures, so only
@@ -354,6 +369,7 @@ fn billing_kind(
         // a diagnostic-only signal instead of a whole-upstream stop.
         cc_lb_storage_api::Provider::Xai => shared_billing_kind(kind, status, fields)
             .filter(|kind| *kind == BillingStopKind::XaiSpendingLimit),
+        cc_lb_storage_api::Provider::Muse => shared_billing_kind(kind, status, fields),
     }
 }
 
@@ -829,6 +845,62 @@ mod tests {
             r#"{"code":"rate-limit","error":"Too many requests\nRequests per Minute (actual/limit): 61 / 60"}"#,
             None,
         );
+    }
+
+    #[test]
+    fn muse_stops_only_on_key_or_billing_evidence() {
+        for (status, body, expected) in [
+            (
+                401,
+                r#"{"error":{"message":"Unauthorized","type":"authentication_error","param":null,"code":"invalid_api_key"}}"#,
+                Some(ApiKeyStopEvidence::Invalid),
+            ),
+            (
+                401,
+                r#"{"type":"error","error":{"message":"Unauthorized","type":"authentication_error"}}"#,
+                Some(ApiKeyStopEvidence::Invalid),
+            ),
+            (
+                402,
+                r#"{"error":{"message":"Billing account issue.","type":"billing_error","param":null,"code":"billing_not_configured"}}"#,
+                Some(ApiKeyStopEvidence::Billing(
+                    BillingStopKind::MuseBillingError,
+                )),
+            ),
+            (
+                402,
+                r#"{"type":"error","error":{"message":"Billing account issue.","type":"billing_error"}}"#,
+                Some(ApiKeyStopEvidence::Billing(
+                    BillingStopKind::MuseBillingError,
+                )),
+            ),
+            (
+                403,
+                r#"{"error":{"message":"Denied","type":"permission_error","code":"client_attestation_denied"}}"#,
+                None,
+            ),
+            (
+                403,
+                r#"{"type":"error","error":{"message":"Denied","type":"permission_error","code":"client_attestation_denied"}}"#,
+                None,
+            ),
+            (
+                429,
+                r#"{"error":{"message":"Slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                classify(UpstreamKind::MuseApiKey, status, body.as_bytes()),
+                expected,
+                "{status} {body}"
+            );
+            assert_eq!(
+                classify(UpstreamKind::MuseOauth, status, body.as_bytes()),
+                None,
+                "subscription upstreams never stop: {status} {body}"
+            );
+        }
     }
 
     #[test]

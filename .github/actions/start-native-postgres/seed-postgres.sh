@@ -48,7 +48,7 @@ chmod 700 "$pgdata"
 
 "$PG_BIN/initdb" -D "$pgdata" -U postgres --auth=trust --encoding=UTF8 --locale=C.UTF-8 --no-sync
 "$PG_BIN/pg_ctl" -D "$pgdata" -l /dev/shm/postgres.log \
-  -o "-k /dev/shm -p 5432 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c autovacuum=off -c wal_level=minimal -c max_wal_senders=0 -c archive_mode=off -c jit=off -c bgwriter_lru_maxpages=0 -c work_mem=32MB -c maintenance_work_mem=128MB -c max_wal_size=2GB -c max_connections=300 -c shared_buffers=256MB -c checkpoint_timeout=1h" \
+  -o "-k /dev/shm -p 5432 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c autovacuum=off -c wal_level=minimal -c max_wal_senders=0 -c archive_mode=off -c jit=off -c bgwriter_lru_maxpages=0 -c work_mem=32MB -c maintenance_work_mem=128MB -c max_wal_size=2GB -c max_connections=300 -c max_prepared_transactions=8 -c shared_buffers=256MB -c checkpoint_timeout=1h" \
   start
 
 ready=0

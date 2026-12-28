@@ -159,6 +159,7 @@ fn upstream(
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     UpstreamRecord {
         id,
@@ -187,6 +188,66 @@ fn params<'a>(
         config,
         clock: Arc::new(TestClock::new_at_secs(NOW)),
     }
+}
+
+#[tokio::test]
+async fn muse_sends_a_capped_response_with_the_minted_key_and_its_own_identity() {
+    let mut server = MockServer::start(
+        StatusCode::OK,
+        HeaderMap::new(),
+        "data: {\"type\":\"response.completed\"}\n\n",
+        None,
+    )
+    .await;
+    let aead = AeadService::from_master_key([9; 32]);
+    let mut record = upstream(
+        UpstreamKind::MuseOauth,
+        GeminiOAuthProfile::GeminiCli,
+        server.base_url.clone(),
+        &aead,
+    );
+    let bundle = OAuthTokenBundle::for_muse(
+        "mock-secret-access-token".to_owned(),
+        None,
+        Some("owner@example.test".to_owned()),
+        cc_lb_aead::MuseMintedKey {
+            api_key: "LLM_1_test".to_owned(),
+            minted_at_unix_secs: 1,
+            api_origin: server.base_url.origin().ascii_serialization(),
+        },
+    );
+    record.oauth_credentials = Some(
+        EncryptedOAuthTokens::encrypt(&aead, &bundle, record.id.as_bytes())
+            .expect("encrypt credentials"),
+    );
+    let mut config = Config::default();
+    config.warmup.muse_model = "custom-muse-model".to_owned();
+    let client = http_client();
+    let attempt = dispatch_provider_warmup_attempt(params(&client, &record, &aead, &config)).await;
+    let WarmupRequestAttempt::Response {
+        status,
+        observations,
+        ..
+    } = attempt
+    else {
+        panic!("expected response: {attempt:?}");
+    };
+    assert_eq!(status, StatusCode::OK);
+    assert!(observations.is_empty());
+
+    let request = server.request().await;
+    assert_eq!(request.method, Method::POST);
+    assert_eq!(request.uri.path(), "/v1/responses");
+    assert_eq!(request.headers["authorization"], "Bearer LLM_1_test");
+    assert!(
+        request.headers["user-agent"]
+            .to_str()
+            .expect("ascii")
+            .starts_with("cc-lb/")
+    );
+    assert!(!request.headers.contains_key("x-client-id"));
+    assert_eq!(request.body["model"], "custom-muse-model");
+    assert_eq!(request.body["max_output_tokens"], 16);
 }
 
 #[tokio::test]
@@ -646,6 +707,44 @@ async fn provider_plugin_output_is_dispatched_before_oauth_signing_and_gemini_wr
                 );
             }
             _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn gemini_warmup_requires_an_unambiguous_model() {
+    let aead = AeadService::from_master_key([9; 32]);
+    let client = http_client();
+    for (model, sent) in [
+        ("gemini-2.5-flash", Some("gemini-2.5-flash")),
+        ("models/gemini-2.5-flash", Some("gemini-2.5-flash")),
+        ("team/model.v1", Some("team/model.v1")),
+        ("model:tag", Some("model:tag")),
+        ("a/../b", None),
+        (r"a\b", None),
+        ("a/%2e%2e/b", None),
+        ("..%2Fb", None),
+    ] {
+        let mut server = MockServer::start(StatusCode::OK, HeaderMap::new(), "{}", None).await;
+        let record = upstream(
+            UpstreamKind::GeminiOauth,
+            GeminiOAuthProfile::GeminiCli,
+            server.base_url.clone(),
+            &aead,
+        );
+        let mut config = Config::default();
+        config.warmup.gemini_model = model.to_owned();
+        let result =
+            dispatch_provider_warmup_attempt(params(&client, &record, &aead, &config)).await;
+        match sent {
+            Some(sent) => assert_eq!(server.request().await.body["model"], sent, "{model}"),
+            None => {
+                assert!(server.requests.try_recv().is_err(), "{model}: {result:?}");
+                assert!(
+                    format!("{result:?}").contains("warm-up model"),
+                    "{model}: {result:?}"
+                );
+            }
         }
     }
 }

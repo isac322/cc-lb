@@ -345,6 +345,24 @@ describe('Hint', () => {
     expect(screen.getByText('Hover me')).toBe(trigger);
   });
 
+  it('leaves a press on plain text to the row and puts the hint away', () => {
+    const onRowClick = vi.fn();
+    render(
+      <div onClick={onRowClick}>
+        <Hint label="Tooltip Content">Hover me</Hint>
+      </div>,
+    );
+    const text = screen.getByText('Hover me');
+    hover(text);
+    act(() => vi.advanceTimersByTime(200));
+    expect(screen.getByText('Tooltip Content')).toBeDefined();
+    fireEvent.pointerDown(text);
+    fireEvent.click(text);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.queryByText('Tooltip Content')).toBeNull();
+    expect(onRowClick).toHaveBeenCalledOnce();
+  });
+
   it('keeps focus and the same trigger when its label changes or disappears', () => {
     const button = <button type="button">Show help</button>;
     const { rerender } = render(<Hint label="First label">{button}</Hint>);

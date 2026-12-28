@@ -218,6 +218,7 @@ impl storage_api::ConfigStore for TestStorage {
         &self,
         _revision: u64,
         _applied_at_unix_secs: u64,
+        _redacted_config: &serde_json::Value,
     ) -> storage_api::StorageResult<()> {
         Ok(())
     }
@@ -227,6 +228,13 @@ impl storage_api::ConfigStore for TestStorage {
         _limit: usize,
     ) -> storage_api::StorageResult<Vec<storage_api::HistoryEntry>> {
         Ok(Vec::new())
+    }
+
+    async fn get_config_version(
+        &self,
+        _revision: u64,
+    ) -> storage_api::StorageResult<Option<storage_api::ConfigVersion>> {
+        Ok(None)
     }
 }
 

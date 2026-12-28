@@ -1,4 +1,4 @@
-import type { CacheKeepaliveState } from './cacheKeepaliveContract';
+import type { CacheKeepaliveState } from '../../../../lib/cacheKeepaliveApi';
 
 export type CacheKeepaliveTurnFixture = Readonly<{
   number: number;

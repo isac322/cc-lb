@@ -11,6 +11,18 @@ use cc_lb_vertex_auth::{parse_credential, vertex_credential_aad};
 
 use crate::anthropic_api_key::credential::{ApiKeyResolutionError, resolve_api_key};
 
+/// Shortest AEAD envelope: a 12-byte nonce, a 16-byte tag, and one byte of data.
+const MIN_OAUTH_CIPHERTEXT_LEN: usize = 29;
+
+/// Whether an OAuth credential is stored and opens with this server's master
+/// key. The proxy cannot build a signer for an upstream where this is false.
+pub fn has_decryptable_oauth_credential(upstream: &UpstreamRecord, aead: &AeadService) -> bool {
+    upstream
+        .oauth_credentials
+        .as_ref()
+        .is_some_and(|credentials| credentials.decrypt(aead, upstream.id.as_bytes()).is_ok())
+}
+
 /// Validates that `upstream` has a well-formed, decryptable credential for its kind and mode.
 pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Result<(), String> {
     if upstream.credential_mode == CredentialMode::Wif {
@@ -59,12 +71,16 @@ pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Resul
                 });
             }
         }
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey => {
+        UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::MuseApiKey => {
             if let Err(reason) = resolve_api_key(aead, upstream) {
                 let provider = match upstream.kind {
                     UpstreamKind::OpenaiApiKey => "openai",
                     UpstreamKind::GeminiApiKey => "gemini",
                     UpstreamKind::XaiApiKey => "xai",
+                    UpstreamKind::MuseApiKey => "muse",
                     _ => unreachable!("provider arm restricts upstream kind"),
                 };
                 return Err(match reason {
@@ -93,12 +109,14 @@ pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Resul
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => {
+        | UpstreamKind::XaiOauth
+        | UpstreamKind::MuseOauth => {
             let provider = match upstream.kind {
                 UpstreamKind::AnthropicOauth => "anthropic",
                 UpstreamKind::OpenaiOauth => "openai",
                 UpstreamKind::GeminiOauth => "gemini",
                 UpstreamKind::XaiOauth => "xai",
+                UpstreamKind::MuseOauth => "muse",
                 _ => unreachable!("oauth arm restricts upstream kind"),
             };
             let ciphertext = upstream
@@ -106,7 +124,7 @@ pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Resul
                 .as_ref()
                 .ok_or_else(|| format!("{provider} oauth upstream missing oauth credentials"))?
                 .ciphertext();
-            if ciphertext.len() < 29 {
+            if ciphertext.len() < MIN_OAUTH_CIPHERTEXT_LEN {
                 return Err(format!(
                     "{provider} oauth credentials ciphertext is corrupt"
                 ));

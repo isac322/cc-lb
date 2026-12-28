@@ -10,7 +10,7 @@ use bytes::Bytes;
 use cc_lb_domain::Provider;
 use cc_lb_provider_spi::{
     AuthKindDescriptor, AuthKindId, AuthMode, ErrorFormatRequest, ProviderAdapter, ProviderId,
-    ProviderWifDescriptor,
+    ProviderWifDescriptor, WarnOnce,
 };
 use serde_json::json;
 
@@ -107,6 +107,8 @@ fn canonical_anthropic_model_id(requested: &str) -> &str {
         "claude-fable-5" => "claude-fable-5",
         "claude-fable-5-1" => "claude-fable-5-1",
         "claude-fable-5-2" => "claude-fable-5-2",
+        "claude-opus-5-6" => "claude-opus-5-6",
+        "claude-sonnet-5-6" => "claude-sonnet-5-6",
         "claude-opus-5-5" => "claude-opus-5-5",
         "claude-opus-5" => "claude-opus-5",
         "claude-mythos-5" => "claude-mythos-5",
@@ -133,7 +135,8 @@ fn canonical_anthropic_model_id(requested: &str) -> &str {
         // Already-dated or unknown: pass through unchanged
         other => {
             // Only warn if it looks like an alias (doesn't end with -YYYYMMDD)
-            if !other.ends_with('-') && !is_dated_model(other) {
+            static WARNED: WarnOnce = WarnOnce::new();
+            if !other.ends_with('-') && !is_dated_model(other) && WARNED.first(other) {
                 tracing::warn!(
                     target: "cc_lb_routing_eval::model_resolution",
                     model = %other,
@@ -157,10 +160,13 @@ fn is_dated_model(model: &str) -> bool {
 
 fn anthropic_cache_threshold_tokens(canonical: &str) -> Option<usize> {
     match canonical {
-        // Claude 5.5 (Opus/Sonnet/Haiku) / Opus 5 / Fable 5(.1/.2) / Mythos 5(.1/.2): 512
-        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-opus-5"
-        | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2" | "claude-mythos-5"
-        | "claude-mythos-5-1" | "claude-mythos-5-2" => Some(512),
+        // Claude 5.6 (Opus/Sonnet) / Claude 5.5 (Opus/Sonnet/Haiku) / Opus 5 /
+        // Fable 5(.1/.2) / Mythos 5(.1/.2): 512
+        "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-opus-5-5" | "claude-sonnet-5-5"
+        | "claude-haiku-5-5" | "claude-opus-5" | "claude-fable-5" | "claude-fable-5-1"
+        | "claude-fable-5-2" | "claude-mythos-5" | "claude-mythos-5-1" | "claude-mythos-5-2" => {
+            Some(512)
+        }
 
         // Opus 4.8 / Sonnet 5 / Sonnet 4.6 / Sonnet 4.5 / Opus 4.1 / Opus 4 / Sonnet 4: 1024
         "claude-opus-4-8-20250514"

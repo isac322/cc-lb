@@ -118,7 +118,9 @@ fn provider_case(provider: cc_lb_domain::Provider) -> (StorageUpstreamKind, &'st
             "/v1/responses",
             json!({"model":"gpt-test","input":[]}),
         ),
-        cc_lb_domain::Provider::Xai => unreachable!("fixture excludes xAI"),
+        cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse => {
+            unreachable!("fixture excludes xAI and Muse")
+        }
         cc_lb_domain::Provider::Gemini => (
             StorageUpstreamKind::GeminiApiKey,
             "/v1beta/models/gemini-test:generateContent",
@@ -170,7 +172,9 @@ fn assert_http_error(
                 "OpenAI code key: {value}"
             );
         }
-        cc_lb_domain::Provider::Xai => unreachable!("fixture excludes xAI"),
+        cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse => {
+            unreachable!("fixture excludes xAI and Muse")
+        }
         cc_lb_domain::Provider::Gemini => {
             assert_eq!(value["error"]["code"], status.as_u16());
             assert_eq!(

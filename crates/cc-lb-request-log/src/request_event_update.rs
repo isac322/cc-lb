@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{HarnessIdentity, RequestEvent, RequestEventKind, RequestProtocol};
+use crate::{HarnessIdentity, MediaUsage, RequestEvent, RequestEventKind, RequestProtocol};
 
 /// In-flight snapshot of an active request, emitted by the lifecycle event
 /// assembler while the request is still executing (before finalization).
@@ -33,6 +33,12 @@ pub struct RequestEventPartial {
     /// Mirrors [`RequestEvent::event_kind`]; absent means unclassified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_kind: Option<RequestEventKind>,
+    /// Mirrors [`RequestEvent::audio_activity`]; can appear once usage arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_activity: Option<crate::AudioActivity>,
+    /// Mirrors [`RequestEvent::ingress_provider`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_provider: Option<cc_lb_domain::Provider>,
     /// Transport/framing protocol known so far (`http`, `http_sse`,
     /// `http_stream`, or `websocket`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +111,19 @@ pub struct RequestEventPartial {
     pub cache_write_input_tokens_30m: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens_12h: Option<u64>,
+    /// Audio subsets; see [`RequestEvent::input_audio_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_prompt_audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_audio_tokens: Option<u64>,
+    /// Mirrors [`RequestEvent::first_meaningful_output_ms`]; appears with the
+    /// first usage report after the model responds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_meaningful_output_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_tokens: Option<u64>,
     pub service_tier: Option<String>,
@@ -133,6 +152,9 @@ pub struct RequestEventPartial {
     /// Per-tool server-side invocation counts reported by the provider (e.g. xAI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// Usage billed in images, seconds, frames or queries rather than tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_usage: Option<MediaUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_budget_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

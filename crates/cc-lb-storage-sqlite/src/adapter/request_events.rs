@@ -4,13 +4,13 @@ use cc_lb_storage_api::{
     CacheKeepaliveTurnRow, RequestEvent, RequestEventHistogramBucket, RequestEventHistogramQuery,
     RequestEventKeyLastUsed, RequestEventKeyLastUsedQuery, RequestEventListItem,
     RequestEventListQuery, RequestEventProjections, RequestEventStore, RequestEventStreamFilters,
-    StorageError, StorageResult, model_filter_like_patterns,
+    StorageError, StorageResult, model_filter_like_patterns, selects_audio_activity,
 };
 use sqlx::{AssertSqlSafe, Row};
 use std::time::Instant;
 
 use super::request_event_list_sql::{
-    self, ProviderEventFilter, ProviderEventSql, harness_filter_sql,
+    self, ProviderEventFilter, ProviderEventSql, audio_activity_sql, harness_filter_sql,
 };
 use super::request_event_row::{
     HARNESS_EVENT_COLUMNS, REQUEST_EVENT_COLUMNS, row_to_request_event,
@@ -142,6 +142,7 @@ impl RequestEventStore for SqliteStorage {
         };
         static SQL: ProviderEventSql = ProviderEventSql::new();
         const HARNESS_FILTERS: &str = harness_filter_sql!("15", "16", "17", "18");
+        const AUDIO_ACTIVITY: &str = audio_activity_sql!();
         let sql = SQL.statement(&provider_filter, 19, |provider_predicate| {
             format!(
                 "SELECT {REQUEST_EVENT_COLUMNS}, {HARNESS_EVENT_COLUMNS} FROM request_events_v1 \
@@ -156,7 +157,9 @@ impl RequestEventStore for SqliteStorage {
                        AND (?11 IS NULL OR CASE \
                             WHEN source_kind = 'renewal' THEN 'renewal' \
                             ELSE COALESCE(event_kind, 'unclassified') END IN \
-                            (SELECT value FROM json_each(?11))) \
+                            (SELECT value FROM json_each(?11)) \
+                            OR (EXISTS (SELECT 1 FROM json_each(?11) WHERE value = 'audio') \
+                                AND {AUDIO_ACTIVITY})) \
                        AND (?12 IS NULL OR source_kind = ?12) \
                        AND (?13 = 0 OR source_kind IS NULL OR source_kind <> 'renewal') \
                        {HARNESS_FILTERS}{provider_predicate} \
@@ -250,6 +253,18 @@ impl RequestEventStore for SqliteStorage {
         result
     }
 
+    async fn oldest_request_event_ts_ms(&self) -> StorageResult<Option<u64>> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT list_ts_ms FROM request_events_v1 WHERE list_ts_ms > 0 \
+             ORDER BY list_ts_ms LIMIT 1",
+        )
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx_error)?
+        .map(|value| i64_to_u64(value, "oldest request event timestamp"))
+        .transpose()
+    }
+
     async fn get_request_event(&self, event_id: &str) -> StorageResult<Option<RequestEvent>> {
         request_event_list_sql::get_request_event(self, event_id).await
     }
@@ -315,7 +330,7 @@ async fn request_event_key_last_used(
 /// writer ever sets `ts` and `ts_ms` from separate clock reads.
 ///
 /// Do not tighten this to the exact window.
-const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
+pub(super) const HISTOGRAM_INDEX_HINT_SLACK_MS: u64 = 60_000;
 
 const HISTOGRAM_SQL_HEAD: &str = "SELECT MIN(MAX((list_ts_ms - ?1) / ?2, 0), ?3) AS bucket_index, \
         COUNT(*) AS total_count, \
@@ -325,7 +340,10 @@ const HISTOGRAM_SQL_HEAD: &str = "SELECT MIN(MAX((list_ts_ms - ?1) / ?2, 0), ?3)
             OR (list_status = 101 \
                 AND error_code IS NOT NULL \
                 AND error_code <> 'client_closed_request') \
-            THEN 1 END) AS error_count \
+            THEN 1 END) AS error_count, \
+ COUNT(CASE WHEN list_status BETWEEN 400 AND 499 THEN 1 END) AS client_error_count, \
+ COUNT(CASE WHEN list_status BETWEEN 500 AND 599 THEN 1 END) AS server_error_count, \
+ COUNT(CASE WHEN list_status >= 400 OR error_code IS NOT NULL THEN 1 END) AS failed_count \
  FROM request_events_v1 \
  WHERE ts >= ?4 AND ts <= ?5 \
    AND list_ts_ms >= ?14 AND list_ts_ms < ?15 \
@@ -348,6 +366,15 @@ const HISTOGRAM_EVENT_KIND_FILTER: &str = " \
    AND CASE WHEN source_kind = 'renewal' THEN 'renewal' \
             ELSE COALESCE(event_kind, 'unclassified') END IN \
        (SELECT value FROM json_each(?16))";
+
+const HISTOGRAM_AUDIO_FILTER: &str = concat!(
+    " \
+   AND (CASE WHEN source_kind = 'renewal' THEN 'renewal' \
+             ELSE COALESCE(event_kind, 'unclassified') END IN \
+        (SELECT value FROM json_each(?16)) OR ",
+    audio_activity_sql!(),
+    ")"
+);
 
 const HISTOGRAM_SQL_TAIL: &str = " \
  GROUP BY bucket_index";
@@ -399,12 +426,12 @@ async fn request_event_histogram(
             [Some(prefix), Some(contains)]
         });
 
-    static SQL: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
-    let [all, with_kind] = &SQL;
-    let (sql, event_kind_predicate) = if query.filters.event_kinds.is_some() {
-        (with_kind, HISTOGRAM_EVENT_KIND_FILTER)
-    } else {
-        (all, "")
+    static SQL: [ProviderEventSql; 3] = [const { ProviderEventSql::new() }; 3];
+    let [all, with_kind, with_audio] = &SQL;
+    let (sql, event_kind_predicate) = match query.filters.event_kinds.as_deref() {
+        None => (all, ""),
+        Some(kinds) if selects_audio_activity(kinds) => (with_audio, HISTOGRAM_AUDIO_FILTER),
+        Some(_) => (with_kind, HISTOGRAM_EVENT_KIND_FILTER),
     };
     const HARNESS_FILTERS: &str = harness_filter_sql!("19", "20", "21", "22");
     let sql = sql.statement(&provider_filter, 23, |provider_predicate| {
@@ -423,7 +450,7 @@ async fn request_event_histogram(
         .map_err(|error| StorageError::Fatal {
             message: format!("request event kind filter serialization failed: {error}"),
         })?;
-    let mut statement = sqlx::query_as::<_, (i64, i64, i64)>(sql)
+    let mut statement = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(sql)
         .bind(u64_to_i64(
             range_start_ms,
             "request event histogram range start",
@@ -475,7 +502,7 @@ async fn request_event_histogram(
         .await
         .map_err(map_sqlx_error)?;
 
-    for (bucket_index, total_count, error_count) in rows {
+    for (bucket_index, total_count, error_count, client_errors, server_errors, failed) in rows {
         let bucket_index = usize::try_from(bucket_index).map_err(|_| StorageError::Corrupted {
             message: "request event histogram bucket index is negative".to_owned(),
         })?;
@@ -486,6 +513,9 @@ async fn request_event_histogram(
         };
         bucket.total_count = i64_to_u64(total_count, "request event histogram total count")?;
         bucket.error_count = i64_to_u64(error_count, "request event histogram error count")?;
+        bucket.client_error_count = i64_to_u64(client_errors, "request event histogram 4xx count")?;
+        bucket.server_error_count = i64_to_u64(server_errors, "request event histogram 5xx count")?;
+        bucket.failed_count = i64_to_u64(failed, "request event histogram failed count")?;
     }
 
     Ok(buckets)
@@ -525,6 +555,14 @@ async fn insert_request_event_in_tx(
         .map_err(|error| StorageError::Corrupted {
             message: format!("failed to serialize request event server_side_tool_usage: {error}"),
         })?;
+    let media_usage_json = event
+        .media_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| StorageError::Corrupted {
+            message: format!("failed to serialize request event media_usage: {error}"),
+        })?;
     let identity = event.harness_identity.as_ref();
     sqlx::query_scalar::<_, i64>(concat!(
         "INSERT INTO request_events_v1 (",
@@ -562,7 +600,10 @@ async fn insert_request_event_in_tx(
         "upstream_stream_warning_type, upstream_stream_warning_message, thinking_level, funding, protocol, cost_source, server_side_tool_usage_json, ",
         "harness_detection, harness, harness_version, harness_source, harness_session_id, ",
         "harness_thread_id, harness_parent_thread_id, harness_api_session_id, ",
-        "harness_session_role, harness_kind, harness_kind_source",
+        "harness_session_role, harness_kind, harness_kind_source, media_usage_json, ",
+        "ingress_provider, ",
+        "audio_activity, input_audio_tokens, cache_read_audio_tokens, ",
+        "tool_use_prompt_audio_tokens, output_audio_tokens, first_meaningful_output_ms",
         ") VALUES (",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
@@ -573,7 +614,8 @@ async fn insert_request_event_in_tx(
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
-        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+        "?, ?, ?, ?, ?, ?",
         ") ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING ",
         "RETURNING id",
     ))
@@ -841,6 +883,29 @@ async fn insert_request_event_in_tx(
     .bind(identity.and_then(|value| value.session_role.as_deref()))
     .bind(identity.and_then(|value| value.kind.as_deref()))
     .bind(identity.and_then(|value| value.kind_source.as_deref()))
+    .bind(media_usage_json)
+    .bind(event.ingress_provider.map(|provider| provider.as_str()))
+    .bind(event.audio_activity.map(|value| value.as_str()))
+    .bind(option_u64_to_i64(
+        event.input_audio_tokens,
+        "request event input_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.cache_read_audio_tokens,
+        "request event cache_read_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.tool_use_prompt_audio_tokens,
+        "request event tool_use_prompt_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.output_audio_tokens,
+        "request event output_audio_tokens",
+    )?)
+    .bind(option_u64_to_i64(
+        event.first_meaningful_output_ms,
+        "request event first_meaningful_output_ms",
+    )?)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)

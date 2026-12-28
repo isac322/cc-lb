@@ -12,8 +12,10 @@ use crate::{
 pub const DEFAULT_LIFECYCLE_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// Default hard upper bound on how long an active partial or reservation may
-/// stay live via [`LifecycleEvent::RequestActivity`] heartbeats.
-pub const DEFAULT_LIFECYCLE_MAX_TTL: Duration = Duration::from_secs(3600);
+/// stay live via [`LifecycleEvent::RequestActivity`] heartbeats. Covers the
+/// longest Gemini Live connection, 60 minutes, plus 10 minutes to open and
+/// settle it.
+pub const DEFAULT_LIFECYCLE_MAX_TTL: Duration = Duration::from_secs(4200);
 
 /// Default minimum interval between throttled [`LifecycleEvent::RequestActivity`]
 /// emissions on an active stream.
@@ -46,6 +48,28 @@ pub struct RequestSetupTimings {
     pub cache_tokenize_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_signer_ms: Option<f64>,
+}
+
+/// Timings of one upstream dispatch attempt. `serde(flatten)` keeps the fields
+/// at the top level of the terminal lifecycle event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptStageTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_ms: Option<u64>,
+    /// Dispatch start through response headers. When the attempt ended without
+    /// headers, the time spent waiting for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_ttfb_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulkhead_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_reused: Option<bool>,
 }
 
 /// Optional request/response I/O observations collected across the request
@@ -144,6 +168,9 @@ pub enum LifecycleEvent {
         /// producer did not classify the request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_kind: Option<cc_lb_request_log::RequestEventKind>,
+        /// Provider that owns the ingress route, known before routing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ingress_provider: Option<cc_lb_domain::Provider>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<cc_lb_request_log::RequestProtocol>,
     },
@@ -161,6 +188,8 @@ pub enum LifecycleEvent {
         event_id: EventId,
         principal_id: String,
         principal_kind: cc_lb_domain::PrincipalKindLite,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_ms: Option<u64>,
     },
     /// Router selection completed.
     RouteCompleted {
@@ -169,6 +198,9 @@ pub enum LifecycleEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         routing_trace: Option<cc_lb_routing_trace::RoutingTrace>,
     },
+    /// The provider confirmed the model of a session that was opened without
+    /// one. The latest value names the request.
+    ModelResolved { event_id: EventId, model: String },
     /// Rate-limit / quota decision.
     LimitDecision {
         event_id: EventId,
@@ -280,20 +312,13 @@ pub enum LifecycleEvent {
         setup_timings: RequestSetupTimings,
         #[serde(default)]
         io_timings: RequestIoTimings,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        upstream_ttfb_ms: Option<u64>,
+        /// Timings of the last dispatch attempt. The terminal snapshot carries
+        /// them so that a request ending before `UpstreamResponseStarted`
+        /// still persists what was measured.
+        #[serde(default, flatten)]
+        attempt_timings: AttemptStageTimings,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upstream_body_ms: Option<u64>,
-        /// Connection timings measured for the last dispatch attempt.
-        /// Carried on the terminal snapshot so dispatch failures (which never
-        /// produce `UpstreamResponseStarted`) still persist `dns_ms` /
-        /// `connect_ms` / `connection_reused`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dns_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        connect_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        connection_reused: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         first_content_delta_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +333,9 @@ pub enum LifecycleEvent {
         /// classify the request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_kind: Option<cc_lb_request_log::RequestEventKind>,
+        /// Mirrored from `RequestStarted` for the same reason as `event_kind`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ingress_provider: Option<cc_lb_domain::Provider>,
         /// Attempt number whose funding state (`funding_ambiguous`, `funding`,
         /// `funding_response_id`) this terminal snapshot reports.
         ///
@@ -363,6 +391,7 @@ impl LifecycleEvent {
             | Self::AuthCompleted { event_id, .. }
             | Self::AuthenticationCompleted { event_id, .. }
             | Self::RouteCompleted { event_id, .. }
+            | Self::ModelResolved { event_id, .. }
             | Self::LimitDecision { event_id, .. }
             | Self::UpstreamAttempt { event_id, .. }
             | Self::UpstreamResponseStarted { event_id, .. }
@@ -386,6 +415,7 @@ impl LifecycleEvent {
             Self::AuthCompleted { .. } => "auth_completed",
             Self::AuthenticationCompleted { .. } => "authentication_completed",
             Self::RouteCompleted { .. } => "route_completed",
+            Self::ModelResolved { .. } => "model_resolved",
             Self::LimitDecision { .. } => "limit_decision",
             Self::UpstreamAttempt { .. } => "upstream_attempt",
             Self::UpstreamResponseStarted { .. } => "upstream_response_started",

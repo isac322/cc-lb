@@ -52,7 +52,7 @@ pub fn sanitize_url_for_log(url: &str) -> Cow<'_, str> {
         Cow::Borrowed(url)
     }
 }
-const SECRET_PATTERNS: [&str; 18] = [
+const SECRET_PATTERNS: [&str; 19] = [
     r"sk-ant-[a-zA-Z0-9_-]+",
     r"sk-ant-ort01-[a-zA-Z0-9_-]+",
     r"Bearer\s+[a-zA-Z0-9._~\-/+]+",
@@ -62,6 +62,7 @@ const SECRET_PATTERNS: [&str; 18] = [
     r"x-openai-actor-authorization:\s*\S+",
     r"AIza[0-9A-Za-z_-]{20,}",
     r"\bxai-[A-Za-z0-9_-]{20,}",
+    r"\bLLM[_|][A-Za-z0-9_|-]{16,}",
     r"\bya29\.[a-zA-Z0-9._~\-/+]+",
     r"\bAQ\.[A-Za-z0-9_-]{20,}",
     r"eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+",
@@ -348,6 +349,21 @@ fn is_user_prompt_field(field_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_muse_api_keys_without_redacting_short_identifiers() {
+        let policy = RedactionPolicy::default();
+        for key in [
+            "LLM_1234567890_abcdefghijklmnop",
+            "LLM|1234567890|abcdefghijklmnop",
+        ] {
+            assert_eq!(
+                policy.redact_text(&format!("rejected {key}")),
+                "rejected [REDACTED]"
+            );
+        }
+        assert_eq!(policy.redact_text("LLM_gateway"), "LLM_gateway");
+    }
 
     #[test]
     fn redacts_xai_api_keys_without_redacting_short_or_hyphenated_identifiers() {

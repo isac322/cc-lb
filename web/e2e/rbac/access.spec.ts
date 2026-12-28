@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import type { AuthSession } from '../../src/lib/api';
-import { expect, type Locator, type Page, type Route, test, uiSdkFor } from '../ui-sdk';
+import { expect, type Locator, type Page, type Route, test } from '../ui-sdk';
 import type { RbacE2e, TestActor } from './global-setup';
 
 const VIEWER = 'builtin:viewer';
@@ -112,64 +112,61 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     return page;
   };
   const emergency = await open(state.emergency);
-  const policy = emergency.getByRole('heading', { name: 'Authorization mode' });
-  const defaultRole = emergency.getByRole('combobox', { name: 'Default role' });
-  const openActorRolePicker = async (page: Page, actorName: string, openWith: 'sdk' | 'keyboard' = 'sdk') => {
-    const label = `Manage roles for ${actorName}`;
-    const trigger = page.getByRole('button', { name: label, exact: true });
-    const picker = page.getByRole('dialog', { name: `Roles · ${actorName}`, exact: true });
-    await expect(trigger).toBeEnabled();
-    if (openWith === 'keyboard') {
-      await trigger.press('Enter');
-    } else {
-      expect(await uiSdkFor(page).act({
-        target: { component: 'popover', label },
-        action: 'setOpen',
-        args: [true],
-      })).toMatchObject({ ok: true });
-    }
-    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    await expect(picker).toBeVisible();
-    await expect(page.getByRole('dialog', { name: /^Roles · / })).toHaveCount(1);
-    return { picker, trigger };
+  const sentence = (page: Page) => page.getByRole('region', { name: 'Access policy' });
+  const openPolicy = async (page: Page) => {
+    await page.getByRole('button', { name: 'Change access policy' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Change access policy' });
+    await expect(dialog).toBeVisible();
+    return dialog;
   };
-  const toggleActorRole = async (page: Page, actorName: string, roleLabel: RegExp | string, openWith: 'sdk' | 'keyboard' = 'sdk') => {
-    const { picker, trigger } = await openActorRolePicker(page, actorName, openWith);
-    await picker.getByRole('checkbox', { name: roleLabel }).click();
-    await page.keyboard.press('Escape');
-    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    await expect(picker).toHaveCount(0);
+  const reviewUpdate = (page: Page, role: string) => page.getByRole('button', { name: `Review update of the ${role} role` });
+  const tab = (page: Page, name: RegExp) => page.getByRole('tab', { name });
+  const panel = emergency.getByRole('complementary', { name: 'Person details' });
+  const openPerson = async (name: string) => {
+    await emergency.getByRole('button', { name: `Edit roles of ${name}`, exact: true }).click();
+    await expect(panel.getByRole('heading', { name, level: 2, exact: true })).toBeVisible();
   };
-  const removeRole = (page: Page, roleName: string, actorName: string) => page.getByRole('button', { name: `Remove ${roleName} from ${actorName}`, exact: true });
-  const applyAdmin = emergency.getByRole('button', { name: 'Apply Admin update' });
-  const applyViewer = emergency.getByRole('button', { name: 'Apply Viewer update' });
+  const role = (name: string) => panel.getByRole('checkbox', { name, exact: true });
+  const save = panel.getByRole('button', { name: 'Save roles' });
+  const roleIds = async (id: string) => (await actorState(id)).bindings.map(({ role_id }) => role_id).sort();
+  /** Admin-level roles are confirmed before they are saved. */
+  const confirmRoles = async (name: string) => {
+    await panel.getByRole('button', { name: 'Review and save' }).click();
+    await emergency.getByRole('alertdialog').getByRole('button', { name: `Change the roles of ${name}` }).click();
+  };
   const noOverflow = (page: Page) => expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
 
-  await test.step('show staged releases, adopted default eligibility, and read-only proposals', async () => {
-    await expect(policy).toBeVisible();
-    await expect(emergency.getByText('Off', { exact: true })).toBeVisible();
-    await expect(emergency.getByText('plugins:upload', { exact: true })).toBeVisible();
-    await expect(emergency.getByText('plugins:read', { exact: true })).toBeVisible();
-    await expect(emergency.getByText('Higher-risk permission', { exact: true })).toHaveCount(2);
-    await expect(emergency.getByText('Applies to everyone with this role.', { exact: true })).toHaveCount(2);
-    await expect(emergency.getByText(`Admin update · ${state.release}`, { exact: true })).toBeVisible();
-    await select(defaultRole, emergency, 'Viewer');
-    await expect(defaultRole).toHaveText('Viewer');
-    await expect.poll(() => uiSdkFor(emergency).read({
-      component: 'select',
-      label: 'Default role',
-      state: { value: VIEWER },
-    })).toHaveLength(1);
-    await expect(applyViewer).toBeEnabled();
+  await test.step('show waiting updates, the role for new people, and read-only updates', async () => {
+    await expect(sentence(emergency)).toContainText('Permissions are not checked.');
+    const policy = await openPolicy(emergency);
+    await select(policy.getByRole('combobox', { name: 'Role for new people' }), emergency, 'Viewer');
+    await policy.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(policy).toHaveCount(0);
+    await expect(sentence(emergency)).toContainText('New people get the Viewer role.');
     expect(sqlite('SELECT default_role_id FROM rbac_settings;', true)).toBe(VIEWER);
+
+    await tab(emergency, /^Roles/).click();
+    await expect(emergency).toHaveURL(/[?&]tab=roles/);
+    await reviewUpdate(emergency, 'Admin').click();
+    const update = emergency.getByRole('alertdialog', { name: `Update the Admin role to ${state.release}?` });
+    await expect(update.getByText('plugins:upload', { exact: true })).toBeVisible();
+    await expect(update.getByText('High risk', { exact: true })).toHaveCount(1);
+    await update.getByRole('button', { name: 'Cancel' }).click();
+    await reviewUpdate(emergency, 'Viewer').click();
+    const viewerUpdate = emergency.getByRole('alertdialog', { name: `Update the Viewer role to ${state.release}?` });
+    await expect(viewerUpdate.getByText('config:export', { exact: true })).toBeVisible();
+    await expect(viewerUpdate.getByText('plugins:read', { exact: true })).toBeVisible();
+    await viewerUpdate.getByRole('button', { name: 'Cancel' }).click();
 
     const readOnly = people
       ? await open(people.reader)
       : await open(state.emergency, '/access', { ...reader, permissions: ['admin_roles:read'] });
-    await expect(readOnly.getByText('plugins:upload', { exact: true })).toBeVisible();
-    await expect(readOnly.getByRole('button', { name: /^Apply/ })).toHaveCount(0);
+    await reviewUpdate(readOnly, 'Admin').click();
+    const reading = readOnly.getByRole('dialog', { name: `Admin role update ${state.release}` });
+    await expect(reading.getByText('plugins:upload', { exact: true })).toBeVisible();
+    await expect(reading.getByRole('button', { name: /^(Apply|Update)/ })).toHaveCount(0);
     await expect(readOnly.getByRole('tab', { name: /^People/ })).toHaveCount(0);
-    await expect(readOnly.getByRole('table', { name: 'Enrolled identities' })).toHaveCount(0);
+    await expect(readOnly.getByRole('table')).toHaveCount(0);
     await readOnly.context().close();
 
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
@@ -178,100 +175,127 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
         await emergency.emulateMedia({ colorScheme });
         expect(await emergency.evaluate(() => matchMedia('(prefers-color-scheme: light)').matches)).toBe(colorScheme === 'light');
         await noOverflow(emergency);
-        await emergency.screenshot({ animations: 'disabled', fullPage: true, path: testInfo.outputPath(`proposal-${viewport.width}-${colorScheme}.png`) });
+        await emergency.screenshot({ animations: 'disabled', fullPage: true, path: testInfo.outputPath(`roles-${viewport.width}-${colorScheme}.png`) });
       }
     }
     await emergency.setViewportSize({ width: 1440, height: 900 });
   });
 
-  await test.step('add and remove built-in and custom role bindings', async () => {
-    await expect(removeRole(emergency, 'automation-observer', 'automation')).toBeVisible();
-    await toggleActorRole(emergency, 'automation', /^Viewer\b/);
-    await expect(removeRole(emergency, 'Viewer', 'automation')).toBeVisible();
-    expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, VIEWER].sort());
-    await toggleActorRole(emergency, 'automation', /Admin.*Replaces Viewer/);
-    await expect(removeRole(emergency, 'Admin', 'automation')).toBeVisible();
-    await expect(removeRole(emergency, 'Viewer', 'automation')).toHaveCount(0);
-    expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, ADMIN].sort());
+  await test.step('add and remove built-in and custom roles', async () => {
+    const agentId = agent.actor_id!;
+    await tab(emergency, /^People/).click();
+    await openPerson('automation');
+    await expect(role('automation-observer')).toBeChecked();
+    await role('Viewer').check();
+    await save.click();
+    await expect.poll(() => roleIds(agentId)).toEqual([custom, VIEWER].sort());
+    await expect(save).toHaveCount(0);
 
-    const reviewed = await actorState(agent.actor_id!);
+    // The two built-in roles replace each other.
+    await role('Admin').check();
+    await expect(role('Viewer')).not.toBeChecked();
+    await confirmRoles('automation');
+    await expect.poll(() => roleIds(agentId)).toEqual([custom, ADMIN].sort());
+    await expect(save).toHaveCount(0);
+
+    // Someone else saves while the panel holds an edit.
+    await role('Admin').uncheck();
+    const reviewed = await actorState(agentId);
     const roles = await api<{ roles: { id: string; etag: number }[] }>('/rbac/roles');
-    await api(`/rbac/actors/${agent.actor_id}/bindings/builtin`, {
-      method: 'PUT', etag: reviewed.actor.etag,
-      body: { role_id: VIEWER, role_etag: roles.roles.find(({ id }) => id === VIEWER)!.etag },
+    await api(`/rbac/actors/${agentId}/bindings/builtin`, {
+      method: 'PUT', etag: reviewed.actor.etag, body: { role_id: VIEWER, role_etag: roles.roles.find(({ id }) => id === VIEWER)!.etag },
     });
-    const current = await actorState(agent.actor_id!);
-    await removeRole(emergency, 'Admin', 'automation').click();
-    await expect(emergency.getByText('Access changed before this update.', { exact: false })).toBeVisible();
-    await expect(removeRole(emergency, 'Viewer', 'automation')).toBeVisible();
-    expect((await actorState(agent.actor_id!)).actor.etag).toBe(current.actor.etag);
+    const current = await actorState(agentId);
+    // Asks first: nobody else manages console access yet.
+    await confirmRoles('automation');
+    await expect(panel.getByText('Access changed before this update.', { exact: false })).toBeVisible();
+    expect((await actorState(agentId)).actor.etag).toBe(current.actor.etag);
+    await expect(role('Viewer')).toBeChecked();
 
-    const noCas = `${state.web}/admin/v1/rbac/actors/${agent.actor_id}/bindings/builtin`;
+    const noCas = `${state.web}/admin/v1/rbac/actors/${agentId}/bindings/builtin`;
     const stripCas = (route: Route) => {
       const headers = { ...route.request().headers(), ...state.emergency };
       delete headers['if-match'];
       return route.continue({ headers });
     };
     await emergency.route(noCas, stripCas, { times: 1 });
-    await toggleActorRole(emergency, 'automation', /Admin.*Replaces Viewer/);
-    await expect(emergency.getByText('The server needs a fresh review', { exact: false })).toBeVisible();
-    await expect(removeRole(emergency, 'Admin', 'automation')).toHaveCount(0);
-    await removeRole(emergency, 'Viewer', 'automation').click();
-    await expect(removeRole(emergency, 'Viewer', 'automation')).toHaveCount(0);
-    expect((await actorState(agent.actor_id!)).bindings).toMatchObject([{ role_id: custom }]);
+    await role('Admin').check();
+    await confirmRoles('automation');
+    const question = emergency.getByRole('alertdialog');
+    await expect(question).toContainText('The server needs a fresh review');
+    expect(await roleIds(agentId)).toEqual([custom, VIEWER].sort());
+    await question.getByRole('button', { name: 'Cancel' }).click();
+    await panel.getByRole('button', { name: 'Cancel' }).click();
+
+    await role('Viewer').uncheck();
+    await save.click();
+    await expect.poll(() => roleIds(agentId)).toEqual([custom]);
     if (people) expect((await session('agent')).permissions).toEqual(['status:read']);
 
-    const enabled = emergency.getByLabel('Enabled for automation');
+    const enabled = panel.getByRole('switch', { name: 'Can sign in' });
     await enabled.press('Space');
-    await emergency.getByRole('button', { name: 'Disable actor' }).click();
+    await emergency.getByRole('button', { name: 'Turn off sign-in for automation' }).click();
     await expect(enabled).not.toBeChecked();
-    expect((await actorState(agent.actor_id!)).bindings).toEqual([]);
+    expect(await roleIds(agentId)).toEqual([]);
     await enabled.press('Space');
-    await emergency.getByRole('button', { name: 'Enable actor' }).click();
+    await emergency.getByRole('button', { name: 'Turn on sign-in for automation' }).click();
     await expect(enabled).toBeChecked();
     if (people) expect((await session('agent')).permissions).toEqual([]);
 
-    // Opening another actor's picker by keyboard must dismiss the first.
-    await openActorRolePicker(emergency, 'viewer@example.test');
-    await toggleActorRole(emergency, 'manager@example.test', /^Admin\b/, 'keyboard');
-    await expect(removeRole(emergency, 'Admin', 'manager@example.test')).toBeVisible();
-    await toggleActorRole(emergency, 'viewer@example.test', /^Viewer\b/);
-    await expect(removeRole(emergency, 'Viewer', 'viewer@example.test')).toBeVisible();
+    await openPerson('manager@example.test');
+    await role('Admin').press('Space');
+    await confirmRoles('manager@example.test');
+    await expect.poll(() => roleIds(manager.actor_id!)).toEqual([ADMIN]);
+    await expect(save).toHaveCount(0);
+    await openPerson('viewer@example.test');
+    await role('Viewer').check();
+    await save.click();
+    await expect.poll(() => roleIds(viewer.actor_id!)).toEqual([VIEWER]);
   });
 
   const managerPage = people ? await open(people.manager) : emergency;
   await test.step('advance one mode at a time; show Viewer the permission state', async () => {
-    await expect(managerPage.getByRole('button', { name: 'Move to enforce' })).toHaveCount(0);
-    const next = managerPage.getByRole('button', { name: 'Move to shadow' });
-    await next.focus();
+    let policy = await openPolicy(managerPage);
+    await expect(policy.getByRole('radio', { name: /^Enforce/ })).toBeDisabled();
+    await policy.getByRole('radio', { name: /^Shadow/ }).click();
+    const review = policy.getByRole('button', { name: 'Review and save' });
+    await review.focus();
     await managerPage.keyboard.press('Enter');
-    const confirmation = managerPage.getByRole('alertdialog');
-    await expect(confirmation).toContainText('audit trail records requests');
+    // The review is a step of the same dialog.
+    const confirmation = managerPage.getByRole('dialog', { name: /\?$/ });
+    await expect(confirmation).toContainText('Audit records what Enforce would refuse.');
     await managerPage.keyboard.press('Escape');
     await expect(confirmation).toHaveCount(0);
-    await expect(next).toBeFocused();
-    await next.click();
-    await confirmation.getByRole('button', { name: 'Move to shadow' }).click();
-    await expect(managerPage.getByText('Shadow', { exact: true })).toBeVisible();
+    await expect(review).toBeFocused();
+    await review.click();
+    await confirmation.getByRole('button', { name: 'Switch to Shadow' }).click();
+    await expect(managerPage.getByRole('dialog')).toHaveCount(0);
+    await expect(sentence(managerPage)).toContainText('Permissions are checked but not enforced.');
     expect(sqlite('SELECT mode FROM rbac_settings;', true)).toBe('shadow');
-    if (people) await expect(managerPage.getByRole('button', { name: /^Downgrade/ })).toHaveCount(0);
-    await managerPage.getByRole('button', { name: 'Move to enforce' }).click();
-    await confirmation.getByRole('button', { name: 'Move to enforce' }).click();
-    await expect(managerPage.getByText('Enforce', { exact: true })).toBeVisible();
+
+    policy = await openPolicy(managerPage);
+    if (people) await expect(policy.getByRole('radio', { name: /^Off/ })).toBeDisabled();
+    await policy.getByRole('radio', { name: /^Enforce/ }).click();
+    await policy.getByRole('button', { name: 'Review and save' }).click();
+    await confirmation.getByRole('button', { name: 'Enforce permissions' }).click();
+    await expect(managerPage.getByRole('dialog')).toHaveCount(0);
+    await expect(sentence(managerPage)).toContainText('Permissions are enforced.');
+    expect(sqlite('SELECT mode FROM rbac_settings;', true)).toBe('enforce');
     if (people) {
       expect((await session('manager')).mode).toBe('enforce');
-      await expect(managerPage.getByRole('button', { name: /^(Move to|Downgrade to)/ })).toHaveCount(0);
-    } else {
-      expect(sqlite('SELECT mode FROM rbac_settings;', true)).toBe('enforce');
+      policy = await openPolicy(managerPage);
+      await expect(policy.getByRole('radio', { name: /^Shadow/ })).toBeDisabled();
+      await expect(policy.getByRole('radio', { name: /^Off/ })).toBeDisabled();
+      await policy.getByRole('button', { name: 'Cancel' }).click();
     }
 
     const viewerPage = people
       ? await open(people.viewer, '/upstreams')
       : await open(state.emergency, '/upstreams', { ...viewer, mode: 'enforce', permissions: ['upstreams:read', 'status:read'] });
-    await expect(viewerPage.getByRole('heading', { name: 'Upstreams' })).toHaveCount(1);
-    await expect(viewerPage.getByRole('button', { name: 'Add upstream' })).toHaveCount(0);
-    await expect(viewerPage.getByRole('switch', { name: 'Enabled' })).toBeDisabled();
-    await expect(viewerPage.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
+    await expect(viewerPage.getByRole('heading', { name: 'Upstreams', level: 1 })).toBeVisible();
+    await expect(viewerPage.getByText('Observer upstream', { exact: true }).first()).toBeVisible();
+    await expect(viewerPage.getByRole('button', { name: /^Add/ })).toHaveCount(0);
+    await viewerPage.screenshot({ animations: 'disabled', path: testInfo.outputPath('viewer-upstreams.png') });
     // The Audit page already knows the Viewer lacks permission, so it does
     // not query the API. Check the service's enforcement independently.
     if (people) await api('/audit', { auth: people.viewer, status: 403 });
@@ -279,43 +303,40 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     viewerPage.on('request', (request) => {
       if (new URL(request.url()).pathname === '/admin/v1/audit') auditQueried = true;
     });
-    await viewerPage.getByRole('link', { name: 'Audit', exact: true }).click();
-    await expect(viewerPage).toHaveURL(new URL('/audit', state.web).href);
-    const auditTitle = viewerPage.getByRole('heading', { name: 'Audit', level: 1, exact: true });
-    const auditView = viewerPage.locator('[data-frame="console"]').filter({ has: auditTitle });
-    await expect(auditView.getByRole('heading', { name: 'Audit', level: 1, exact: true })).toBeVisible();
-    await expect(auditView.getByRole('heading', { name: 'Permission required', level: 2, exact: true })).toBeVisible();
-    await expect(viewerPage.getByRole('link', { name: 'Access', exact: true })).toBeVisible();
+    await viewerPage.goto(`${state.web}/audit`);
+    await expect(viewerPage.getByRole('heading', { name: 'Audit', level: 1, exact: true })).toBeVisible();
+    await expect(viewerPage.getByRole('main').getByRole('heading', { name: 'Permission required', level: 2, exact: true })).toBeVisible();
     await expect(viewerPage.locator('[data-sonner-toast]')).toHaveCount(0);
     await viewerPage.setViewportSize({ width: 390, height: 844 });
     await noOverflow(viewerPage);
-    await viewerPage.screenshot({ path: testInfo.outputPath('viewer-permission-mobile.png') });
+    await viewerPage.screenshot({ animations: 'disabled', path: testInfo.outputPath('viewer-permission-mobile.png') });
     expect(auditQueried, 'the denied Audit view does not query the API').toBe(false);
     await viewerPage.context().close();
   });
 
-  await test.step('apply both reviewed updates, then downgrade with the fleet warning', async () => {
+  await test.step('apply both reviewed updates, then loosen the policy with a warning', async () => {
     if (people) expect((await session('manager')).permissions).not.toContain('plugins:upload');
+    await tab(managerPage, /^Roles/).click();
+    await reviewUpdate(managerPage, 'Admin').click();
     const result = managerPage.waitForResponse((response) => /rbac\/roles\/[^/]+\/apply$/.test(new URL(response.url()).pathname));
-    await managerPage.getByRole('button', { name: 'Apply Admin update' }).click();
+    await managerPage.getByRole('alertdialog').getByRole('button', { name: 'Apply to 1 person' }).click();
     expect((await result).status()).toBe(200);
-    await expect(managerPage.getByRole('button', { name: 'Apply Admin update' })).toHaveCount(0);
+    await expect(reviewUpdate(managerPage, 'Admin')).toHaveCount(0);
     if (people) expect((await session('manager')).permissions).toContain('plugins:upload');
     expect(sqlite(`SELECT count(*) FROM rbac_role_permissions WHERE role_id = '${ADMIN}' AND permission = 'plugins:upload';`, true)).toBe('1');
 
-    await emergency.reload();
-    await expect(applyAdmin).toHaveCount(0);
-    await expect(applyViewer).toBeEnabled();
-    await applyViewer.click();
-    await expect(applyViewer).toHaveCount(0);
-    await expect(emergency.getByText('Elevated default')).toBeVisible();
-    expect(await uiSdkFor(emergency).act({
-      target: { component: 'select', label: 'Default role' },
-      action: 'setOpen',
-      args: [true],
-    })).toMatchObject({ ok: true });
-    await emergency.getByRole('option', { name: 'None', exact: true }).click();
-    await expect(defaultRole).toHaveText('None');
+    await emergency.goto(`${state.web}/access?tab=roles`);
+    await reviewUpdate(emergency, 'Viewer').click();
+    await expect(emergency.getByRole('alertdialog')).toContainText('cc-lb cannot go back to the current Viewer permissions.');
+    await emergency.getByRole('alertdialog').getByRole('button', { name: 'Apply to 1 person' }).click();
+    await expect(reviewUpdate(emergency, 'Viewer')).toHaveCount(0);
+    await expect(reviewUpdate(emergency, 'Admin')).toHaveCount(0);
+    // The default role gained a high-risk permission.
+    await expect(sentence(emergency)).toContainText('It includes high-risk permissions.');
+    let policy = await openPolicy(emergency);
+    await select(policy.getByRole('combobox', { name: 'Role for new people' }), emergency, 'No role');
+    await policy.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(sentence(emergency)).toContainText('New people get no role.');
     expect(sqlite('SELECT default_role_id IS NULL FROM rbac_settings;', true)).toBe('1');
     if (people) {
       const grants = (await session('viewer')).permissions;
@@ -324,14 +345,17 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     }
 
     await emergency.setViewportSize({ width: 390, height: 844 });
-    await expect(emergency.getByRole('button', { name: 'Downgrade to off' })).toBeVisible();
-    await emergency.getByRole('button', { name: 'Downgrade to shadow' }).click();
-    const warning = emergency.getByRole('alertdialog');
-    await expect(warning).toContainText('reopens ordinary admin routes across the entire admin fleet');
-    await expect(warning.getByRole('button', { name: 'Cancel' })).toBeFocused();
-    await emergency.screenshot({ path: testInfo.outputPath('downgrade-mobile-dark.png') });
-    await warning.getByRole('button', { name: 'Downgrade to shadow' }).click();
-    await expect(emergency.getByText('Shadow', { exact: true })).toBeVisible();
+    policy = await openPolicy(emergency);
+    await expect(policy.getByRole('radio', { name: /^Off/ })).toBeEnabled();
+    await policy.getByRole('radio', { name: /^Shadow/ }).click();
+    await policy.getByRole('button', { name: 'Review and save' }).click();
+    const warning = emergency.getByRole('dialog', { name: 'Switch to Shadow?' });
+    await expect(warning).toContainText('can use the whole console again, whatever their role.');
+    await expect(warning.getByRole('button', { name: 'Back' })).toBeFocused();
+    await emergency.screenshot({ animations: 'disabled', path: testInfo.outputPath('loosen-mobile-dark.png') });
+    await warning.getByRole('button', { name: 'Switch to Shadow' }).click();
+    await expect(emergency.getByRole('dialog')).toHaveCount(0);
+    await expect(sentence(emergency)).toContainText('Permissions are checked but not enforced.');
     expect(sqlite('SELECT mode FROM rbac_settings;', true)).toBe('shadow');
     if (people) expect(await api('/audit', { auth: people.viewer })).toBeDefined();
   });

@@ -237,9 +237,14 @@ where
         let history = HistoryEntry {
             revision,
             applied_at_unix_secs: 1_800_400_010,
+            has_config: true,
         };
         storage
-            .append_config_history(history.revision, history.applied_at_unix_secs)
+            .append_config_history(
+                history.revision,
+                history.applied_at_unix_secs,
+                &json!({ "timeouts": { "upstream_total_secs": 30 } }),
+            )
             .await?;
 
         let listed = storage.list_config_history(10).await?;
@@ -299,6 +304,7 @@ fn request_events() -> Vec<RequestEvent> {
             source_kind: Some("proxy".to_owned()),
             source_ref_id: Some("roundtrip-source-ref-a".to_owned()),
             event_kind: Some(RequestEventKind::Messages),
+            ingress_provider: Some(cc_lb_storage_api::Provider::Anthropic),
             protocol: Some(cc_lb_storage_api::RequestProtocol::HttpSse),
             ts_ms: Some(1_800_300_100_123),
             principal_id: Some("roundtrip-principal-a".to_owned()),
@@ -337,6 +343,13 @@ fn request_events() -> Vec<RequestEvent> {
                 "web_search".to_owned(),
                 3,
             )])),
+            media_usage: Some(cc_lb_storage_api::MediaUsage {
+                images: Some(0),
+                output_video_seconds: Some(5.5),
+                segmented_frames: Some(50),
+                delegated: Some(true),
+                ..Default::default()
+            }),
             auth_ms: Some(1),
             route_ms: Some(2),
             limit_reserve_ms: Some(3),

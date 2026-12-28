@@ -1,6 +1,6 @@
 use crate::common;
 #[path = "cache_keepalive_proxy_path/fixtures.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 
 use std::sync::{Arc, Mutex};
 

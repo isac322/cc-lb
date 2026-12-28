@@ -1,8 +1,7 @@
-//! Provider-native pricing context wire schema version 4.
+//! Filter wire schema version 4.
 //!
-//! V4 preserves the V3 filter layout while extending [`NativeCachePricingProvider`]
-//! with [`NativeCachePricingProvider::Xai`] so filter plugins on `wire = 4`
-//! distinguish xAI native cache pricing from `Unknown`.
+//! V4 adds a host-supplied decision timestamp and distinguishes xAI native
+//! cache pricing from `Unknown`.
 
 use alloc::boxed::Box;
 
@@ -63,6 +62,8 @@ pub type NativePricingContext = NativeCachePricing;
 #[rkyv(derive(Debug))]
 pub struct FilterRequest {
     pub request_id: Box<str>,
+    /// Host time in Unix milliseconds, fixed for this filter pipeline decision.
+    pub now_unix_millis: u64,
     pub thread_id: Option<Box<str>>,
     pub service_tier: Option<Box<str>>,
     pub canonical_model_id: Box<str>,
@@ -81,6 +82,8 @@ pub struct FilterRequest {
 pub struct FilterRequestRef<'a> {
     #[rkyv(with = InlineAsBox)]
     pub request_id: &'a str,
+    /// Host time in Unix milliseconds, fixed for this filter pipeline decision.
+    pub now_unix_millis: u64,
     pub thread_id: Option<OptionalStrRef<'a>>,
     pub service_tier: Option<OptionalStrRef<'a>>,
     #[rkyv(with = InlineAsBox)]

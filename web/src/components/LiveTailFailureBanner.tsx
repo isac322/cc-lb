@@ -52,8 +52,8 @@ export function LiveTailFailureBanner({
         </div>
       }
     >
-      Unable to reach the admin event stream after {reconnectAttempts} attempts
-      over the last {formatMinutesSince(permanentFailureSince)} minutes.
+      {reconnectAttempts} attempts failed over{' '}
+      {formatMinutesSince(permanentFailureSince)} min.
     </Notice>
   );
 }

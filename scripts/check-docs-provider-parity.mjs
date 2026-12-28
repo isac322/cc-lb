@@ -194,6 +194,7 @@ function requireProviderOverview(label, text) {
   requirePattern(`${label}: OpenAI coverage`, text, /\bOpenAI\b/i);
   requirePattern(`${label}: Gemini coverage`, text, /\bGemini\b/i);
   requirePattern(`${label}: xAI coverage`, text, /\bxAI\b/i);
+  requirePattern(`${label}: Muse coverage`, text, /\bMuse\b/);
   requirePattern(`${label}: native protocol boundary`, text, /native|provider-native/i);
   requireNegativeTranslationBoundary(label, text);
 }
@@ -203,7 +204,7 @@ for (const [label, relativePath] of [
   ['web/PRODUCT.md', 'web/PRODUCT.md'],
 ]) {
   const text = readText(relativePath);
-  for (const family of ['Anthropic', 'OpenAI', 'Gemini', 'Vertex', 'xAI']) {
+  for (const family of ['Anthropic', 'OpenAI', 'Gemini', 'Vertex', 'xAI', 'Muse']) {
     requirePattern(`${label}: ${family} family coverage`, text, new RegExp(`\\b${family}\\b`, 'i'));
   }
 }
@@ -233,10 +234,64 @@ requirePattern(
   endpointReference,
   /\/gemini\/v1beta\/models\/\{model\}:generateContent[\s\S]{0,80}:streamGenerateContent[\s\S]{0,80}:countTokens/i,
 );
-for (const prefix of ['/anthropic/v1/', '/openai/v1/', '/gemini/v1beta/']) {
+for (const prefix of ['/anthropic/v1/', '/openai/v1/', '/gemini/v1beta/', '/muse/v1/']) {
   if (!endpointReference.includes(prefix)) {
     fail(`endpoint reference: missing provider-prefixed route family ${prefix}...`);
   }
+}
+
+for (const route of [
+  '/muse/v1/messages/count_tokens',
+  '/muse/v1/responses/input_tokens',
+  '/muse/v1/chat/completions',
+  '/muse/v1/images/generations',
+  '/muse/v1/images/edits',
+  '/muse/v1/videos/{id}/content',
+  '/muse/v1/files/{id}/content',
+  '/muse/v1/containers/{id}/files',
+  '/muse/v1/models',
+  '/muse/v1/status',
+  '/muse/v1/asr/transcribe',
+  '/muse/v1/asr/realtime',
+  '/muse/v1/voice/realtime',
+  '/muse/v1/3d/generation',
+  '/muse-code/models',
+  '/muse-code/search',
+  '/muse-code/browser_open',
+]) {
+  if (!endpointReference.includes(`\`${route}\``)) {
+    fail(`endpoint reference: missing Muse route ${route}`);
+  }
+}
+
+// Meta limits the subscription credential to Muse Code. Every surface that
+// offers the credential must state that limit and the pay-as-you-go path.
+for (const relativePath of [
+  'README.md',
+  'PRODUCT.md',
+  'positioning.yml',
+  'docs/runtime-management.md',
+  'docs/adr/0020-muse-provider.md',
+  'site/src/pages/index.astro',
+  'site/src/content/docs/index.md',
+  'site/src/content/docs/concepts/upstreams.md',
+  'site/src/content/docs/trust/index.md',
+  'site/src/content/docs/reference/admin-api.md',
+]) {
+  const text = readText(relativePath);
+  requirePattern(
+    `${relativePath}: Muse Code subscription limit`,
+    text,
+    /Muse Code subscriptions?\b[^.\n]{0,60}\b(?:only the Muse Code client|the Muse Code client only|Muse Code only)\b/i,
+  );
+  requirePattern(`${relativePath}: Muse pay-as-you-go path`, text, /pay-as-you-go/i);
+}
+for (const relativePath of ['README.md', 'docs/runtime-management.md', 'docs/adr/0020-muse-provider.md']) {
+  requirePattern(
+    `${relativePath}: Muse client identity boundary`,
+    readText(relativePath),
+    /forwards[^.\n]{0,60}identity[^\n]{0,260}\bnever creates\b/i,
+  );
 }
 
 // Only the standalone HTML guide needs the HTML-specific stale-claim scan.
@@ -261,6 +316,11 @@ requirePattern(
   'HTML operator guide: unsupported provider scope',
   htmlGuide,
   /지원하는 Vertex AI Gemini 경로[\s\S]{0,500}vertex_api_key[\s\S]{0,500}vertex_credential[\s\S]{0,500}Bedrock[\s\S]{0,120}SigV4[\s\S]{0,160}(?:ambient ADC|metadata-server)[\s\S]{0,160}지원하지 않습니다/i,
+);
+requirePattern(
+  'HTML operator guide: Muse subscription limit',
+  htmlGuide,
+  /<code>muse_oauth<\/code>\)은 Muse Code 클라이언트 전용[\s\S]{0,200}종량제 API 키/,
 );
 requirePattern(
   'HTML operator guide: no cross-provider translation',
@@ -394,7 +454,7 @@ for (const [, body] of upstreamCreateExamples) {
     }
   }
 }
-for (const kind of ['anthropic_api_key', 'openai_api_key', 'gemini_api_key', 'xai_api_key']) {
+for (const kind of ['anthropic_api_key', 'openai_api_key', 'gemini_api_key', 'xai_api_key', 'muse_api_key']) {
   if (!installKinds.has(kind)) fail(`install docs: missing ${kind} create example`);
 }
 const keyInstall = extractMarkdownSection(installPage, /^### Install the API key$/m);
@@ -504,6 +564,8 @@ const positioning = readText('positioning.yml');
 requireAllKinds('README control', readme);
 requirePattern('README xAI routes', readme, /`POST \/xai\/v1\/responses`/);
 requirePattern('README xAI WebSocket route', readme, /`GET \/xai\/v1\/responses`/);
+requirePattern('README Muse routes', readme, /`POST \/muse\/v1\/responses`/);
+requirePattern('positioning Muse scope', positioning, /`muse_api_key`, `muse_oauth`[^\n]*`\/muse\/v1\/`/);
 requirePattern('positioning xAI scope', positioning, /`xai_api_key`, `xai_oauth`[^\n]*`\/xai\/v1\/`/);
 requirePattern(
   'README control',

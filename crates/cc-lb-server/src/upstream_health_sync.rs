@@ -3,20 +3,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cc_lb_engine::{
-    HealthDegradationReason, HealthTransitionSink, LaneAState, PeerHealthSnapshot,
-    UpstreamAvailability, UpstreamHealthTransition,
+    HealthDegradationReason, HealthTransitionSink, LaneAState, ModelCooldownKey,
+    PeerHealthSnapshot, UpstreamAvailability, UpstreamHealthTransition,
 };
 use cc_lb_storage_api::{
-    ChangeChannel, ProbeLeaseResult, Storage, UpstreamHealthSnapshot, UpstreamHealthStateStore,
-    UpstreamHealthUpsert, decode_upstream_health_notify_payload,
+    ChangeChannel, ModelCooldownNotice, ProbeLeaseResult, Storage, UpstreamHealthSnapshot,
+    UpstreamHealthStateStore, UpstreamHealthUpsert, decode_upstream_health_notify_payload,
 };
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const PROBE_LEASE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const NOTIFIER_RESUBSCRIBE_BACKOFF: Duration = Duration::from_millis(250);
+/// Model cooldowns waiting to be sent. Peers learn dropped ones from their own 429.
+const MODEL_COOLDOWN_QUEUE: usize = 256;
+const MODEL_COOLDOWN_BATCH: usize = 16;
 
 pub(crate) fn to_peer_snapshot(snapshot: UpstreamHealthSnapshot) -> PeerHealthSnapshot {
     PeerHealthSnapshot {
@@ -101,15 +104,20 @@ pub type PendingTransitions = Arc<Mutex<PendingTransitionQueue>>;
 pub struct SyncHealthTransitionSink {
     pending: PendingTransitions,
     notify: Arc<Notify>,
+    /// `None` when the store cannot reach other replicas.
+    model_cooldowns: Option<mpsc::Sender<ModelCooldownKey>>,
 }
 
 impl SyncHealthTransitionSink {
-    pub fn new() -> (Arc<Self>, PendingTransitions, Arc<Notify>) {
+    fn new(
+        model_cooldowns: Option<mpsc::Sender<ModelCooldownKey>>,
+    ) -> (Arc<Self>, PendingTransitions, Arc<Notify>) {
         let pending = Arc::new(Mutex::new(PendingTransitionQueue::default()));
         let notify = Arc::new(Notify::new());
         let sink = Arc::new(Self {
             pending: Arc::clone(&pending),
             notify: Arc::clone(&notify),
+            model_cooldowns,
         });
         (sink, pending, notify)
     }
@@ -125,6 +133,14 @@ impl HealthTransitionSink for SyncHealthTransitionSink {
             self.notify.notify_one();
         }
     }
+
+    fn on_model_cooldown(&self, key: ModelCooldownKey) {
+        if let Some(queue) = &self.model_cooldowns
+            && queue.try_send(key).is_err()
+        {
+            tracing::debug!("model cooldown queue is full; peers will learn from their own 429");
+        }
+    }
 }
 
 pub struct UpstreamHealthSyncHandle {
@@ -132,6 +148,7 @@ pub struct UpstreamHealthSyncHandle {
     writer_task: JoinHandle<()>,
     listener_task: JoinHandle<()>,
     probe_lease_task: JoinHandle<()>,
+    model_cooldown_task: Option<JoinHandle<()>>,
 }
 
 impl UpstreamHealthSyncHandle {
@@ -140,6 +157,9 @@ impl UpstreamHealthSyncHandle {
         let _ = self.writer_task.await;
         let _ = self.listener_task.await;
         let _ = self.probe_lease_task.await;
+        if let Some(task) = self.model_cooldown_task {
+            let _ = task.await;
+        }
     }
 }
 
@@ -147,10 +167,23 @@ pub fn spawn_upstream_health_sync(
     availability: Arc<UpstreamAvailability>,
     storage: Arc<dyn Storage>,
 ) -> UpstreamHealthSyncHandle {
-    let (sink, pending, notify) = SyncHealthTransitionSink::new();
-    availability.set_transition_sink(Some(sink));
-
     let cancel = CancellationToken::new();
+    let (model_cooldowns, model_cooldown_task) = match storage.subscribe_model_cooldowns() {
+        Some(incoming) => {
+            let (queue, outgoing) = mpsc::channel(MODEL_COOLDOWN_QUEUE);
+            let task = tokio::spawn(run_model_cooldown_task(
+                Arc::clone(&availability),
+                Arc::clone(&storage),
+                outgoing,
+                incoming,
+                cancel.clone(),
+            ));
+            (Some(queue), Some(task))
+        }
+        None => (None, None),
+    };
+    let (sink, pending, notify) = SyncHealthTransitionSink::new(model_cooldowns);
+    availability.set_transition_sink(Some(sink));
     let writer_task = tokio::spawn(run_coalescing_writer_task(
         Arc::clone(&availability),
         Arc::clone(&storage),
@@ -171,6 +204,60 @@ pub fn spawn_upstream_health_sync(
         writer_task,
         listener_task,
         probe_lease_task,
+        model_cooldown_task,
+    }
+}
+
+/// Exchanges model cooldowns with other replicas. Sending and receiving are independent,
+/// so a stalled database cannot hold back a peer's notice.
+async fn run_model_cooldown_task(
+    availability: Arc<UpstreamAvailability>,
+    storage: Arc<dyn Storage>,
+    mut outgoing: mpsc::Receiver<ModelCooldownKey>,
+    mut incoming: broadcast::Receiver<ModelCooldownNotice>,
+    cancel: CancellationToken,
+) {
+    let origin = Uuid::new_v4();
+    let send = async {
+        let mut queued = Vec::with_capacity(MODEL_COOLDOWN_BATCH);
+        while outgoing.recv_many(&mut queued, MODEL_COOLDOWN_BATCH).await != 0 {
+            // Read the time left now: the queue may have waited on a slow database, and a
+            // success may have cleared the cooldown since.
+            let notices: Vec<_> = queued
+                .drain(..)
+                .filter_map(|key| {
+                    let remaining_ms = availability.confirmed_model_cooldown_ms(key);
+                    (remaining_ms > 0).then_some(ModelCooldownNotice {
+                        origin,
+                        key: key.0,
+                        remaining_ms,
+                    })
+                })
+                .collect();
+            if notices.is_empty() {
+                continue;
+            }
+            if let Err(error) = storage.publish_model_cooldowns(&notices).await {
+                tracing::warn!(error = %error, "failed to share model cooldowns with replicas");
+            }
+        }
+    };
+    let receive = async {
+        loop {
+            match incoming.recv().await {
+                Ok(notice) if notice.origin == origin => {}
+                Ok(notice) => availability.apply_peer_model_cooldown(
+                    ModelCooldownKey(notice.key),
+                    Duration::from_millis(notice.remaining_ms),
+                ),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = async { tokio::join!(send, receive) } => {}
     }
 }
 
@@ -422,7 +509,7 @@ mod tests {
 
     #[test]
     fn pending_queue_preserves_newer_local_seq_and_merges_flags_on_reverse_delivery() {
-        let (sink, pending, _notify) = SyncHealthTransitionSink::new();
+        let (sink, pending, _notify) = SyncHealthTransitionSink::new(None);
         let id = Uuid::new_v4();
 
         // seq=2 (e.g. Healthy recovery with update_rate_limit) arrives before older seq=1 (Demoted with update_lane_a).

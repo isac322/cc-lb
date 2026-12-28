@@ -252,7 +252,8 @@ impl UpstreamDialect for ProviderDialect {
         match upstream {
             Upstream::OpenaiDirect { .. }
             | Upstream::GeminiDirect { .. }
-            | Upstream::XaiDirect { .. } => {}
+            | Upstream::XaiDirect { .. }
+            | Upstream::MuseDirect { .. } => {}
             Upstream::AnthropicDirect { .. } => {
                 return Err(DialectError::UnsupportedRequest {
                     reason: "provider-native test requires an OpenAI or Gemini upstream".to_owned(),

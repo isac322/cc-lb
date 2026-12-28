@@ -66,6 +66,27 @@ async fn zero_general_retention_still_compacts_api_key_usage() {
 }
 
 #[tokio::test]
+async fn expired_async_jobs_are_pruned_in_batches_without_general_retention() {
+    let clock = test_clock();
+    let runner = RecordingUsagePruneRunner::default();
+    let now = i64::try_from(NOW_UNIX_SECS).expect("test time fits");
+    let day = i64::try_from(DAY_SECS).expect("day fits");
+    // A job that finished within a week of its creation is still served by Meta
+    // for 30 days, so it must stay billable for 37.
+    let retained = now - 37 * day;
+    let mut jobs = vec![retained - 1; 1_001];
+    jobs.push(retained);
+    *runner.async_jobs.lock().expect("async jobs lock") = jobs;
+
+    run_job(&runner, 0, clock).await;
+
+    assert_eq!(
+        *runner.async_jobs.lock().expect("async jobs lock"),
+        [retained]
+    );
+}
+
+#[tokio::test]
 async fn continuation_pass_skips_general_prune_and_flags_remaining_markers() {
     let clock = test_clock();
     let runner = RecordingUsagePruneRunner::default();
@@ -119,6 +140,7 @@ async fn continuation_pass_skips_general_prune_and_flags_remaining_markers() {
 }
 
 struct RecordingUsagePruneRunner {
+    async_jobs: Mutex<Vec<i64>>,
     prune_calls: AtomicUsize,
     compaction_calls: AtomicUsize,
     compaction_args: Mutex<Vec<(u64, u64, usize)>>,
@@ -131,6 +153,7 @@ struct RecordingUsagePruneRunner {
 impl Default for RecordingUsagePruneRunner {
     fn default() -> Self {
         Self {
+            async_jobs: Mutex::new(Vec::new()),
             prune_calls: AtomicUsize::new(0),
             compaction_calls: AtomicUsize::new(0),
             compaction_args: Mutex::new(Vec::new()),
@@ -219,6 +242,23 @@ impl RecordingUsagePruneRunner {
 }
 
 impl UsagePruneRunner for RecordingUsagePruneRunner {
+    fn prune_async_jobs_created_before(
+        &self,
+        cutoff_unix_secs: i64,
+        batch_size: usize,
+    ) -> impl future::Future<Output = StorageResult<u64>> + Send + '_ {
+        let mut removed = 0;
+        self.async_jobs
+            .lock()
+            .expect("async jobs lock")
+            .retain(|created_at| {
+                let remove = *created_at < cutoff_unix_secs && removed < batch_size;
+                removed += usize::from(remove);
+                !remove
+            });
+        future::ready(Ok(removed as u64))
+    }
+
     fn prune_once_for_retention(
         &self,
         retention_days: u64,

@@ -41,6 +41,7 @@ async fn create_gemini_upstream(fixture: &Fixture, profile: GeminiOAuthProfile) 
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),
@@ -631,6 +632,7 @@ async fn dispatch_manual_warmup_skips_expired_unstarted_job_before_dispatch() {
         oauth_profile: GeminiOAuthProfile::default(),
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),
@@ -771,6 +773,7 @@ async fn run_manual_warmup_429_quota_exhausted_case(close_quota_sink: bool) -> u
         oauth_profile: GeminiOAuthProfile::default(),
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),

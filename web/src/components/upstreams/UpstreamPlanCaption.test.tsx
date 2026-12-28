@@ -82,6 +82,12 @@ describe('provider plan captions', () => {
     ['openai_oauth', { plan: '__proto__' }, 'ChatGPT Proto'],
     ['gemini_oauth', { plan: 'future-tier' }, 'Future Tier'],
     ['xai_oauth', { plan: 'supergrok', plan_name: 'SuperGrok' }, 'SuperGrok'],
+    [
+      'muse_oauth',
+      { plan: '1234567890', plan_name: 'Muse Code Power Usage' },
+      'Muse Code Power Usage',
+    ],
+    ['muse_oauth', { plan: '1234567890' }, 'Subscription'],
     ['openai_oauth', null, 'Subscription'],
     ['gemini_oauth', undefined, 'Subscription'],
   ] as const)(

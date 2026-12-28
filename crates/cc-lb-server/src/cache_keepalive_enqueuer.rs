@@ -14,9 +14,11 @@ use cc_lb_storage_api::{
     CacheKeepaliveReplaceRequest, CacheKeepaliveSessionStore, CacheKeepaliveTerminalReason,
     Storage,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::cache_keepalive_payload::encrypt_cache_keepalive_payload;
+use crate::cache_keepalive_writer::{PayloadWrite, PayloadWriter};
 
 #[async_trait]
 pub(crate) trait CacheKeepaliveTaskPusher: Send + Sync {
@@ -42,11 +44,15 @@ pub(crate) struct ServerCacheKeepaliveEnqueuerDeps {
     pub aead: Arc<AeadService>,
     pub clock: ClockHandle,
     pub request_timeout: std::time::Duration,
+    /// Longest time a payload stays in memory before it is stored.
+    pub max_payload_hold: std::time::Duration,
+    /// Cancelled when shutdown begins; releases every held payload.
+    pub shutdown: CancellationToken,
 }
 
 pub(crate) struct ServerCacheKeepaliveEnqueuer {
     storage: Arc<dyn Storage>,
-    pusher: Arc<dyn CacheKeepaliveTaskPusher>,
+    writer: Arc<PayloadWriter>,
     aead: Arc<AeadService>,
     clock: ClockHandle,
     request_timeout: std::time::Duration,
@@ -61,12 +67,23 @@ impl ServerCacheKeepaliveEnqueuer {
 
     pub(crate) fn new(deps: ServerCacheKeepaliveEnqueuerDeps) -> Self {
         Self {
+            writer: Arc::new(PayloadWriter::new(
+                Arc::clone(&deps.storage),
+                deps.pusher,
+                deps.clock.clone(),
+                deps.max_payload_hold,
+                deps.shutdown,
+            )),
             storage: deps.storage,
-            pusher: deps.pusher,
             aead: deps.aead,
             clock: deps.clock,
             request_timeout: deps.request_timeout,
         }
+    }
+
+    /// Waits up to `budget` for payload writes after shutdown began.
+    pub(crate) async fn finish_payload_writes(&self, budget: std::time::Duration) {
+        self.writer.finish(budget).await;
     }
 }
 
@@ -115,6 +132,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
         &self,
         request: CacheKeepaliveEnqueueRequest,
     ) -> Result<(), CacheKeepaliveEnqueueError> {
+        let _tracked = self.writer.track();
         let now_unix_secs = unix_secs(self.clock.now());
         let cache_anchor_at_unix_secs =
             now_unix_secs.saturating_sub(request.cache_anchor_age.as_secs());
@@ -155,21 +173,6 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
         )
         .map_err(cache_keepalive_enqueue_error)?;
         drop(request.snapshot);
-        if !CacheKeepaliveSessionStore::update_cache_keepalive_payload(
-            self.storage.as_ref(),
-            &record.session_key_hash,
-            record.generation,
-            &encrypted_payload,
-            now_unix_secs,
-        )
-        .await
-        .map_err(cache_keepalive_enqueue_error)?
-        {
-            return Err(cache_keepalive_enqueue_error(
-                "cache keepalive generation changed before payload update",
-            ));
-        }
-        drop(encrypted_payload);
         let job = cc_lb_scheduler::jobs::cache_keepalive::CacheKeepaliveJob {
             session_key_hash: record.session_key_hash.clone(),
             generation: record.generation,
@@ -183,49 +186,13 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
             max_total_duration_secs: request.params.max_total_duration_secs,
             traceparent: None,
         };
-        let idempotency_key = job.idempotency_key();
-        let task = SchedulerPushTask {
-            args: AdaptiveJob::CacheKeepalive(job),
-            idempotency_key: Some(idempotency_key),
-            run_at_unix_secs: Some(record.run_at_unix_secs),
-            max_attempts: Some(1),
-        };
-        match self.pusher.push_cache_keepalive_task(task).await {
-            Ok(()) | Err(cc_lb_scheduler::error::SchedulerError::Conflict(_)) => {
-                // If a worker claimed, rescheduled, or terminated this generation first,
-                // the pending-only guard makes this producer mark a no-op.
-                CacheKeepaliveSessionStore::mark_cache_keepalive_enqueued(
-                    self.storage.as_ref(),
-                    &record.session_key_hash,
-                    record.generation,
-                    now_unix_secs,
-                )
-                .await
-                .map_err(cache_keepalive_enqueue_error)?;
-                Ok(())
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "cache_keepalive",
-                    session_key_hash = %record.session_key_hash,
-                    generation = record.generation,
-                    terminal_reason = CacheKeepaliveTerminalReason::DispatchError.as_str(),
-                    error = %error,
-                    "cache keepalive initial enqueue failed"
-                );
-                CacheKeepaliveSessionStore::mark_cache_keepalive_terminal(
-                    self.storage.as_ref(),
-                    &record.session_key_hash,
-                    record.generation,
-                    CacheKeepaliveTerminalReason::DispatchError,
-                    Some(&error.to_string()),
-                    now_unix_secs,
-                )
-                .await
-                .map_err(cache_keepalive_enqueue_error)?;
-                Err(cache_keepalive_enqueue_error(error))
-            }
-        }
+        self.writer
+            .submit(PayloadWrite {
+                encrypted_payload,
+                job,
+                run_at_unix_secs: record.run_at_unix_secs,
+            })
+            .await
     }
 
     async fn cancel_cache_keepalive(
@@ -235,6 +202,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
         let now_unix_secs = unix_secs(self.clock.now());
         let cancel_anchor_at_unix_secs =
             now_unix_secs.saturating_sub(request.cache_anchor_age.as_secs());
+        let held_payload = self.writer.held_id(&request.session_key_hash);
         let cancellation = if request.reason == CancelReason::NewRequest {
             // The fence stops synthetic renewals immediately, but is only
             // provisional until this real request is classified at completion.
@@ -272,7 +240,11 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
                 return Err(cache_keepalive_enqueue_error(error));
             }
         };
-        if !accepted {
+        if accepted {
+            if let Some(id) = held_payload {
+                self.writer.discard(&request.session_key_hash, id);
+            }
+        } else {
             // Usually there is simply no active generation left to cancel.
             tracing::debug!(
                 target: "cache_keepalive",

@@ -587,5 +587,6 @@ mod tests {
             seen.get(&190).copied(),
             Some("request events xai cost source")
         );
+        assert_eq!(seen.get(&206).copied(), Some("muse provider"));
     }
 }

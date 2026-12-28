@@ -1,4 +1,5 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import type { Locator } from '@playwright/test';
 import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 type PluginChainEntry = {
@@ -438,305 +439,109 @@ async function installRouterPipelineFixtures(
   });
 }
 
-function routerSection(page: Page) {
-  return page.locator('section', {
-    has: page.getByRole('heading', { name: 'Router', exact: true }),
-  });
+async function openRouting(page: Page, principalId: string) {
+  await page.goto(`/principals?selectedId=${principalId}&view=routing`);
+  await page.getByRole('button', { name: 'Open how it picks an upstream' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Routing', exact: true });
+  await expect(drawer.getByRole('button', { name: /^Remove / }).first()).toBeVisible();
+  return drawer;
 }
 
-function chainItems(page: Page) {
-  return routerSection(page).locator(
-    'ul > li[data-key]:not([data-key="add-filter-placeholder"])',
-  );
+function steps(drawer: Locator) {
+  return drawer.getByRole('button', { name: /^Remove / });
 }
 
 test.describe('Router Pipeline', () => {
-  test('reorder and metadata drawer', async ({
-    page,
-  }, testInfo) => {
+  test('adds, reorders and saves filters as one draft', async ({ page }, testInfo) => {
     await installRouterPipelineFixtures(page);
-    await page.goto('/principals');
-
-    await expect(
-      page.getByRole('heading', { name: 'Principals', exact: true }),
-    ).toBeVisible();
-
-    // Step 1: principal load + open Policy drawer
-    await page.locator('aside button', { hasText: 'admin' }).first().click();
-    await page.getByTestId('open-policy-drawer').click();
-    await expect(
-      page.getByRole('heading', { name: 'Router', exact: true }),
-    ).toBeVisible();
-    await page.screenshot({
-      path: testInfo.outputPath('chain-loaded-after-principal-select.png'),
+    const writes: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() !== 'GET') writes.push(request.url());
     });
+    const drawer = await openRouting(page, 'principal-admin');
 
-    // Step 2: Advanced tab router slot list rendered
-    await page.getByRole('tab', { name: 'Advanced' }).click();
-    const section = routerSection(page);
-    await expect(section.locator('ul').first()).toBeVisible();
-    await page.screenshot({
-      path: testInfo.outputPath('router-slot-list-rendered.png'),
-    });
+    await drawer.getByRole('button', { name: 'Add a filter' }).click();
+    const picker = page.getByRole('dialog', { name: 'Add a filter' });
+    await expect.poll(() => uiSdkFor(page).read({
+      component: 'popover',
+      label: 'Add a filter',
+      state: { open: true },
+    })).toHaveLength(1);
+    await expect(picker.getByRole('button', { name: /^subscription-preference/ })).toBeDisabled();
+    await picker.getByRole('button', { name: /^canary-router/ }).click();
+    await expect(steps(drawer)).toHaveCount(2);
 
-    // Step 3: terminal row locked - no drag handle
-    const terminalHeader = section.getByText('Terminal step', { exact: true });
-    await expect(terminalHeader).toBeVisible();
-    await expect(
-      section.locator('button[aria-label="Drag to reorder"]'),
-    ).toHaveCount(0);
-    await page.screenshot({
-      path: testInfo.outputPath('terminal-row-locked.png'),
-    });
+    const moveUp = drawer.getByRole('button', { name: 'Move canary-router up' });
+    await moveUp.click();
+    await expect(steps(drawer).first()).toHaveAccessibleName('Remove canary-router');
+    await expect(drawer.getByRole('button', { name: 'Move canary-router down' })).toBeFocused();
+    await page.screenshot({ path: testInfo.outputPath('routing-draft.png') });
+    expect(writes).toEqual([]);
 
-    // Step 4: add second router plugin
-    const items = chainItems(page);
-    await expect(
-      items.filter({ hasText: 'subscription-preference' }).first(),
-    ).toBeVisible();
-    const initialCount = await items.count();
-    await section.getByText('Add filter', { exact: true }).click();
-    await page
-      .locator('.glass-strong.w-64 button')
-      .filter({ hasText: 'canary-router' })
-      .first()
-      .click();
-    await expect(items).toHaveCount(initialCount + 1);
-    await page.screenshot({
-      path: testInfo.outputPath('second-router-plugin-added.png'),
-    });
+    await drawer.getByRole('button', { name: 'Save changes' }).click();
+    await expect(drawer).not.toBeVisible();
+    const reopened = await openRouting(page, 'principal-admin');
+    await expect(steps(reopened)).toHaveCount(2);
+    await expect(steps(reopened).first()).toHaveAccessibleName('Remove canary-router');
+  });
 
-    // Step 5: reorder via down button
-    const firstItemText = await items
-      .nth(0)
-      .locator('button')
-      .first()
-      .textContent();
-    await items
-      .nth(0)
-      .getByRole('button', { name: 'Move filter down' })
-      .click();
-
-    await expect
-      .poll(async () => items.nth(1).locator('button').first().textContent())
-      .toBe(firstItemText);
-
-    await page.screenshot({
-      path: testInfo.outputPath('reorder-via-down-button.png'),
-    });
-
-    const infoButton = items
-      .filter({ hasText: 'subscription-preference' })
-      .first()
-      .getByRole('button', { name: 'subscription-preference', exact: true });
-    await infoButton.click();
-
-    const drawer = page.getByRole('dialog', {
-      name: 'subscription-preference',
-    });
-    await expect(drawer).toBeVisible();
-    await expect(drawer.getByTestId('plugin-purpose')).toBeVisible();
-    await expect(drawer.getByTestId('plugin-keeps')).toBeVisible();
-    await expect(drawer.getByTestId('plugin-drops')).toBeVisible();
-    await expect(drawer.getByTestId('plugin-empty-behavior')).toBeVisible();
-    await expect(drawer.getByTestId('plugin-examples')).toBeVisible();
-
-    const sdk = uiSdkFor(page);
-    const openMetadata = () => sdk.read({
+  test('explains a filter without leaving the draft', async ({ page }) => {
+    await installRouterPipelineFixtures(page);
+    const routing = await openRouting(page, 'principal-engineering-shared');
+    await expect(steps(routing)).toHaveCount(2);
+    await routing.getByRole('button', { name: 'subscription-preference', exact: true }).click();
+    const detail = page.getByRole('dialog', { name: 'subscription-preference' });
+    for (const part of ['purpose', 'keeps', 'drops', 'empty-behavior', 'examples']) {
+      await expect(detail.getByTestId(`plugin-${part}`)).toBeVisible();
+    }
+    const openDetail = () => uiSdkFor(page).read({
       component: 'dialog',
       label: 'subscription-preference',
       state: { open: true },
     });
-    await expect.poll(openMetadata).toHaveLength(1);
-    await drawer.getByRole('button', { name: 'Close' }).click();
-    await expect(drawer).not.toBeVisible();
-    await expect.poll(openMetadata).toHaveLength(0);
+    await expect.poll(openDetail).toHaveLength(1);
+    await detail.getByRole('button', { name: 'Close' }).click();
+    await expect(detail).not.toBeVisible();
+    await expect.poll(openDetail).toHaveLength(0);
+    await expect(routing).toBeVisible();
   });
 
-  test('complex chain auto-opens Advanced with disabled Basic', async ({
-    page,
-  }) => {
-    await installRouterPipelineFixtures(page);
-    await page.goto('/principals');
-
-    await expect(
-      page.getByRole('heading', { name: 'Principals', exact: true }),
-    ).toBeVisible();
-
-    await page
-      .locator('aside button', { hasText: 'engineering-shared' })
-      .first()
-      .click();
-    await page.getByTestId('open-policy-drawer').click();
-    await expect(
-      page.getByRole('heading', { name: 'Router', exact: true }),
-    ).toBeVisible();
-
-    const basicTab = page.getByRole('tab', { name: 'Basic' });
-    await expect(basicTab).toHaveAttribute('aria-disabled', 'true');
-
-    const advancedTab = page.getByRole('tab', { name: 'Advanced' });
-    await expect(advancedTab).toHaveAttribute('aria-selected', 'true');
-
-    await expect(basicTab).toBeInViewport();
-    await basicTab.hover();
-    await expect(page.getByRole('tooltip')).toContainText(
-      'Basic requires a router chain containing only subscription-preference.',
-    );
-    await basicTab.click({ force: true });
-    await expect(advancedTab).toHaveAttribute('aria-selected', 'true');
-    await expect.poll(() => uiSdkFor(page).read({
-      component: 'tabs',
-      selectedLabel: 'Advanced',
-    })).toHaveLength(1);
-    await expect(
-      page
-        .getByText(
-          'Basic requires a router chain containing only subscription-preference. Open Advanced to edit the full chain.',
-        )
-        .first(),
-    ).toBeVisible();
-  });
-
-  test('dashed placeholder opens picker and adds filter', async ({ page }) => {
-    await installRouterPipelineFixtures(page);
-    await page.goto('/principals');
-
-    await expect(
-      page.getByRole('heading', { name: 'Principals', exact: true }),
-    ).toBeVisible();
-
-    await page.locator('aside button', { hasText: 'admin' }).first().click();
-    await page.getByTestId('open-policy-drawer').click();
-    await expect(
-      page.getByRole('heading', { name: 'Router', exact: true }),
-    ).toBeVisible();
-
-    await page.getByRole('tab', { name: 'Advanced' }).click();
-
-    const items = chainItems(page);
-    await expect(
-      items.filter({ hasText: 'subscription-preference' }).first(),
-    ).toBeVisible();
-
-    const section = routerSection(page);
-    await section.getByText('Add filter', { exact: true }).click();
-
-    const pluginName = 'canary-router';
-    const picker = page
-      .locator('.glass-strong.w-64 button:not([disabled])')
-      .filter({ hasText: pluginName });
-    await expect(picker).toBeVisible();
-    await picker.click();
-
-    await expect(
-      items.filter({ hasText: 'subscription-preference' }).first(),
-    ).toBeVisible();
-    await expect(items.filter({ hasText: pluginName }).first()).toBeVisible();
-
-    await section.getByText('Add filter', { exact: true }).click();
-
-    const disabledPicker = page
-      .locator('.glass-strong.w-64 button')
-      .filter({ hasText: pluginName });
-    await expect(disabledPicker).toBeDisabled();
-    await expect(disabledPicker).toContainText('Already in chain');
-    await expect.poll(() => uiSdkFor(page).read({
-      component: 'popover',
-      label: 'Add filter',
-      state: { open: true },
-    })).toHaveLength(1);
-  });
-
-  test('terminal radio cards reflect strategy change', async ({ page }) => {
-    await installRouterPipelineFixtures(page, {
-      adminTerminalStrategy: 'random',
-    });
-    await page.goto('/principals');
-
-    await expect(
-      page.getByRole('heading', { name: 'Principals', exact: true }),
-    ).toBeVisible();
-
-    await page.locator('aside button', { hasText: 'admin' }).first().click();
-    await page.getByTestId('open-policy-drawer').click();
-    await expect(
-      page.getByRole('heading', { name: 'Router', exact: true }),
-    ).toBeVisible();
-
-    await page.getByRole('tab', { name: 'Advanced' }).click();
-
-    const section = routerSection(page);
-    const termGroup = section.getByRole('radiogroup', {
-      name: 'When multiple upstreams qualify, pick',
-    });
-    await expect(termGroup.getByRole('radio', { name: /Random/ })).toBeChecked();
-
-    const putResponsePromise = page.waitForResponse(
-      (response) =>
-        response.url().includes('/admin/v1/principals/principal-admin/router-terminal') &&
-        response.request().method() === 'PUT',
-    );
-    await section.locator('label', { hasText: 'First eligible' }).click();
-    const putResponse = await putResponsePromise;
-    expect(putResponse.status()).toBe(200);
-    expect(await putResponse.json()).toEqual({
-      strategy: 'first-pick',
-      revision: 2,
-    });
-
-    const firstEligibleRadio = termGroup.getByRole('radio', {
-      name: /First eligible/,
-    });
-    await expect(firstEligibleRadio).toBeChecked();
+  test('saves the final choice and shows it after a reload', async ({ page }) => {
+    await installRouterPipelineFixtures(page, { adminTerminalStrategy: 'random' });
+    let drawer = await openRouting(page, 'principal-admin');
+    const label = 'If several upstreams are left, pick';
     const sdk = uiSdkFor(page);
-    const firstEligibleSelected = () => sdk.read({
-      component: 'radio',
-      label: 'When multiple upstreams qualify, pick',
-      state: { value: 'first-pick' },
-    });
-    await expect.poll(firstEligibleSelected).toHaveLength(1);
+    const selected = (value: string) => sdk.read({ component: 'radio', label, state: { value } });
+    await expect.poll(() => selected('random')).toHaveLength(1);
 
-    const reloadGetPromise = page.waitForResponse(
-      (response) =>
-        response.url().includes('/admin/v1/principals/principal-admin/router-terminal') &&
-        response.request().method() === 'GET',
+    const saved = () => page.waitForResponse((response) =>
+      response.url().endsWith('/admin/v1/principals/principal-admin/router-terminal') &&
+      response.request().method() === 'PUT',
     );
-    await page.reload();
-    const reloadGetResponse = await reloadGetPromise;
-    expect(reloadGetResponse.status()).toBe(200);
-    expect(await reloadGetResponse.json()).toEqual({
-      strategy: 'first-pick',
-      revision: 2,
-    });
-    await page.getByTestId('open-policy-drawer').click();
-    await expect(
-      page.getByRole('heading', { name: 'Router', exact: true }),
-    ).toBeVisible();
-    await page.getByRole('tab', { name: 'Advanced' }).click();
-    await expect(
-      routerSection(page)
-        .getByRole('radiogroup', { name: 'When multiple upstreams qualify, pick' })
-        .getByRole('radio', { name: /First eligible/ }),
-    ).toBeChecked();
-    await expect.poll(firstEligibleSelected).toHaveLength(1);
+    await drawer.getByRole('radio', { name: 'First available' }).click();
+    let response = saved();
+    await drawer.getByRole('button', { name: 'Save changes' }).click();
+    expect(await (await response).json()).toEqual({ strategy: 'first-pick', revision: 2 });
 
-    const terminal = { component: 'radio', label: 'When multiple upstreams qualify, pick' };
-    const [control] = await firstEligibleSelected();
-    const [agentResponse, result] = await Promise.all([
-      page.waitForResponse(
-        (response) => response.url().endsWith('/admin/v1/principals/principal-admin/router-terminal') &&
-          response.request().method() === 'PUT',
-      ),
-      sdk.act({ target: terminal, action: 'setValue', args: ['random'] }),
-    ]);
-    expect(result).toEqual({ ok: true });
-    expect(agentResponse.status()).toBe(200);
-    expect(await agentResponse.json()).toEqual({ strategy: 'random', revision: 3 });
-    await expect(termGroup.getByRole('radio', { name: /Random/ })).toBeChecked();
-    await expect.poll(() => sdk.read({ ...terminal, state: { value: 'random' } })).toHaveLength(1);
+    drawer = await openRouting(page, 'principal-admin');
+    await expect(drawer.getByRole('radio', { name: 'First available' })).toBeChecked();
+    const [control] = await selected('first-pick');
+    expect(await sdk.act({
+      target: { component: 'radio', label },
+      action: 'setValue',
+      args: ['random'],
+    })).toEqual({ ok: true });
+    await expect(drawer.getByRole('radio', { name: 'Random' })).toBeChecked();
     await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ ref: control.ref, component: 'radio', key: 'value', source: 'agent' }),
+      expect.objectContaining({
+        ref: control.ref,
+        component: 'radio',
+        key: 'value',
+        source: 'agent',
+      }),
     ]));
+    response = saved();
+    await drawer.getByRole('button', { name: 'Save changes' }).click();
+    expect(await (await response).json()).toEqual({ strategy: 'random', revision: 3 });
   });
 });

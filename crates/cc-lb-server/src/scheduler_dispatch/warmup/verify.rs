@@ -22,7 +22,7 @@ impl WarmupWindowVerifier for SchedulerDispatch {
         previous_resets: &[(SubscriptionQuotaWindow, i64)],
         request_completed_at_unix_secs: i64,
     ) -> WarmupWindowCheck {
-        if upstream.kind != cc_lb_storage_api::upstream::UpstreamKind::GeminiOauth {
+        if !WarmupLane::start_needs_usage_poll(upstream.kind) {
             return WarmupWindowCheck::Unknown;
         }
         let dispatch = self.clone();

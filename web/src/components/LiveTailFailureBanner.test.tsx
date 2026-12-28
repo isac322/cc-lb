@@ -38,11 +38,7 @@ describe('LiveTailFailureBanner', () => {
     );
 
     expect(screen.getByText('Live tail disconnected')).toBeDefined();
-    expect(
-      screen.getByText(
-        'Unable to reach the admin event stream after 12 attempts over the last 5 minutes.',
-      ),
-    ).toBeDefined();
+    expect(screen.getByText('12 attempts failed over 5 min.')).toBeDefined();
     expect(screen.getByRole('button', { name: 'Retry now' })).toBeDefined();
 
     dateSpy.mockRestore();

@@ -11,13 +11,16 @@ pub(crate) fn tier_alias(tier: &str) -> Option<&'static str> {
     }
 }
 
-fn lookup_by_tier<'a, V>(map: &'a BTreeMap<String, V>, tier: Option<&str>) -> Option<&'a V> {
+pub(crate) fn lookup_by_tier<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    tier: Option<&str>,
+) -> Option<&'a V> {
     let name = tier?;
     map.get(name)
         .or_else(|| tier_alias(name).and_then(|alias| map.get(alias)))
 }
 
-fn lookup_by_tier_component<'a, V, T>(
+pub(crate) fn lookup_by_tier_component<'a, V, T>(
     map: &'a BTreeMap<String, V>,
     tier: Option<&str>,
     extract: impl Fn(&'a V) -> Option<T>,
@@ -171,7 +174,7 @@ pub(crate) fn apply_threshold_bands(
     }
 }
 
-fn fallback_price(base: UsdPerMillion, tier: Option<&str>) -> UsdPerMillion {
+pub(crate) fn fallback_price(base: UsdPerMillion, tier: Option<&str>) -> UsdPerMillion {
     match tier {
         Some("batch") => UsdPerMillion::from_micros_usd(base.as_micros_usd() / 2),
         Some(_) | None => base,

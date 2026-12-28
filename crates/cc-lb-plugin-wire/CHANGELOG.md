@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- Added the exhaustive variants `ProviderFamily::Muse` (`muse`) and `WireVersion::V5`. The new `v5::FilterRequest` adds `NativeCachePricingProvider::Muse`; V3 and V4 filters receive `Unknown` for Muse. Existing wire fingerprints are unchanged, so built guests keep working.
+
 ## [0.10.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-wire-v0.9.0...cc-lb-plugin-wire-v0.10.0) - 2026-12-07
 
 ### Added

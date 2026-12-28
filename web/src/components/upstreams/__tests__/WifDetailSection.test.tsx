@@ -1,15 +1,25 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { ApiError, type Upstream } from '../../../lib/api';
+import { upstreamStatesOf } from '../../../lib/test-utils/upstream-states';
 import { WifDetailSection } from '../WifDetailSection';
 
 const mutateAsync = vi.fn();
+vi.mock(
+  '@tanstack/react-router',
+  () => import('../../../lib/test-utils/router'),
+);
+
+let shown: Upstream[] = [];
+vi.mock('../../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(shown),
+}));
+
 vi.mock('../../../lib/queries', () => ({
   useWifRecheck: () => ({ isPending: false, mutateAsync }),
   useUpdateUpstream: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useUpstreamCatalog: () => ({}),
 }));
-vi.mock('../EndpointRow', () => ({ EndpointRow: () => null }));
 
 afterEach(() => {
   cleanup();
@@ -43,93 +53,35 @@ const upstream: Upstream = {
   },
 };
 
-function detail(
-  principal: NonNullable<Upstream['wif_principal']>,
-  onLinkUsageReports?: () => void,
-) {
-  return (
-    <WifDetailSection
-      upstream={{ ...upstream, wif_principal: principal }}
-      canEdit={false}
-      endpointEditing={false}
-      onEndpointEditingChange={vi.fn()}
-      onEditWif={vi.fn()}
-      onLinkUsageReports={onLinkUsageReports}
-    />
-  );
-}
-
-test('renders the granted scope and named Anthropic principal beside the target', () => {
-  render(
-    detail({
-      scopes: ['org:admin', 'workspace:developer'],
-      checked_at_unix_secs: 42,
-      service_account: {
-        id: 'svac_TestUsage',
-        name: 'Usage tests',
-        organization_role: 'admin',
-      },
-      organization: { id: 'org_test', name: 'Example Org' },
-      workspace: { id: 'wrkspc_TestUsage', name: 'Default' },
-    }),
-  );
-  expect(screen.getByText('org:admin')).toBeDefined();
-  expect(screen.getByText('workspace:developer')).toBeDefined();
-  expect(screen.getByText('Usage tests · admin')).toBeDefined();
-  expect(screen.getByText('Example Org')).toBeDefined();
-  expect(screen.getByText('Default')).toBeDefined();
-  expect(screen.getByTitle('wrkspc_TestUsage')).toBeDefined();
-  expect(
-    screen.queryByRole('button', { name: 'Finish report setup' }),
-  ).toBeNull();
-});
-
-test('offers the report-link guide when the granted scope lacks org:admin', () => {
-  const open = vi.fn();
-  render(
-    detail({ scopes: ['workspace:developer'], checked_at_unix_secs: 42 }, open),
-  );
-  expect(screen.getByText('workspace:developer')).toBeDefined();
-  fireEvent.click(screen.getByRole('button', { name: 'Finish report setup' }));
-  expect(open).toHaveBeenCalledTimes(1);
-  expect(screen.queryByText('Organization')).toBeNull();
-});
-
 function checkableDetail(record: Upstream) {
+  shown = [record];
   return (
     <WifDetailSection
       upstream={record}
-      canEdit={false}
       canRecheck
-      endpointEditing={false}
-      onEndpointEditingChange={vi.fn()}
+      endpoint={null}
       onEditWif={vi.fn()}
     />
   );
 }
 
-test('explains terminal WIF authentication and disabled routing without raw reason codes', () => {
+test('a refused token exchange says what to check', () => {
   const { rerender } = render(
     checkableDetail({
       ...upstream,
-      enabled: false,
       status: {
         ...upstream.status,
         last_apply_error: 'wif_reconfiguration_required',
       },
     }),
   );
-  expect(screen.getByText('WIF needs reconfiguration')).toBeDefined();
-  expect(screen.getByText(/rejected the token exchange/)).toBeDefined();
+  expect(screen.getByText('Exchange refused')).toBeDefined();
   expect(
-    screen.getByText(/disabled and does not receive traffic/),
+    screen.getByText(/Ask someone who can edit upstreams|Check the identity/),
   ).toBeDefined();
-  expect(screen.queryByText('wif_reconfiguration_required')).toBeNull();
 
   rerender(checkableDetail(upstream));
-  expect(screen.queryByText('WIF needs reconfiguration')).toBeNull();
-  expect(screen.queryByText(/does not receive traffic/)).toBeNull();
-  expect(screen.queryByText('Configured')).toBeNull();
+  expect(screen.queryByText('Exchange refused')).toBeNull();
 });
 
 test.each(['rejected', 'superseded'] as const)(
@@ -163,7 +115,5 @@ test('verification success does not imply billing recovery', async () => {
   mutateAsync.mockResolvedValue('ok');
   render(checkableDetail(upstream));
   fireEvent.click(screen.getByRole('button', { name: 'Re-check' }));
-  expect((await screen.findByRole('status')).textContent).toContain(
-    'WIF exchange verified. This check does not confirm billing recovery.',
-  );
+  expect(await screen.findByText('Billing is not tested.')).toBeDefined();
 });

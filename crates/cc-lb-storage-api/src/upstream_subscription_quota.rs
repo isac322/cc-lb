@@ -38,6 +38,10 @@ pub enum SubscriptionQuotaWindow {
     XaiWeekly,
     #[serde(rename = "xai_monthly")]
     XaiMonthly,
+    #[serde(rename = "muse_5h")]
+    MuseFiveHour,
+    #[serde(rename = "muse_7d")]
+    MuseWeekly,
 }
 
 impl SubscriptionQuotaWindow {
@@ -56,6 +60,8 @@ impl SubscriptionQuotaWindow {
             Self::Unified => "unified",
             Self::XaiWeekly => "xai_weekly",
             Self::XaiMonthly => "xai_monthly",
+            Self::MuseFiveHour => "muse_5h",
+            Self::MuseWeekly => "muse_7d",
         }
     }
 
@@ -75,6 +81,8 @@ impl SubscriptionQuotaWindow {
             "unified" => Self::Unified,
             "xai_weekly" => Self::XaiWeekly,
             "xai_monthly" => Self::XaiMonthly,
+            "muse_5h" => Self::MuseFiveHour,
+            "muse_7d" => Self::MuseWeekly,
             _ => return None,
         })
     }
@@ -94,6 +102,8 @@ impl SubscriptionQuotaWindow {
             Self::ThirdPartySevenDay => 11,
             Self::XaiWeekly => 12,
             Self::XaiMonthly => 13,
+            Self::MuseFiveHour => 14,
+            Self::MuseWeekly => 15,
         }
     }
 
@@ -112,6 +122,8 @@ impl SubscriptionQuotaWindow {
             11 => Self::ThirdPartySevenDay,
             12 => Self::XaiWeekly,
             13 => Self::XaiMonthly,
+            14 => Self::MuseFiveHour,
+            15 => Self::MuseWeekly,
             _ => return None,
         })
     }
@@ -126,6 +138,7 @@ impl SubscriptionQuotaWindow {
                 | Self::GeminiSevenDay
                 | Self::ThirdPartySevenDay
                 | Self::XaiWeekly
+                | Self::MuseWeekly
         )
     }
 
@@ -148,6 +161,8 @@ impl SubscriptionQuotaWindow {
             Self::Unified,
             Self::XaiWeekly,
             Self::XaiMonthly,
+            Self::MuseFiveHour,
+            Self::MuseWeekly,
         ]
     }
 }
@@ -204,6 +219,24 @@ mod subscription_quota_window_tests {
     }
 
     #[test]
+    fn muse_windows_round_trip_stable_vocabulary() {
+        for (window, name, code) in [
+            (SubscriptionQuotaWindow::MuseFiveHour, "muse_5h", 14),
+            (SubscriptionQuotaWindow::MuseWeekly, "muse_7d", 15),
+        ] {
+            assert_eq!(window.as_str(), name);
+            assert_eq!(SubscriptionQuotaWindow::from_str(name), Some(window));
+            assert_eq!(window.code(), code);
+            assert_eq!(SubscriptionQuotaWindow::from_code(code), Some(window));
+            assert_eq!(
+                serde_json::to_value(window).expect("Muse window serializes"),
+                name
+            );
+            assert!(SubscriptionQuotaWindow::all().contains(&window));
+        }
+    }
+
+    #[test]
     fn weekly_classification_covers_every_quota_window() {
         for window in SubscriptionQuotaWindow::all() {
             assert_eq!(
@@ -217,6 +250,7 @@ mod subscription_quota_window_tests {
                         | SubscriptionQuotaWindow::GeminiSevenDay
                         | SubscriptionQuotaWindow::ThirdPartySevenDay
                         | SubscriptionQuotaWindow::XaiWeekly
+                        | SubscriptionQuotaWindow::MuseWeekly
                 ),
                 "window={window:?}"
             );

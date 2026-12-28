@@ -13,21 +13,20 @@ describe('apiKeyCopy', () => {
   test.each([
     [
       'workspace_bound',
-      'Replace it with an All workspaces key → get reported usage.',
+      'Replace it with an All workspaces key to get reported usage.',
     ],
     [
       'org_scoped',
-      'Set the linked account’s org role to Admin in Console → get reported usage.',
+      'Set the linked account’s org role to Admin in Console to get reported usage.',
     ],
     [
       'unknown',
-      'Set the linked account’s org role to Admin in Console → get reported usage.',
+      'Set the linked account’s org role to Admin in Console to get reported usage.',
     ],
   ] as ReadonlyArray<[ApiKeyClass, string]>)(
     'usageFixLine(%s)',
     (keyClass, line) => {
       expect(usageFixLine(keyClass)).toBe(line);
-      expect(line.split(' → ')).toHaveLength(2);
     },
   );
 

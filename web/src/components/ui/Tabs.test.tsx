@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -286,50 +287,33 @@ describe('Tabs', () => {
     await user.keyboard('{Enter}');
     expect(onChange).toHaveBeenCalledExactlyOnceWith('b');
   });
+});
 
-  it('reveals a controlled selection using only the horizontal scroller', () => {
-    const items = [
-      { value: 'a', label: 'First' },
-      { value: 'b', label: 'Second' },
-    ] as const;
-    const props = { ariaLabel: 'Overflowing tabs', items, onChange: vi.fn() };
-    const { rerender } = render(<Tabs {...props} value="a" />);
-    const scroller = screen.getByRole('tablist', { name: 'Overflowing tabs' });
-    const second = screen.getByRole('tab', { name: 'Second' });
-
-    Object.defineProperties(scroller, {
-      clientWidth: { value: 100 },
-      scrollWidth: { value: 240 },
-    });
-    Object.defineProperties(second, {
-      offsetLeft: { value: 120 },
-      offsetWidth: { value: 60 },
-    });
-    const focusBeforeSelection = document.activeElement;
-    const pageScrollBeforeSelection = window.scrollY;
-
-    rerender(<Tabs {...props} value="b" />);
-
-    expect(scroller.scrollLeft).toBe(104);
-    expect(document.activeElement).toBe(focusBeforeSelection);
-    expect(window.scrollY).toBe(pageScrollBeforeSelection);
-    expect(props.onChange).not.toHaveBeenCalled();
-  });
-
-  it('gives the horizontal scroller relative positioning so tab offsetLeft stays local', () => {
-    render(
+it('a tab changed from outside keeps the focus that was inside its panel', () => {
+  const view = (value: 'one' | 'two') => (
+    <>
       <Tabs
-        ariaLabel="Positioned tabs"
-        value="a"
-        onChange={() => {}}
         items={[
-          { value: 'a', label: 'First' },
-          { value: 'b', label: 'Second' },
+          { value: 'one', label: 'One' },
+          { value: 'two', label: 'Two' },
         ]}
-      />,
-    );
+        value={value}
+        onChange={() => {}}
+        ariaLabel="Views"
+        idPrefix="view"
+      />
+      <div key={value} {...tabPanelProps('view', value)}>
+        <button type="button">Inside {value}</button>
+      </div>
+    </>
+  );
+  const { rerender } = render(view('two'));
+  screen.getByText('Inside two').focus();
+  rerender(view('one'));
+  expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'One' }));
 
-    const scroller = screen.getByRole('tablist', { name: 'Positioned tabs' });
-    expect(scroller.className).toContain('relative');
-  });
+  // Nothing had focus: nothing takes it.
+  act(() => (document.activeElement as HTMLElement).blur());
+  rerender(view('two'));
+  expect(document.activeElement).toBe(document.body);
 });

@@ -451,6 +451,8 @@ export interface SummaryTotals {
   error_rate: number;
   virtual_cost_micros: number;
   avg_latency_ms: number;
+  /** Average wait for the first byte of the provider's response. */
+  avg_upstream_ttfb_ms?: number;
   pricing_completeness?: PricingCompleteness;
   priced_request_count?: number;
   unpriced_request_count?: number;
@@ -485,6 +487,8 @@ export interface UsageBucket {
   server_side_tool_usage?: Record<string, number> | null;
   latency_ms_sum: number;
   latency_count: number;
+  upstream_ttfb_ms_sum?: number;
+  upstream_ttfb_ms_count?: number;
   pricing_completeness?: PricingCompleteness;
   priced_request_count?: number;
   unpriced_request_count?: number;
@@ -509,7 +513,7 @@ export interface UsageSeries {
   key: string;
   buckets: UsageBucket[];
 }
-/** Provider grouping uses family keys: anthropic, openai, gemini, xai.
+/** Provider grouping uses family keys: anthropic, openai, gemini, xai, muse.
  * `providers=<comma-separated families>` is supported by summary, usage and
  * request-event list/delta/stream/histogram endpoints; absent means no filter.
  */
@@ -602,6 +606,28 @@ export const RequestEventKindSchema = z.enum([
 ]);
 export type RequestEventKind = z.infer<typeof RequestEventKindSchema>;
 
+/**
+ * What a Gemini request used audio for, beside its endpoint `event_kind`.
+ * Mirrors `cc_lb_request_log::AudioActivity`; absent when no audio was seen.
+ */
+export const AudioActivitySchema = z.enum([
+  'live',
+  'transcription',
+  'translation',
+  'speech_synthesis',
+  'understanding',
+]);
+export type AudioActivity = z.infer<typeof AudioActivitySchema>;
+/** Provider that owns the ingress route; absent on older rows. */
+export const IngressProviderSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'xai',
+  'muse',
+]);
+export type IngressProvider = z.infer<typeof IngressProviderSchema>;
+
 export const RequestProtocolSchema = z.enum([
   'http',
   'http_sse',
@@ -612,6 +638,25 @@ export type RequestProtocol = z.infer<typeof RequestProtocolSchema>;
 
 export const RequestCostSourceSchema = z.enum(['catalog', 'provider_total']);
 export type RequestCostSource = z.infer<typeof RequestCostSourceSchema>;
+
+const mediaUnitSchema = z.number().finite().nonnegative().optional();
+/**
+ * Usage billed in units other than tokens. An absent key means the provider
+ * did not report the unit; 0 is a reported zero.
+ */
+export const MediaUsageSchema = z.object({
+  images: mediaUnitSchema,
+  output_video_seconds: mediaUnitSchema,
+  input_video_seconds: mediaUnitSchema,
+  audio_seconds: mediaUnitSchema,
+  session_seconds: mediaUnitSchema,
+  segmented_images: mediaUnitSchema,
+  segmented_frames: mediaUnitSchema,
+  web_search_queries: mediaUnitSchema,
+  /** The session used a separately billed model whose usage is unknown. */
+  delegated: z.boolean().optional(),
+});
+export type MediaUsage = z.infer<typeof MediaUsageSchema>;
 
 const optionalIdentityString = z.string().nullable().optional();
 const HarnessIdentitySchema = z.looseObject({
@@ -639,6 +684,8 @@ export const RequestEventPartialSchema = z.looseObject({
   stream: z.boolean().nullable().optional(),
   source_kind: z.string().nullable().optional(),
   event_kind: RequestEventKindSchema.nullable().optional(),
+  audio_activity: AudioActivitySchema.nullable().optional(),
+  ingress_provider: IngressProviderSchema.nullable().optional(),
   protocol: RequestProtocolSchema.nullable().optional(),
   principal_id: z.string().nullable().optional(),
   principal_kind: z.string().nullable().optional(),
@@ -667,6 +714,11 @@ export const RequestEventPartialSchema = z.looseObject({
   cache_write_input_tokens: z.number().nullable().optional(),
   cache_write_input_tokens_30m: z.number().nullable().optional(),
   cache_write_input_tokens_12h: z.number().nullable().optional(),
+  input_audio_tokens: z.number().nullable().optional(),
+  cache_read_audio_tokens: z.number().nullable().optional(),
+  tool_use_prompt_audio_tokens: z.number().nullable().optional(),
+  output_audio_tokens: z.number().nullable().optional(),
+  first_meaningful_output_ms: z.number().nullable().optional(),
   thinking_tokens: z.number().nullable().optional(),
   thinking_budget_tokens: z.number().nullable().optional(),
   thinking_level: z.string().nullable().optional(),
@@ -682,6 +734,7 @@ export const RequestEventPartialSchema = z.looseObject({
   cost_cache_write_30m_micros: z.number().nullable().optional(),
   cost_cache_write_12h_micros: z.number().nullable().optional(),
   cost_source: RequestCostSourceSchema.nullable().optional(),
+  media_usage: MediaUsageSchema.nullable().optional(),
   server_side_tool_usage: z
     .record(z.string(), z.number())
     .nullable()
@@ -726,6 +779,7 @@ export const FinalRequestEventUpdateSchema = z.object({
       ...requestIoTimingFields,
       thinking_level: z.string().nullable().optional(),
       cost_source: RequestCostSourceSchema.nullable().optional(),
+      media_usage: MediaUsageSchema.nullable().optional(),
       harness_identity: HarnessIdentitySchema.nullable().optional(),
       server_side_tool_usage: z
         .record(z.string(), z.number())
@@ -790,6 +844,8 @@ export interface RequestEvent {
   provider?: string | null;
   source_kind?: string;
   event_kind?: RequestEventKind | null;
+  audio_activity?: AudioActivity | null;
+  ingress_provider?: IngressProvider | null;
   protocol?: RequestProtocol | null;
   status: number;
   upstream_error_type?: string;
@@ -808,9 +864,15 @@ export interface RequestEvent {
   cache_write_input_tokens?: number | null;
   cache_write_input_tokens_30m?: number | null;
   cache_write_input_tokens_12h?: number | null;
+  /** Audio subsets of the counters above. Absent means unreported, not zero. */
+  input_audio_tokens?: number | null;
+  cache_read_audio_tokens?: number | null;
+  tool_use_prompt_audio_tokens?: number | null;
+  output_audio_tokens?: number | null;
   tool_use_prompt_tokens?: number | null;
   cache_read_input_tokens?: number;
   native_cache?: RequestNativeCacheObservation | null;
+  media_usage?: MediaUsage | null;
   cost_usd_micros?: number | null;
   cost_input_micros?: number | null;
   cost_output_micros?: number | null;
@@ -864,6 +926,8 @@ export interface RequestEvent {
   stream_last_content_delta_ms?: number;
   stream_message_stop_ms?: number;
   stream_first_output_ms?: number | null;
+  /** First client content to first model text, speech or transcript (Live). */
+  first_meaningful_output_ms?: number | null;
   stream_last_chunk_ms?: number;
   stream_total_ms?: number;
   sse_event_count?: number;
@@ -878,6 +942,11 @@ export interface RequestEvent {
 
 export interface RecentEventsPayload {
   events: RequestEvent[];
+  /**
+   * Set when the search ran out of time: every match at or after this time is
+   * in `events`, and older requests are not searched yet.
+   */
+  searched_to_ts_ms?: number | null;
   observed: boolean;
   count: number;
   limit: number;
@@ -888,6 +957,10 @@ export interface HistogramBucket {
   bucket_start_unix_secs: number;
   total_count: number;
   error_count: number;
+  client_error_count: number;
+  server_error_count: number;
+  /** Everything the errors filter matches: 4xx, 5xx and broken responses. */
+  failed_count: number;
 }
 
 export interface EventsHistogramPayload {
@@ -1009,6 +1082,15 @@ export interface ConfigFileSavedResponse {
 export interface ConfigHistoryItem {
   revision: number;
   saved_at_unix_secs: number;
+  /** Its contents can be opened. Older servers never stored them. */
+  has_config?: boolean;
+}
+
+/** A saved config file. Its secrets are the same marker as in the editor. */
+export interface ConfigVersionResponse {
+  revision: number;
+  saved_at_unix_secs: number;
+  config: Record<string, unknown>;
 }
 
 export interface ConfigHistoryResponse {
@@ -1029,7 +1111,8 @@ export type ApiKeyClass =
   | 'org_scoped'
   | 'unknown';
 /** Inference probe result: `unverified` when Anthropic was not asked. */
-export type ApiKeyInference = 'ok' | 'denied' | 'unverified';
+export type ApiKeyInference =
+  'ok' | 'denied' | 'unverified' | 'subscription_only';
 /**
  * Org Admin API capability: `denied` = 401/403 (a permission verdict);
  * `error` = any other answer or a timeout (temporary, re-check later);
@@ -1064,6 +1147,7 @@ export const ApiKeyProviderSchema = z.enum([
   'openai',
   'gemini',
   'xai',
+  'muse',
 ]);
 export type ApiKeyProvider = z.infer<typeof ApiKeyProviderSchema>;
 export const ProviderReportStateSchema = z.enum([
@@ -1117,7 +1201,8 @@ export const ApiKeyAccessSchema = z.object({
     'org_scoped',
     'unknown',
   ]),
-  inference: z.enum(['ok', 'denied', 'unverified']),
+  /** `subscription_only`: Meta accepts this key from Muse Code only. */
+  inference: z.enum(['ok', 'denied', 'unverified', 'subscription_only']),
   workspace: ApiKeyWorkspaceSchema,
   workspace_list: z.enum(['ok', 'denied', 'error', 'not_applicable']),
   usage_report: z.enum(['ok', 'denied', 'error', 'not_applicable']),
@@ -1159,6 +1244,7 @@ export interface PreflightRequest {
     | 'openai_api_key'
     | 'gemini_api_key'
     | 'xai_api_key'
+    | 'muse_api_key'
     | 'vertex_api_key'
     | 'vertex_credential'
   >;
@@ -1203,7 +1289,13 @@ export const PreflightWireResponseSchema = z.object({
   }),
   capabilities: z.object({
     /** `ok_limited`: `count_tokens` answered 429 — the key works. */
-    inference: z.enum(['ok', 'ok_limited', 'denied', 'unverified']),
+    inference: z.enum([
+      'ok',
+      'ok_limited',
+      'denied',
+      'unverified',
+      'subscription_only',
+    ]),
     workspace_list: ApiKeyOrgCapabilitySchema,
     usage_report: ApiKeyOrgCapabilitySchema,
     /** Whether usage can be attributed to this key (`api_keys` hint match). */
@@ -1471,6 +1563,7 @@ export const KeyBillingStopKindSchema = z.enum([
   'gemini_billing_disabled',
   'xai_spending_limit',
   'xai_zero_rpm',
+  'muse_billing_error',
 ]);
 export type KeyBillingStopKind = z.infer<typeof KeyBillingStopKindSchema>;
 
@@ -1600,6 +1693,8 @@ export const UpstreamKindSchema = z.enum([
   'gemini_oauth',
   'xai_api_key',
   'xai_oauth',
+  'muse_api_key',
+  'muse_oauth',
   'vertex_api_key',
   'vertex_credential',
 ]);
@@ -1617,6 +1712,8 @@ export const VertexResponseSchema = z.object({
   location: z.string().nullable(),
   api_version: z.enum(['v1', 'v1beta1']).optional(),
   express: z.boolean(),
+  /** Allowed locations after `location`, in order of preference. */
+  fallback_locations: z.array(z.string()).optional(),
   credential_type: VertexCredentialTypeSchema.nullable(),
   quota_project_id: z.string().nullable(),
 });
@@ -1991,6 +2088,8 @@ export const UpstreamSchema = z.object({
   openai_project_id: z.string().nullable().optional(),
   /** Inventory only, omitted without permission to read OAuth account status. */
   oauth_reconnect: OAuthReconnectProjectionSchema.optional(),
+  /** Inventory only, omitted when unknown or without permission to read accounts. */
+  account_email: z.string().nullable().optional(),
   /** Inventory only. Null means no known plan; omission also covers older servers. */
   subscription_plan: z
     .object({
@@ -2048,6 +2147,7 @@ export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
     case 'openai_api_key':
     case 'gemini_api_key':
     case 'xai_api_key':
+    case 'muse_api_key':
     case 'vertex_api_key':
     case 'vertex_credential':
       return upstream.api_key_access ?? API_KEY_ACCESS_NOT_CHECKED;
@@ -2185,6 +2285,8 @@ export type SubscriptionQuotaWindow =
   | 'third_party_7d'
   | 'xai_weekly'
   | 'xai_monthly'
+  | 'muse_5h'
+  | 'muse_7d'
   | '7d_sonnet'
   | '7d_opus'
   | '7d_fable'
@@ -2194,6 +2296,11 @@ export type SubscriptionQuotaWindow =
 export const XAI_QUOTA_WINDOWS = [
   'xai_weekly',
   'xai_monthly',
+] as const satisfies readonly SubscriptionQuotaWindow[];
+
+export const MUSE_QUOTA_WINDOWS = [
+  'muse_5h',
+  'muse_7d',
 ] as const satisfies readonly SubscriptionQuotaWindow[];
 
 export function isXaiQuotaWindow(
@@ -2217,6 +2324,8 @@ export const WINDOW_LABELS: Record<SubscriptionQuotaWindow, string> = {
   third_party_7d: 'Claude and GPT-OSS models · weekly limit',
   xai_weekly: 'Weekly limit',
   xai_monthly: 'Monthly limit',
+  muse_5h: 'Muse Code · 5-hour limit',
+  muse_7d: 'Muse Code · weekly limit',
   '7d_sonnet': '7d (Sonnet)',
   '7d_opus': '7d (Opus)',
   '7d_fable': '7d (Fable)',
@@ -2231,6 +2340,8 @@ const WINDOW_SHORT_LABELS: Partial<Record<SubscriptionQuotaWindow, string>> = {
   third_party_7d: 'Claude·OSS 7d',
   xai_weekly: '7d',
   xai_monthly: '1mo',
+  muse_5h: '5h',
+  muse_7d: '7d',
 };
 
 /**
@@ -2446,7 +2557,8 @@ export interface DraftCompleteResponse {
   suggested_name: string;
   subscription_metadata: SubscriptionMetadataInner | null;
   organization_metadata: OrganizationMetadataInner | null;
-  mode: OAuthTokenMode;
+  /** Null when the provider reports no token lifetime (Muse). */
+  mode: OAuthTokenMode | null;
   long_lived_fallback: boolean;
   fallback_reason: OAuthFallbackReason | null;
   granted_expires_in_secs: number | null;
@@ -2553,6 +2665,16 @@ export interface UpdateFederationIssuerInput {
   fallback_subject_claim?: string | null;
   audiences?: string[];
   enabled?: boolean;
+}
+
+/** Which issuers the Connect page starts with and leaves out. */
+export interface FederationConnectBody {
+  default_issuer_id: string | null;
+  hidden_issuer_ids: string[];
+}
+
+export interface FederationConnect extends FederationConnectBody {
+  revision: number;
 }
 
 export interface FederationMatchClaims {
@@ -2690,6 +2812,43 @@ export function deleteFederationIssuer(
   return deleteJson(`/admin/v1/federation/issuers/${encodeURIComponent(id)}`, {
     ifMatch: revision,
   });
+}
+
+export function getFederationConnect(options?: {
+  signal?: AbortSignal;
+}): Promise<FederationConnect> {
+  return getJson('/admin/v1/federation/connect', options);
+}
+
+export function updateFederationConnect(
+  revision: number,
+  body: FederationConnectBody,
+): Promise<FederationConnect> {
+  return putJson('/admin/v1/federation/connect', body, { ifMatch: revision });
+}
+
+export type ConnectIssuer = Pick<
+  FederationIssuer,
+  'id' | 'name' | 'issuer_url' | 'proxy_header' | 'audiences'
+>;
+export type ConnectRule = Pick<
+  FederationRule,
+  'id' | 'issuer_id' | 'name' | 'mapping_mode' | 'token_ttl_secs'
+>;
+
+/**
+ * What the Connect page needs, for every role. Holds only the providers and
+ * rules it may offer: none while federation is switched off in the config.
+ */
+export interface ConnectOffer {
+  public_proxy_url?: string | null;
+  proxy_keys_disabled: boolean;
+  has_principals: boolean;
+  /** The switch in the config file. */
+  federation_enabled: boolean;
+  default_issuer_id: string | null;
+  issuers: ConnectIssuer[];
+  rules: ConnectRule[];
 }
 
 export function listFederationRules(
