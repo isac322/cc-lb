@@ -78,11 +78,12 @@ async fn build_on(conn: &mut PgConnection, index: &BackgroundIndex) -> StorageRe
         return Ok(true);
     }
     // An operator's own build holds no lock of ours, but its unfinished index
-    // must not be dropped.
+    // must not be dropped. The view covers every database on the server, and a
+    // cloned one has the same table OID.
     let claimed: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_lock(hashtextextended(current_schema() || '.' || $1, 0)) \
          AND NOT EXISTS (SELECT FROM pg_stat_progress_create_index \
-                         WHERE relid = to_regclass($2))",
+                         WHERE datname = current_database() AND relid = to_regclass($2))",
     )
     .bind(name)
     .bind(table)

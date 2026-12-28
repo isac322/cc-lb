@@ -484,8 +484,7 @@ async fn responses_websocket_reports_the_usage_limit_codex_stops_on() {
 async fn unknown_reset_is_left_out_on_both_openai_transports() {
     let fixture = codex(2);
     fixture.exhaust(0, None);
-    // This reset passed, so the account may serve again at its next reading.
-    fixture.exhaust(1, Some(NOW - 1));
+    fixture.exhaust(1, None);
 
     let (status, headers, body) = fixture.post("/v1/responses").await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -501,6 +500,22 @@ async fn unknown_reset_is_left_out_on_both_openai_transports() {
     let frame = frame(&fixture.open_responses_turn().await);
     assert_eq!(frame["error"], http_error);
     assert!(frame.get("headers").is_none());
+}
+
+#[tokio::test]
+async fn account_serves_from_its_reset_without_a_new_reading() {
+    for (kind, provider, window, path) in KEPT_ALONE {
+        let fixture = fixture(kind, provider, window, 2);
+        fixture.exhaust(0, Some(NOW + HOUR));
+        fixture.exhaust(1, Some(NOW));
+
+        if provider == Provider::Openai {
+            assert_eq!(fixture.dispatched_turn().await, id(1), "{kind:?}");
+        }
+        let (_, _, body) = fixture.post(path).await;
+        assert_eq!(body["error"]["message"], "from the provider", "{kind:?}");
+        assert_eq!(fixture.dispatched(), ["sub-1.test"], "{kind:?}");
+    }
 }
 
 #[tokio::test]

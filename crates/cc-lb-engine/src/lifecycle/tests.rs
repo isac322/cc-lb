@@ -9380,7 +9380,7 @@ async fn responses_websocket_subscription_preference_provides_ordered_fallbacks_
         }
     }
 
-    const NOW_SECS: u64 = 1_700_000_000;
+    const NOW_SECS: u64 = 1_760_000_000;
     let quota_snapshot = |window: &str, utilization: f64, status: &str, reset: u64| {
         cc_lb_domain::SubscriptionQuotaCandidateSnapshot {
             window: window.to_owned(),
@@ -9580,7 +9580,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
         }
     }
 
-    const NOW_SECS: u64 = 1_700_000_000;
+    const NOW_SECS: u64 = 1_760_000_000;
     let quota_snapshot = |window: &str, utilization: f64, status: &str, reset: u64| {
         cc_lb_domain::SubscriptionQuotaCandidateSnapshot {
             window: window.to_owned(),

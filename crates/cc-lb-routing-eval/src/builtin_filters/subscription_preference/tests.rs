@@ -459,6 +459,84 @@ fn stale_rejected_resets_in_past_is_unknown() {
 }
 
 #[test]
+fn fresh_used_up_window_blocks_only_until_its_reset() {
+    for (kind, model, window) in [
+        (
+            UpstreamKind::AnthropicOauth,
+            MODEL_AGNOSTIC,
+            WINDOW_SEVEN_DAY,
+        ),
+        (UpstreamKind::OpenaiOauth, "gpt-5", WINDOW_SEVEN_DAY),
+        (
+            UpstreamKind::GeminiOauth,
+            "gemini-2.5-pro",
+            WINDOW_GEMINI_SEVEN_DAY,
+        ),
+        (UpstreamKind::XaiOauth, "grok-4.7", WINDOW_XAI_WEEKLY),
+        (
+            UpstreamKind::MuseOauth,
+            "muse-ember-1.1",
+            WINDOW_MUSE_WEEKLY,
+        ),
+    ] {
+        let blocked = |snapshot: SubscriptionQuotaCandidateSnapshot| {
+            let account = UpstreamCandidate {
+                kind,
+                ..oauth_at_t0("account", 1, vec![snapshot])
+            };
+            subscription_hard_blocked(model, &account, T0_MILLIS)
+        };
+        let rejected = || fresh(window).util(0.5).status("rejected");
+
+        assert!(blocked(rejected().build()), "{kind:?}: unknown reset");
+        assert!(
+            blocked(rejected().reset_at(T0_SECS + 1).build()),
+            "{kind:?}: reset ahead"
+        );
+        assert!(
+            !blocked(rejected().reset_at(T0_SECS).build()),
+            "{kind:?}: rejected, reset due"
+        );
+        assert!(
+            !blocked(
+                fresh(window)
+                    .util(1.0)
+                    .status("allowed")
+                    .reset_at(T0_SECS)
+                    .build()
+            ),
+            "{kind:?}: used up, reset due"
+        );
+        assert!(
+            blocked(
+                rejected()
+                    .disabled("disabled by provider")
+                    .reset_at(T0_SECS)
+                    .build()
+            ),
+            "{kind:?}: a reset does not enable a disabled account"
+        );
+    }
+}
+
+#[test]
+fn passed_reset_does_not_lift_another_used_up_window() {
+    let account = oauth_at_t0(
+        "account",
+        1,
+        vec![
+            rejected(WINDOW_FIVE_HOUR, Some(T0_SECS - 1)),
+            rejected(WINDOW_SEVEN_DAY, Some(T0_SECS + 1)),
+        ],
+    );
+    assert!(subscription_hard_blocked(
+        MODEL_AGNOSTIC,
+        &account,
+        T0_MILLIS
+    ));
+}
+
+#[test]
 fn stale_rejected_no_resets_at_is_hard_negative() {
     let dead = oauth_at_t0(
         "dead",
@@ -524,7 +602,6 @@ fn exhausted_pool_recovers_with_its_first_account_and_an_account_with_its_last_w
             None,
         ),
         ("no known reset", vec![unknown.clone(), unknown], None),
-        ("a due reset hides later ones", vec![three_days, due], None),
         (
             "a later window outlasts a due one",
             vec![five_hour_due.clone(), five_hour_due],
@@ -536,6 +613,17 @@ fn exhausted_pool_recovers_with_its_first_account_and_an_account_with_its_last_w
                 .unwrap_or_else(|| panic!("{label}: the pool is exhausted"));
         assert_eq!(pool.reset_after_secs, expected, "{label}");
     }
+
+    assert_eq!(
+        exhausted_subscription_pool(
+            &http::Method::POST,
+            MODEL_AGNOSTIC,
+            &[three_days, due],
+            T0_MILLIS
+        ),
+        None,
+        "an account whose reset passed serves again",
+    );
 }
 
 #[test]

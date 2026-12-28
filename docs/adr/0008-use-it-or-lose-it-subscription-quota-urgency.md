@@ -112,7 +112,7 @@ Remove the old base `capacity_multiplier` from quota urgency. Do not delete or r
 
 Keep existing eligibility and safety behavior:
 
-- Fresh `rejected`, fresh `disabled_reason`, and fresh finite `utilization >= 1.0` remain hard negatives.
+- Fresh `rejected`, fresh `disabled_reason`, and fresh finite `utilization >= 1.0` remain hard negatives. Later amended for [passed resets](#amendment-passed-resets).
 - Fresh `allowed_warning`, or fresh `allowed` with finite `utilization >= surpassed_threshold`, remains warning-positive.
 - Warning-positive candidates remain routable. Their ranking multiplier is `1.0` in `KnownBase` and `PartialBase`; a warning-positive candidate forced into `Overage` retains `OVERAGE_WARNING_MULTIPLIER = 0.20`.
 - Tier order remains `KnownBase > PartialBase > Overage > UnknownProbe`.
@@ -236,6 +236,10 @@ Implementation must include local regression tests for:
 - Add replay comparison tooling over historical SQLite request events if local regression tests are insufficient for future tuning.
 - Revisit overage urgency with a separate ADR if overage routing starts depending on the same use-it-or-lose-it semantics.
 - Consider admin UI charts over the new chosen-upstream trace columns after enough production data accumulates.
+
+## Amendment: passed resets
+
+A fresh reading that is `rejected` or at 100% blocks the account only until the window's reported reset. From then on the window is unknown until the next reading, as it already is for a stale reading, because the provider restores the allowance at the reset. A window without a reported reset keeps blocking, and so does `disabled_reason`.
 
 ## Amendment: xAI (`xai_oauth`) Option B quota routing
 
