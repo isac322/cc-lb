@@ -88,7 +88,7 @@ pub fn wide_corpus() -> Vec<CorpusCase> {
                 "model": "claude-sonnet-4-5-20250929",
                 "tools": [
                     {"name": "lookup", "input_schema": {"type": "object"}, "defer_loading": true},
-                    {"name": "search", "input_schema": {"type": "object"}}
+                    {"name": "search", "input_schema": {"type": "object"}, "defer_loading": false}
                 ],
                 "messages": [{"role": "user", "content": [{
                     "type": "tool_result",

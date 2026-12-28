@@ -6,6 +6,14 @@ pub fn prefix_oracle_bytes(model: &str, blocks: &[V3PromptCacheBlock]) -> Vec<u8
         .iter()
         .map(|block| {
             let mut entry = json!({"source": source_name(block.source), "value": block.value});
+            if block.source == V3PromptCacheBlockSource::Tools
+                && block.value["defer_loading"] == false
+            {
+                entry["value"]
+                    .as_object_mut()
+                    .expect("tool block is an object")
+                    .remove("defer_loading");
+            }
             if !block.expanded_tools.is_empty() {
                 entry["expanded_tools"] = json!(block.expanded_tools);
             }

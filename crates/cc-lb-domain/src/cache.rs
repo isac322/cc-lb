@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// the equivalent singleton text block (`[0]`), so a string and its one-block
 /// array form share prefix identity.
 /// Version 8 leaves deferred tools out of the `tools` prefix, numbers the
-/// remaining tools densely, and hashes a deferred definition at each message
+/// remaining tools densely, and hashes a deferred definition at the first message
 /// block that references it. `defer_loading: false` hashes as an omitted field.
 /// The version filter cold-starts older persisted observations.
 pub const HASH_SCHEMA_VERSION: u8 = 8;
