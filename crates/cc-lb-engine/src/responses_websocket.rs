@@ -12,21 +12,23 @@ use cc_lb_control::api_keys::limit_engine::{LimitEngine, Reservation};
 use cc_lb_lifecycle::{LifecycleEvent, UsageSnapshot, UsageSource};
 use cc_lb_storage_api::UpstreamAffinityKey;
 use http::{HeaderMap, StatusCode};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sonic_rs::JsonValueTrait as _;
 use tracing::Span;
 use url::Url;
 use uuid::Uuid;
 
 use crate::authn_rail::Authenticated;
+use crate::builtin_filters::subscription_preference::ExhaustedSubscriptionPool;
 use crate::completion_observer::{StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::record_stream_termination_metric;
+use crate::error_format::{exhausted_quota_error_fields, subscription_pool_exhausted_message};
 use crate::lifecycle::{
     AuthLimitSubject, Lifecycle, PromptCacheObservationContext, WebSocketTurnOwner,
 };
 use crate::provider_capability::{ProviderCapability, UsageShape};
 use crate::request_context::RequestContext;
-use cc_lb_domain::{CacheBreakpoint, Principal};
+use cc_lb_domain::{CacheBreakpoint, Principal, Provider};
 
 fn is_prewarm_body(body: &serde_json::Value) -> bool {
     body.get("generate") == Some(&serde_json::Value::Bool(false))
@@ -58,6 +60,8 @@ struct WebSocketErrorExtra {
     turn_id: Option<u64>,
     provider_headers: Box<[(String, String)]>,
     raw_provider_frames: Option<Box<[WebSocketWireFrame]>>,
+    /// Members that replace or extend those of the generated `error` object.
+    error_fields: Map<String, Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -96,6 +100,33 @@ impl WebSocketError {
             stream_id: None,
             extra: None,
         }
+    }
+
+    pub(crate) fn subscription_pool_exhausted(
+        provider: Provider,
+        pool: ExhaustedSubscriptionPool,
+        now_unix_secs: u64,
+    ) -> Self {
+        let reset_after_secs = pool.reset_after_secs;
+        let mut error = Self::new(
+            429,
+            error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER,
+            subscription_pool_exhausted_message(reset_after_secs),
+        );
+        error.extra = Some(Box::new(WebSocketErrorExtra {
+            provider_headers: reset_after_secs
+                .map(|secs| (http::header::RETRY_AFTER.to_string(), secs.to_string()))
+                .into_iter()
+                .collect(),
+            error_fields: exhausted_quota_error_fields(provider, reset_after_secs, now_unix_secs),
+            ..WebSocketErrorExtra::default()
+        }));
+        error
+    }
+
+    /// Whether every subscription that could serve the request ran out of quota.
+    pub fn is_subscription_pool_exhausted(&self) -> bool {
+        self.status == 429 && self.code == error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER
     }
 
     pub const fn with_origin(mut self, origin: WebSocketErrorOrigin) -> Self {
@@ -266,6 +297,11 @@ impl WebSocketError {
                 "param": self.param,
             },
         });
+        if let Some(extra) = self.extra.as_deref()
+            && let Some(error) = error["error"].as_object_mut()
+        {
+            error.extend(extra.error_fields.clone());
+        }
         if let Some(response_id) = self.response_id() {
             error["response_id"] = Value::String(response_id.to_owned());
         }

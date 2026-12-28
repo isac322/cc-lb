@@ -1,4 +1,6 @@
 mod common;
+#[path = "exhausted_subscription_pool.rs"]
+mod exhausted_subscription_pool;
 #[path = "gemini_live_limits.rs"]
 mod gemini_live_limits;
 #[path = "gemini_oauth_catalog.rs"]
