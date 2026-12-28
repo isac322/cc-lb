@@ -61,6 +61,8 @@
 //! - Its use-it-or-lose-it urgency contribution is zero unless the snapshot is
 //!   fresh, has finite utilization, and has a future `resets_at`; the
 //!   pressure-side reset gate enforces this independently of tier membership.
+//! - Fresh + used up (`rejected` or 100%) + past reset: unknown. The allowance
+//!   returns at the reset, before the next reading shows it.
 //! - Stale + `rejected` + future reset: hard negative (rejection still live).
 //! - Stale + `rejected` + past reset: unknown (rejection expired).
 
@@ -502,8 +504,7 @@ pub fn subscription_hard_blocked(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExhaustedSubscriptionPool {
     /// Seconds until the first account is known to have quota again. `None` when
-    /// no reset is known, or when one is due and only the next quota reading is
-    /// missing.
+    /// no reset is known.
     pub reset_after_secs: Option<u64>,
 }
 
@@ -538,8 +539,7 @@ pub fn exhausted_subscription_pool(
         reset_after_secs: resets
             .flatten()
             .min()
-            .and_then(|reset| reset.checked_sub(now_secs))
-            .filter(|secs| *secs > 0),
+            .and_then(|reset| reset.checked_sub(now_secs)),
     })
 }
 
@@ -972,6 +972,9 @@ fn classify_base_snapshot(
     let Some(snap) = snapshot else {
         return BaseSignal::Unknown;
     };
+    let reset_passed = snap
+        .resets_at_unix_secs
+        .is_some_and(|reset| reset <= now_secs);
     // A missed poll cannot restore the weekly or monthly allowance.
     if kind == UpstreamKind::XaiOauth
         && matches!(
@@ -984,10 +987,7 @@ fn classify_base_snapshot(
             .utilization
             .is_some_and(|util| util.is_finite() && util >= 1.0)
     {
-        return if snap
-            .resets_at_unix_secs
-            .is_some_and(|reset| reset <= now_secs)
-        {
+        return if reset_passed {
             BaseSignal::Unknown
         } else {
             BaseSignal::SoftDemoted
@@ -997,9 +997,7 @@ fn classify_base_snapshot(
     if kind == UpstreamKind::MuseOauth
         && snap.state == SubscriptionQuotaDataState::Fresh
         && snap.disabled_reason.is_none()
-        && snap
-            .resets_at_unix_secs
-            .is_some_and(|reset| reset <= now_secs)
+        && reset_passed
     {
         return BaseSignal::Unknown;
     }
@@ -1011,14 +1009,16 @@ fn classify_base_snapshot(
             if snap.disabled_reason.is_some() {
                 return BaseSignal::HardNegative;
             }
-            if snap.status.as_deref() == Some("rejected") {
-                return BaseSignal::HardNegative;
-            }
-            if let Some(util) = snap.utilization
-                && util.is_finite()
-                && util >= 1.0
+            if snap.status.as_deref() == Some("rejected")
+                || snap
+                    .utilization
+                    .is_some_and(|util| util.is_finite() && util >= 1.0)
             {
-                return BaseSignal::HardNegative;
+                return if reset_passed {
+                    BaseSignal::Unknown
+                } else {
+                    BaseSignal::HardNegative
+                };
             }
             let allowed_surpassed_threshold = match (snap.utilization, snap.surpassed_threshold) {
                 (Some(util), Some(threshold)) => {

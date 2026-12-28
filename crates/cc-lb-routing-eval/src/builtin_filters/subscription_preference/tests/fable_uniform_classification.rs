@@ -33,7 +33,7 @@ fn fable_observation_tier_uses_uniform_base_classification() {
                 .util(0.5)
                 .status("rejected")
                 .reset_at(T0_SECS),
-            Tier::Overage,
+            Tier::PartialBase,
         ),
         (
             fresh(WINDOW_SEVEN_DAY_FABLE).util(1.0).status("allowed"),
@@ -44,7 +44,7 @@ fn fable_observation_tier_uses_uniform_base_classification() {
                 .util(1.0)
                 .status("allowed")
                 .reset_at(T0_SECS),
-            Tier::Overage,
+            Tier::PartialBase,
         ),
         (
             fresh(WINDOW_SEVEN_DAY_FABLE)
