@@ -1669,8 +1669,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn configured_keep_alive_decides_when_a_dead_connection_closes() -> TestResult {
+        // The upstream answers for 12 seconds first. The last PING it answers
+        // depends on the interval alone, so swapped settings also fail.
         for (interval_secs, timeout_secs, closes_after) in
-            [(5, 40, Some(45)), (60, 2, Some(62)), (0, 20, None)]
+            [(5, 40, Some(43)), (60, 2, Some(50)), (0, 20, None)]
         {
             let config = cc_lb_config::TimeoutsConfig {
                 upstream_keepalive_interval_secs: interval_secs,
@@ -1679,6 +1681,7 @@ mod tests {
             };
             let (client, mut upstream) = H2Upstream::start(UpstreamKeepAlive::from(&config));
             complete_h2_request(&client, &mut upstream).await?;
+            tokio::time::sleep(Duration::from_secs(12)).await;
 
             upstream.go_dark.notify_one();
             let sent = Instant::now();
@@ -1733,10 +1736,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_http2_connection_is_reused_then_closes_without_another_request() -> TestResult {
+        let without_pings = UpstreamKeepAlive {
+            interval: None,
+            ..Default::default()
+        };
         // The pool sweeps every 90 seconds, so these gaps put the last use just
         // after one sweep and just before the next.
-        for gap_secs in [1, 89] {
-            let (client, mut upstream) = H2Upstream::start(UpstreamKeepAlive::default());
+        for (gap_secs, keep_alive) in [
+            (1, UpstreamKeepAlive::default()),
+            (89, UpstreamKeepAlive::default()),
+            (1, without_pings),
+        ] {
+            let (client, mut upstream) = H2Upstream::start(keep_alive);
             complete_h2_request(&client, &mut upstream).await?;
             tokio::time::sleep(Duration::from_secs(gap_secs)).await;
             complete_h2_request(&client, &mut upstream).await?;

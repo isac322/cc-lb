@@ -241,13 +241,13 @@ upstream_keepalive_timeout_secs = 20
 | `timeouts.upstream_keepalive_interval_secs` | `30` | `0..=3600` | Sends an HTTP/2 PING when an upstream connection has received nothing for this long. `0` sends none. |
 | `timeouts.upstream_keepalive_timeout_secs` | `20` | `1..=3600` | Closes the connection, and ends every response on it, when the PING gets no answer in this time. |
 
-cc-lb needs the PING to notice a connection that a NAT gateway, firewall, or network change dropped without a signal. The two settings apply to HTTP/2 requests to providers, not to HTTP/1.1 or WebSocket connections. Change them when your network needs it:
+cc-lb needs the PING to notice a connection that a NAT gateway, firewall, or network change dropped without a signal. The two settings apply to proxied HTTP/2 requests, not to HTTP/1.1 or WebSocket connections, or to background calls such as token refresh. Change them when your network needs it:
 
 - Set the interval to `0` if a gateway in `base_url` closes connections because of PINGs.
 - Shorten the interval if your network drops connections that are quiet for less than 30 seconds.
 - Raise the timeout if large uploads break off on a slow link, where the PING waits behind the upload.
 
-Keep the sum below 90 seconds, the time cc-lb keeps an unused connection for reuse. Above that, a new request can still join a dead connection.
+Until the PING fails, a new request can still join the dead connection. cc-lb stops reusing a connection 90 seconds after its last request, so keep the sum below that. A longer check comes too late to protect requests that follow a quiet period.
 
 ## Federated proxy authentication
 
