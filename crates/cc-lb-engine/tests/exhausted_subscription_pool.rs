@@ -11,13 +11,16 @@ use cc_lb_control::api_keys::principal_view::{DialectCache, PrincipalView, Route
 use cc_lb_control::{
     DynamicViewBuilder, DynamicViewHolder, RequestEventBus as _, SubscriptionQuotaCacheLike,
 };
-use cc_lb_domain::{Provider, SubscriptionQuotaCandidateSnapshot, TerminalStrategy};
+use cc_lb_domain::{
+    Principal, Provider, SubscriptionQuotaCandidateSnapshot, TerminalStrategy, UpstreamCandidate,
+};
 use cc_lb_engine::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
 use cc_lb_engine::realtime_websocket::{RealtimeWebSocketKind, RealtimeWebSocketTarget};
 use cc_lb_engine::responses_websocket::{ResponsesWebSocketGateway, WebSocketError};
 use cc_lb_engine::{
     Body, DispatchError, Lifecycle, LifecycleConfig, ProviderScope, UpstreamDispatch,
 };
+use cc_lb_routing::{FilterError, FilterOutput, FilterPlugin, RoutingContext};
 use cc_lb_storage_api::SubscriptionQuotaSample;
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
 use cc_lb_upstream::SignedRequest;
@@ -68,9 +71,43 @@ impl UpstreamDispatch for RateLimited {
     }
 }
 
+/// A router plugin that refuses the listed upstreams.
+#[derive(Default)]
+struct Refuse(Mutex<Vec<Uuid>>);
+
+impl FilterPlugin for Refuse {
+    fn filter(
+        &self,
+        _ctx: &RoutingContext,
+        _principal: &Principal,
+        candidates: &[UpstreamCandidate],
+    ) -> Result<FilterOutput, FilterError> {
+        let refused = self.0.lock();
+        Ok(FilterOutput {
+            kept_upstream_ids: candidates
+                .iter()
+                .map(|candidate| candidate.upstream_id)
+                .filter(|id| !refused.contains(id))
+                .collect(),
+            reason: "refuse".to_owned(),
+            per_candidate_reasons: Vec::new(),
+            subscription_preference: None,
+        })
+    }
+
+    fn plugin_id(&self) -> Uuid {
+        Uuid::nil()
+    }
+
+    fn plugin_name(&self) -> &str {
+        "refuse"
+    }
+}
+
 struct Fixture {
     lifecycle: Arc<Lifecycle>,
     quotas: Arc<Quotas>,
+    plugin: Arc<Refuse>,
     upstream: Arc<RateLimited>,
     bus: TestLifecycleBus,
     provider: Provider,
@@ -83,6 +120,7 @@ fn id(number: usize) -> Uuid {
 
 fn fixture(kind: UpstreamKind, provider: Provider, window: &'static str, count: usize) -> Fixture {
     let clock = Arc::new(TestClock::new_at_secs(NOW));
+    let plugin = Arc::new(Refuse::default());
     let principal_view = Arc::new(PrincipalView::for_tests(
         "principal-test",
         true,
@@ -92,9 +130,10 @@ fn fixture(kind: UpstreamKind, provider: Provider, window: &'static str, count: 
             "principal-test".to_owned(),
             (
                 Some(Arc::new(RouterPipelineCache {
-                    user_filters: vec![Arc::new(SubscriptionPreferenceFilter::with_clock(
-                        clock.clone(),
-                    ))],
+                    user_filters: vec![
+                        plugin.clone(),
+                        Arc::new(SubscriptionPreferenceFilter::with_clock(clock.clone())),
+                    ],
                     terminal: TerminalStrategy::FirstPick,
                     instantiation_error: None,
                     provider_filters: None,
@@ -138,6 +177,7 @@ fn fixture(kind: UpstreamKind, provider: Provider, window: &'static str, count: 
     Fixture {
         lifecycle: Arc::new(lifecycle),
         quotas,
+        plugin,
         upstream,
         bus,
         provider,
@@ -188,6 +228,40 @@ impl Fixture {
         let (status, headers, body) = collect_body(response).await;
         let body = serde_json::from_slice(&body).expect("error body is JSON");
         (status, headers, body)
+    }
+
+    /// Rate-limits an account for 30 seconds in every session.
+    async fn cool_down(&self, number: usize) {
+        self.gateway()
+            .await
+            .record_session_rate_limited_with_retry_after(id(number), Some(30));
+    }
+
+    async fn open_realtime(&self, kind: RealtimeWebSocketKind) -> WebSocketError {
+        let headers = client_headers();
+        let auth = self
+            .lifecycle
+            .authenticate(&headers)
+            .await
+            .expect("session authenticates");
+        let path = "/v1/realtime";
+        self.lifecycle
+            .prepare_realtime_websocket(
+                &auth,
+                self.lifecycle.begin_realtime_websocket(&auth, path),
+                kind,
+                &headers,
+                RealtimeWebSocketTarget {
+                    path,
+                    query: None,
+                    model: Some("voice"),
+                    codex_backend: false,
+                },
+                Bytes::new(),
+            )
+            .await
+            .err()
+            .expect("no subscription can serve the session")
     }
 
     async fn gateway(&self) -> ResponsesWebSocketGateway {
@@ -347,10 +421,7 @@ async fn cooling_peer_keeps_the_pool_from_counting_as_exhausted() {
     fixture.exhaust(0, Some(NOW + 2 * HOUR));
     fixture.exhaust(1, Some(NOW + 2 * HOUR));
     // The only account with quota left is rate-limited for a moment.
-    fixture
-        .gateway()
-        .await
-        .record_session_rate_limited_with_retry_after(id(2), Some(30));
+    fixture.cool_down(2).await;
 
     let error = fixture.open_responses_turn().await;
     assert_eq!(error.status, 503);
@@ -373,10 +444,7 @@ async fn cooling_exhausted_accounts_count_toward_the_earliest_reset() {
     // With none, one, and both of them set aside for a cooldown.
     for cooling in [None, Some(1), Some(0)] {
         if let Some(number) = cooling {
-            fixture
-                .gateway()
-                .await
-                .record_session_rate_limited_with_retry_after(id(number), Some(30));
+            fixture.cool_down(number).await;
         }
         let (status, headers, body) = fixture.post("/v1/responses").await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{cooling:?}: {body}");
@@ -384,6 +452,77 @@ async fn cooling_exhausted_accounts_count_toward_the_earliest_reset() {
         assert_eq!(body["error"]["type"], "rate_limit_error");
     }
     assert!(fixture.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn websocket_counts_an_exhausted_account_that_is_also_cooling_down() {
+    let fixture = codex(3);
+    for number in 0..3 {
+        fixture.exhaust(number, Some(NOW + (number as u64 + 1) * HOUR));
+    }
+    fixture.cool_down(0).await;
+
+    let frame = frame(&fixture.open_responses_turn().await);
+
+    assert_eq!(frame["status"], 429);
+    assert_eq!(frame["error"]["resets_in_seconds"], 3600);
+    assert_eq!(frame["headers"]["retry-after"], "3600");
+}
+
+#[tokio::test]
+async fn plugin_refusal_is_not_an_exhausted_quota() {
+    for (kind, provider, window) in [
+        (UpstreamKind::XaiOauth, Provider::Xai, "xai_weekly"),
+        (UpstreamKind::OpenaiOauth, Provider::Openai, "7d"),
+    ] {
+        // Three exhausted accounts, and one with quota that the plugin refuses.
+        let fixture = fixture(kind, provider, window, 4);
+        for number in 0..3 {
+            fixture.exhaust(number, Some(NOW + HOUR));
+        }
+        fixture.plugin.0.lock().push(id(3));
+        assert_eq!(fixture.post("/v1/responses").await.0, 503, "{kind:?}");
+        if provider == Provider::Openai {
+            assert_eq!(fixture.open_responses_turn().await.status, 503);
+        }
+
+        // The plugin would still refuse every account after its reset.
+        fixture.plugin.0.lock().extend((0..3).map(id));
+        assert_eq!(fixture.post("/v1/responses").await.0, 503, "{kind:?}");
+        if provider == Provider::Openai {
+            assert_eq!(fixture.open_responses_turn().await.status, 503);
+        }
+        assert!(fixture.dispatched().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn plugin_refusal_of_a_cooling_account_is_not_an_exhausted_quota() {
+    // Cooling accounts run through the filters one by one, in either order.
+    for exhausted in [0, 1] {
+        let fixture = fixture(UpstreamKind::XaiOauth, Provider::Xai, "xai_weekly", 2);
+        fixture.exhaust(exhausted, Some(NOW + HOUR));
+        fixture.plugin.0.lock().push(id(1 - exhausted));
+        fixture.cool_down(0).await;
+        assert_eq!(fixture.post("/v1/responses").await.0, 503, "{exhausted}");
+        fixture.cool_down(1).await;
+        assert_eq!(fixture.post("/v1/responses").await.0, 503, "{exhausted}");
+    }
+}
+
+#[tokio::test]
+async fn openai_realtime_reports_the_usage_limit() {
+    let fixture = codex(2);
+    fixture.exhaust(0, Some(NOW + 50 * HOUR));
+    fixture.exhaust(1, Some(NOW + 2 * HOUR));
+
+    let error = fixture.open_realtime(RealtimeWebSocketKind::Openai).await;
+
+    let frame = frame(&error);
+    assert_eq!(frame["status"], 429);
+    assert_eq!(frame["error"]["type"], "usage_limit_reached");
+    assert_eq!(frame["error"]["resets_at"], NOW + 2 * HOUR);
+    assert_eq!(frame["headers"], json!({"retry-after": "7200"}));
 }
 
 #[tokio::test]
@@ -425,31 +564,9 @@ async fn muse_reports_an_exhausted_pool_even_with_one_subscription() {
         assert_eq!(body.get("type").is_some(), path == "/v1/messages");
     }
 
-    let headers = client_headers();
-    let auth = fixture
-        .lifecycle
-        .authenticate(&headers)
-        .await
-        .expect("voice session authenticates");
-    let path = "/v1/realtime";
     let error = fixture
-        .lifecycle
-        .prepare_realtime_websocket(
-            &auth,
-            fixture.lifecycle.begin_realtime_websocket(&auth, path),
-            RealtimeWebSocketKind::MuseVoice,
-            &headers,
-            RealtimeWebSocketTarget {
-                path,
-                query: None,
-                model: Some("muse-voice"),
-                codex_backend: false,
-            },
-            Bytes::new(),
-        )
-        .await
-        .err()
-        .expect("no subscription can serve the voice session");
+        .open_realtime(RealtimeWebSocketKind::MuseVoice)
+        .await;
     assert_eq!(error.status, 429);
     assert_eq!(frame(&error)["headers"]["retry-after"], "7200");
     assert!(fixture.dispatched().is_empty());

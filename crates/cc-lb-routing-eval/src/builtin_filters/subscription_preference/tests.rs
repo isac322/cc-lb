@@ -529,7 +529,7 @@ fn exhausted_pool_recovers_with_its_first_account_and_an_account_with_its_last_w
     ] {
         let pool = exhausted_subscription_pool(MODEL_AGNOSTIC, &pool, T0_MILLIS)
             .unwrap_or_else(|| panic!("{label}: the pool is exhausted"));
-        assert_eq!(pool.reset_after_secs(T0_SECS), expected, "{label}");
+        assert_eq!(pool.reset_after_secs, expected, "{label}");
     }
 }
 

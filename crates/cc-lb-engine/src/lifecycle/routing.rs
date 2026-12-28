@@ -91,11 +91,22 @@ pub(super) struct FilterPipelineResult {
     pub(super) stages: Vec<StageDecision>,
     pub(super) internal_errors: Vec<InternalError>,
     pub(super) failure: Option<FilterPipelineFailure>,
-    /// Set when the subscription filter dropped every candidate for lack of quota.
-    pub(super) exhausted_pool: Option<ExhaustedSubscriptionPool>,
+    /// All candidates of the run, when the subscription filter alone left none.
+    pub(super) out_of_quota: Option<Vec<UpstreamCandidate>>,
 }
 
 impl FilterPipelineResult {
+    /// Adds an earlier run for the same request. Lack of quota explains the
+    /// outcome only when it explains both.
+    pub(super) fn join_out_of_quota(&mut self, earlier: Option<Vec<UpstreamCandidate>>) {
+        self.out_of_quota = earlier
+            .zip(self.out_of_quota.take())
+            .map(|(mut pool, candidates)| {
+                pool.extend(candidates);
+                pool
+            });
+    }
+
     pub(super) fn routing_trace(&self, terminal_decision: TerminalDecision) -> RoutingTrace {
         RoutingTrace {
             stages: self.stages.clone(),
@@ -133,11 +144,12 @@ pub(super) fn execute_filter_pipeline(
     candidates: Vec<UpstreamCandidate>,
 ) -> FilterPipelineResult {
     let routing_context = ctx.routing_context(now_unix_millis);
+    let input_len = candidates.len();
     let mut current = candidates;
     let mut stages = Vec::with_capacity(filters.len());
     let mut internal_errors = Vec::new();
     let mut failure: Option<FilterPipelineFailure> = None;
-    let mut exhausted_pool = None;
+    let mut out_of_quota = None;
 
     for filter in filters {
         let stage_name = filter.plugin_name().to_owned();
@@ -188,13 +200,10 @@ pub(super) fn execute_filter_pipeline(
                 });
                 if output.kept_upstream_ids.is_empty()
                     && !current.is_empty()
+                    && current.len() == input_len
                     && filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID
                 {
-                    exhausted_pool = exhausted_subscription_pool(
-                        ctx.canonical_model_id.as_str(),
-                        &current,
-                        now_unix_millis,
-                    );
+                    out_of_quota = Some(std::mem::take(&mut current));
                 }
                 current = keep_filter_candidates(&current, &output.kept_upstream_ids);
             }
@@ -256,7 +265,7 @@ pub(super) fn execute_filter_pipeline(
         stages,
         internal_errors,
         failure,
-        exhausted_pool,
+        out_of_quota,
     }
 }
 

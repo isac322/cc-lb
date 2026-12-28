@@ -185,8 +185,7 @@ use uuid::Uuid;
 use crate::attempt_rail::{AttemptIntent, Reserved, ResponseAccountingGuard, Scoped};
 use crate::body_io_timing::{BodyIoTiming, TimedBody, TimedResponseStream};
 use crate::builtin_filters::subscription_preference::{
-    ExhaustedSubscriptionPool, exhausted_subscription_pool, subscription_hard_blocked,
-    xai_subscription_depleted,
+    exhausted_subscription_pool, subscription_hard_blocked, xai_subscription_depleted,
 };
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::{
@@ -4026,7 +4025,7 @@ impl Lifecycle {
                     internal_errors: probe_errors,
                     failure: None,
                     stages: Vec::new(),
-                    exhausted_pool: None,
+                    out_of_quota: None,
                 });
             }
         }
@@ -4059,8 +4058,7 @@ impl Lifecycle {
                 });
             }
         }
-        // A peer that only cools down can serve before any quota resets.
-        let mut has_cooling_peer = false;
+        let mut set_aside = Vec::new();
         if precomputed_ws_result.is_none()
             && affinity.is_none()
             && target.is_none()
@@ -4096,13 +4094,7 @@ impl Lifecycle {
                     !is_prewarm,
                 );
                 candidates = partitioned.selected;
-                has_cooling_peer = partitioned.degraded.iter().any(|candidate| {
-                    !subscription_hard_blocked(
-                        ctx.canonical_model_id.as_str(),
-                        candidate,
-                        now_unix_millis,
-                    )
-                });
+                set_aside = partitioned.degraded;
             }
         }
         let unestablished_fallback_pool =
@@ -4365,14 +4357,20 @@ impl Lifecycle {
         }
         if result.candidates.is_empty() {
             if target.is_none()
-                && !has_cooling_peer
-                && let Some(pool) = result.exhausted_pool
+                && let Some(mut pool) = result.out_of_quota.take()
             {
-                return Err(WebSocketError::subscription_pool_exhausted(
-                    capability.provider(),
-                    pool,
-                    now_unix_secs,
-                ));
+                pool.append(&mut set_aside);
+                if let Some(pool) = exhausted_subscription_pool(
+                    ctx.canonical_model_id.as_str(),
+                    &pool,
+                    now_unix_millis,
+                ) {
+                    return Err(WebSocketError::subscription_pool_exhausted(
+                        capability.provider(),
+                        pool,
+                        now_unix_secs,
+                    ));
+                }
             }
             return Err(WebSocketError::new(
                 if target.is_some() { 409 } else { 503 },
@@ -6005,7 +6003,7 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
-        let mut exhausted_pool = None;
+        let mut exhausted_muse_pool = None;
         if request_kind.provider() == Provider::Muse {
             let subscription_owner = request_affinity.as_ref().is_some_and(|affinity| {
                 candidates.iter().any(|candidate| {
@@ -6035,7 +6033,7 @@ impl Lifecycle {
                 ));
             }
             if request_affinity.is_none() && ctx.method == Method::POST {
-                exhausted_pool = crate::muse::retain_quota_available(
+                exhausted_muse_pool = crate::muse::retain_quota_available(
                     &mut candidates,
                     &ctx.canonical_model_id,
                     now_unix_millis,
@@ -6405,7 +6403,7 @@ impl Lifecycle {
                         internal_errors: probe_errors,
                         failure: None,
                         stages: Vec::new(),
-                        exhausted_pool: None,
+                        out_of_quota: None,
                     };
                     return Ok(self.filter_pipeline_failure_response(
                         request_capability,
@@ -6426,7 +6424,7 @@ impl Lifecycle {
                     internal_errors: probe_errors,
                     failure: None,
                     stages: Vec::new(),
-                    exhausted_pool: None,
+                    out_of_quota: None,
                 });
             }
         }
@@ -6951,7 +6949,10 @@ impl Lifecycle {
                     model_cooldown_ms,
                 );
                 http_in_panic_mode = panic_part.panic_mode;
-                exhausted_pool = result.exhausted_pool;
+                let mut earlier = result.out_of_quota.take();
+                if let Some(pool) = &mut earlier {
+                    pool.extend(panic_part.degraded);
+                }
                 result = run_panic_filter_pipeline(
                     filters,
                     now_unix_millis,
@@ -6959,6 +6960,7 @@ impl Lifecycle {
                     &principal,
                     panic_part.selected,
                 );
+                result.join_out_of_quota(earlier);
             }
             if let Some(failure) = result.failure.take() {
                 return Ok(self.filter_pipeline_failure_response(
@@ -7205,19 +7207,23 @@ impl Lifecycle {
             route_span.record("otel.status_code", "ERROR");
             route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
             let routing_trace = Some(pipeline_result.routing_trace(terminal_decision.clone()));
-            if let Some(pool) =
-                ExhaustedSubscriptionPool::join(exhausted_pool, pipeline_result.exhausted_pool)
-            {
-                let reset_after_secs = pool.reset_after_secs(now_unix_secs);
+            let exhausted_pool = exhausted_muse_pool.or_else(|| {
+                exhausted_subscription_pool(
+                    ctx.canonical_model_id.as_str(),
+                    pipeline_result.out_of_quota.as_deref()?,
+                    now_unix_millis,
+                )
+            });
+            if let Some(pool) = exhausted_pool {
                 self.emit_routing_failure_event(
                     observer.as_ref(),
                     StatusCode::TOO_MANY_REQUESTS,
-                    &subscription_pool_exhausted_message(reset_after_secs),
+                    &subscription_pool_exhausted_message(pool.reset_after_secs),
                     routing_trace,
                 );
                 return Ok(subscription_pool_exhausted_response(
                     request_capability,
-                    reset_after_secs,
+                    pool,
                     now_unix_secs,
                 ));
             }
@@ -15642,10 +15648,9 @@ fn run_panic_filter_pipeline(
         if res.failure.is_none() && !res.candidates.is_empty() {
             return res;
         }
-        res.exhausted_pool = ExhaustedSubscriptionPool::join(
-            last_result.and_then(|last| last.exhausted_pool),
-            res.exhausted_pool,
-        );
+        if let Some(last) = last_result {
+            res.join_out_of_quota(last.out_of_quota);
+        }
         last_result = Some(res);
     }
     last_result.unwrap_or_else(|| {

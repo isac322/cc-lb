@@ -107,7 +107,7 @@ impl WebSocketError {
         pool: ExhaustedSubscriptionPool,
         now_unix_secs: u64,
     ) -> Self {
-        let reset_after_secs = pool.reset_after_secs(now_unix_secs);
+        let reset_after_secs = pool.reset_after_secs;
         let mut error = Self::new(
             429,
             error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER,
@@ -122,6 +122,11 @@ impl WebSocketError {
             ..WebSocketErrorExtra::default()
         }));
         error
+    }
+
+    /// Whether every subscription that could serve the request ran out of quota.
+    pub fn is_subscription_pool_exhausted(&self) -> bool {
+        self.status == 429 && self.code == error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER
     }
 
     pub const fn with_origin(mut self, origin: WebSocketErrorOrigin) -> Self {

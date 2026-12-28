@@ -428,7 +428,7 @@ impl Lifecycle {
                     "no upstream serves this Vertex project and location",
                 ));
             }
-            let mut exhausted_pool = None;
+            let mut exhausted_muse_pool = None;
             if matches!(
                 kind,
                 RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice
@@ -437,7 +437,7 @@ impl Lifecycle {
                     &mut candidates,
                     &sanitized_headers,
                 )?;
-                exhausted_pool = crate::muse::retain_quota_available(
+                exhausted_muse_pool = crate::muse::retain_quota_available(
                     &mut candidates,
                     &ctx.canonical_model_id,
                     unix_now_ms(&*self.clock),
@@ -494,7 +494,13 @@ impl Lifecycle {
             let first_id = terminal.upstream_id.ok_or_else(|| {
                 if pinned_upstream_id.is_some() {
                     owner_unavailable()
-                } else if let Some(pool) = exhausted_pool.or(filtered.exhausted_pool) {
+                } else if let Some(pool) = exhausted_muse_pool.or_else(|| {
+                    exhausted_subscription_pool(
+                        &ctx.canonical_model_id,
+                        filtered.out_of_quota.as_deref()?,
+                        now_unix_millis,
+                    )
+                }) {
                     WebSocketError::subscription_pool_exhausted(
                         kind.provider(),
                         pool,

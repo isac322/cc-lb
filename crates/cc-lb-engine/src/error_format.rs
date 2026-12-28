@@ -4,6 +4,7 @@ use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Response, StatusCode};
 use serde_json::{Map, Value, json};
 
+use crate::builtin_filters::subscription_preference::ExhaustedSubscriptionPool;
 use crate::provider_capability::ProviderCapability;
 pub fn anthropic_error_body(error_type: &str, message: &str) -> Bytes {
     cc_lb_providers::builtin_provider_registry()
@@ -239,19 +240,22 @@ pub(crate) fn exhausted_quota_error_fields(
 
 pub(crate) fn subscription_pool_exhausted_response(
     capability: ProviderCapability,
-    reset_after_secs: Option<u64>,
+    pool: ExhaustedSubscriptionPool,
     now_unix_secs: u64,
 ) -> Response<Body> {
-    let mut body = provider_error_body_with_retry_after(
+    let reset_after_secs = pool.reset_after_secs;
+    let mut body = provider_error_body(
         capability,
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limit_error",
         &subscription_pool_exhausted_message(reset_after_secs),
         None,
-        reset_after_secs,
     );
-    let fields =
+    let mut fields =
         exhausted_quota_error_fields(capability.provider(), reset_after_secs, now_unix_secs);
+    if let Some(secs) = reset_after_secs {
+        fields.insert("retry_after_seconds".to_owned(), json!(secs));
+    }
     if !fields.is_empty()
         && let Ok(mut value) = serde_json::from_slice::<Value>(&body)
         && let Some(error) = value["error"].as_object_mut()

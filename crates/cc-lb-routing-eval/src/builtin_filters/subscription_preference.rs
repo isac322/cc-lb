@@ -496,32 +496,10 @@ pub fn subscription_hard_blocked(
 /// Subscriptions that all ran out of quota.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExhaustedSubscriptionPool {
-    /// Earliest known reset that gives one account its quota back. In the past
-    /// when that reset is due and cc-lb still waits for the next quota reading.
-    resets_at_unix_secs: Option<u64>,
-}
-
-impl ExhaustedSubscriptionPool {
-    /// Seconds until the pool can serve again, or `None` when that is not known.
-    pub fn reset_after_secs(self, now_unix_secs: u64) -> Option<u64> {
-        self.resets_at_unix_secs?
-            .checked_sub(now_unix_secs)
-            .filter(|secs| *secs > 0)
-    }
-
-    /// Joins the results for two parts of one pool.
-    pub fn join(left: Option<Self>, right: Option<Self>) -> Option<Self> {
-        let (Some(a), Some(b)) = (left, right) else {
-            return left.or(right);
-        };
-        Some(Self {
-            resets_at_unix_secs: a
-                .resets_at_unix_secs
-                .into_iter()
-                .chain(b.resets_at_unix_secs)
-                .min(),
-        })
-    }
+    /// Seconds until the first account is known to have quota again. `None` when
+    /// no reset is known, or when one is due and only the next quota reading is
+    /// missing.
+    pub reset_after_secs: Option<u64>,
 }
 
 /// Reports whether quota is what keeps `candidates` from serving: every one is
@@ -539,19 +517,27 @@ pub fn exhausted_subscription_pool(
         return None;
     }
     let now_secs = now_unix_millis / 1_000;
-    candidates.iter().fold(None, |pool, candidate| {
-        ExhaustedSubscriptionPool::join(
-            pool,
-            exhausted_candidate(canonical_model, candidate, now_secs),
-        )
+    let mut resets = candidates
+        .iter()
+        .filter_map(|candidate| quota_reset_unix_secs(canonical_model, candidate, now_secs))
+        .peekable();
+    resets.peek()?;
+    Some(ExhaustedSubscriptionPool {
+        reset_after_secs: resets
+            .flatten()
+            .min()
+            .and_then(|reset| reset.checked_sub(now_secs))
+            .filter(|secs| *secs > 0),
     })
 }
 
-fn exhausted_candidate(
+/// When a hard-blocked account has quota again: `Some(None)` if that is unknown,
+/// `None` if the account is disabled.
+fn quota_reset_unix_secs(
     canonical_model: &str,
     candidate: &UpstreamCandidate,
     now_secs: u64,
-) -> Option<ExhaustedSubscriptionPool> {
+) -> Option<Option<u64>> {
     let config = FilterConfig::default();
     let mut blocking = subscription_base_windows(candidate.kind, canonical_model)
         .iter()
@@ -562,19 +548,17 @@ fn exhausted_candidate(
         })
         .peekable();
     // Without a blocking window the overage state blocks, which has no reset.
-    let mut resets_at_unix_secs = blocking.peek().and(Some(0));
+    let mut reset = blocking.peek().and(Some(0));
     for snapshot in blocking {
         if snapshot.disabled_reason.is_some() {
             return None;
         }
         // The account serves again only after its last blocking window resets.
-        resets_at_unix_secs = resets_at_unix_secs
+        reset = reset
             .zip(snapshot.resets_at_unix_secs)
             .map(|(latest, reset)| latest.max(reset));
     }
-    Some(ExhaustedSubscriptionPool {
-        resets_at_unix_secs,
-    })
+    Some(reset)
 }
 
 /// A full xAI meter lowers routing priority but the provider decides whether

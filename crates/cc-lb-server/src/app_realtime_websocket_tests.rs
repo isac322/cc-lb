@@ -718,6 +718,108 @@ async fn gemini_live_rejects_without_eligible_api_key_upstream_before_upgrade() 
     }
 }
 
+/// A cache in which every subscription used up its weekly quota.
+#[derive(Debug)]
+struct ExhaustedQuota {
+    resets_at_unix_secs: u64,
+}
+
+impl cc_lb_control::SubscriptionQuotaCacheLike for ExhaustedQuota {
+    fn upsert_observation(&self, _: &cc_lb_storage_api::SubscriptionQuotaSample) {}
+
+    fn snapshot_for_upstream(
+        &self,
+        _: Uuid,
+        _: u64,
+        max_staleness_secs: u64,
+    ) -> Vec<cc_lb_domain::SubscriptionQuotaCandidateSnapshot> {
+        let snapshot = serde_json::json!({
+            "window": "7d",
+            "state": "fresh",
+            "status": "rejected",
+            "resets_at_unix_secs": self.resets_at_unix_secs,
+            "max_staleness_secs": max_staleness_secs,
+        });
+        vec![serde_json::from_value(snapshot).expect("snapshot parses")]
+    }
+}
+
+#[tokio::test]
+async fn realtime_upgrade_refused_for_quota_tells_http_clients_not_to_retry() {
+    use cc_lb_engine::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
+
+    let state = native_websocket_observed_state(
+        "127.0.0.1:1".parse().unwrap(),
+        false,
+        Arc::new(cc_lb_control::InMemoryBus::new()),
+        None,
+    )
+    .await;
+    let resets_at_unix_secs = cc_lb_clock::unix_secs(state.clock.now()) + 86_400;
+    let principal_view = Arc::new(PrincipalView::for_tests(
+        TEST_PRINCIPAL,
+        true,
+        vec!["*".to_owned()],
+        Vec::new(),
+        HashMap::from([(
+            TEST_PRINCIPAL.to_owned(),
+            (
+                Some(Arc::new(RouterPipelineCache {
+                    user_filters: vec![Arc::new(SubscriptionPreferenceFilter::with_clock(
+                        state.clock.clone(),
+                    ))],
+                    terminal: TerminalStrategy::FirstPick,
+                    instantiation_error: None,
+                    provider_filters: None,
+                })),
+                DialectCache::Inherit,
+            ),
+        )]),
+    ));
+    let base_url = Url::parse("http://127.0.0.1:1/").unwrap();
+    let kind = UpstreamKind::OpenaiOauth;
+    let subscriptions = [1, 2].map(|id| UpstreamRecord {
+        kind,
+        credential_mode: kind.default_credential_mode(),
+        ..websocket_upstream(id, &format!("sub-{id}"), base_url.clone())
+    });
+    let view = state.dynamic_view.load();
+    state.dynamic_view.store(
+        cc_lb_control::DynamicViewBuilder::from_view(&view)
+            .principal_view(principal_view)
+            .subscription_quota_cache(Arc::new(ExhaustedQuota {
+                resets_at_unix_secs,
+            }))
+            .upstream_records(subscriptions.into())
+            .build(),
+    );
+    let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_async(realtime_request(proxy, native_websocket_path(false))),
+    )
+    .await
+    .expect("local routing rejection arrives")
+    .expect_err("an exhausted pool must not upgrade");
+
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        panic!("HTTP routing rejection expected, got {error:?}")
+    };
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let body: serde_json::Value =
+        serde_json::from_slice(response.body().as_ref().expect("error body")).unwrap();
+    assert_eq!(body["error"]["type"], "usage_limit_reached");
+    assert_eq!(body["error"]["resets_at"], resets_at_unix_secs);
+    assert_eq!(
+        body["headers"]["retry-after"],
+        response.headers()["retry-after"].to_str().unwrap()
+    );
+    assert!(body["headers"].get("x-should-retry").is_none());
+    task.abort();
+}
+
 #[tokio::test]
 async fn realtime_and_live_pin_relay_binary_and_propagate_provider_close() {
     for gemini in [false, true] {

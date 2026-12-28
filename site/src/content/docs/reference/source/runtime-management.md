@@ -22,7 +22,7 @@ When every subscription that could serve a request has used up its quota and no 
 
 `Retry-After`, `error.retry_after_seconds`, and `(reset after 16h 48m)` in the message give the earliest known time at which one of the subscriptions has quota again. They are left out when no reset time is known, or when a reset has just passed and cc-lb waits for the next usage reading. A subscription whose reset time is unknown can recover earlier. HTTP responses carry `x-should-retry: false`, unlike a temporary key limit, because SDKs wait for the whole `Retry-After` before they retry.
 
-A single exhausted Anthropic, OpenAI, or Gemini subscription still receives the request, and the provider's own answer reaches the client. If another subscription has quota left but is cooling down after an error, HTTP requests try it and a Responses WebSocket turn gets `503`. A pool that is empty for any other reason, such as an inactive subscription, also gets `503`.
+A single exhausted Anthropic, OpenAI, or Gemini subscription still receives the request, and the provider's own answer reaches the client. If another subscription has quota left but is cooling down after an error, HTTP requests try it and a Responses WebSocket turn gets `503`. A pool that is empty for any other reason also gets `503`, for example when a subscription is inactive or a router plugin refuses one that has quota left.
 
 ## Architecture
 

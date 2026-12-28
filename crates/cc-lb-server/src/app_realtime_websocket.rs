@@ -339,6 +339,11 @@ fn websocket_http_error(error: &WebSocketError) -> Response<Body> {
     let mut response = Response::new(Body::from(error.to_bytes()));
     *response.status_mut() = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
     error.copy_provider_headers(response.headers_mut());
+    if error.is_subscription_pool_exhausted() {
+        response
+            .headers_mut()
+            .insert("x-should-retry", HeaderValue::from_static("false"));
+    }
     response
         .headers_mut()
         .insert("content-type", HeaderValue::from_static("application/json"));
