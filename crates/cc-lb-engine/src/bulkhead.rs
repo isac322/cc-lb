@@ -1508,7 +1508,7 @@ mod tests {
     struct H2Upstream {
         requests: tokio::sync::mpsc::UnboundedReceiver<h2::server::SendResponse<Bytes>>,
         opened: Arc<AtomicUsize>,
-        closed: Arc<AtomicUsize>,
+        closed: Arc<tokio::sync::Notify>,
         /// Makes the current connection stop reading and writing without closing,
         /// like a path that drops every packet.
         go_dark: Arc<tokio::sync::Notify>,
@@ -1549,7 +1549,7 @@ mod tests {
                             }
                         }
                     }
-                    closed.fetch_add(1, Ordering::Relaxed);
+                    closed.notify_one();
                 });
                 std::future::ready(Ok::<_, std::io::Error>(H2Io(TokioIo::new(client_io))))
             });
@@ -1584,6 +1584,9 @@ mod tests {
     }
 
     const H2_TEST_DEADLINE: Duration = Duration::from_secs(600);
+    /// A dead connection closes 50 seconds after its last frame. The extra second
+    /// absorbs timer rounding.
+    const H2_DEAD_WITHIN: Duration = Duration::from_secs(51);
 
     #[tokio::test(start_paused = true)]
     async fn dead_idle_http2_connection_is_replaced_before_the_pool_expires_it() -> TestResult {
@@ -1591,7 +1594,7 @@ mod tests {
         complete_h2_request(&client, &mut upstream).await?;
 
         upstream.go_dark.notify_one();
-        tokio::time::sleep(DEFAULT_POOL_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::time::sleep(H2_DEAD_WITHIN).await;
 
         tokio::time::timeout(
             H2_TEST_DEADLINE,
@@ -1609,9 +1612,15 @@ mod tests {
         complete_h2_request(&client, &mut upstream).await?;
 
         upstream.go_dark.notify_one();
+        let sent = Instant::now();
         let error = tokio::time::timeout(H2_TEST_DEADLINE, dispatch_h2(&client))
             .await?
             .expect_err("nothing answers on the dead connection");
+        let waited = sent.elapsed();
+        assert!(
+            (Duration::from_secs(50)..=H2_DEAD_WITHIN).contains(&waited),
+            "{waited:?}"
+        );
 
         // `Connect` would let the lifecycle resend a request the upstream may
         // already have accepted.
@@ -1647,18 +1656,33 @@ mod tests {
         assert_eq!(frame.into_data().ok(), Some(Bytes::from_static(b"late")));
 
         upstream.go_dark.notify_one();
+        let went_dark = Instant::now();
         let ended = tokio::time::timeout(H2_TEST_DEADLINE, body.frame()).await?;
         assert!(matches!(ended, Some(Err(_))), "{ended:?}");
+        let waited = went_dark.elapsed();
+        assert!(waited <= H2_DEAD_WITHIN, "{waited:?}");
         Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_http2_connection_closes_without_another_request() -> TestResult {
-        let (client, mut upstream) = H2Upstream::start();
-        complete_h2_request(&client, &mut upstream).await?;
+    async fn idle_http2_connection_is_reused_then_closes_without_another_request() -> TestResult {
+        // The pool sweeps every 90 seconds, so these gaps put the last use just
+        // after one sweep and just before the next.
+        for gap_secs in [1, 89] {
+            let (client, mut upstream) = H2Upstream::start();
+            complete_h2_request(&client, &mut upstream).await?;
+            tokio::time::sleep(Duration::from_secs(gap_secs)).await;
+            complete_h2_request(&client, &mut upstream).await?;
+            assert_eq!(upstream.opened.load(Ordering::Relaxed), 1);
 
-        tokio::time::sleep(3 * DEFAULT_POOL_IDLE_TIMEOUT).await;
-        assert_eq!(upstream.closed.load(Ordering::Relaxed), 1);
+            let last_used = Instant::now();
+            tokio::time::timeout(H2_TEST_DEADLINE, upstream.closed.notified()).await?;
+            let idle = last_used.elapsed();
+            assert!(
+                (Duration::from_secs(90)..=Duration::from_secs(180)).contains(&idle),
+                "gap={gap_secs}s idle={idle:?}"
+            );
+        }
         Ok(())
     }
 }
