@@ -311,13 +311,15 @@ boundary.
 
 ## Renewal usage accounting
 
-Successful renewals use the same cache-creation TTL split as regular Anthropic
-usage accounting. When either nested
+Successful renewals use the same cache-creation TTL split as non-streamed
+Anthropic responses. When either nested
 `usage.cache_creation.ephemeral_5m_input_tokens` or
 `ephemeral_1h_input_tokens` is positive, those counters determine the total
 and both TTL buckets, even if the flat total disagrees. A positive flat total
 with an absent, empty, or all-zero nested breakdown falls back to the 5-minute
-bucket; it does not imply a 1-hour write.
+bucket; it does not imply a 1-hour write. In a streamed response, a later flat
+total keeps the 1-hour tokens that `message_start` reported, and only the rest
+goes to the 5-minute bucket.
 
 Request events and keep-alive turns retain that split for local cost accounting.
 The change applies to future renewals and does not rewrite historical rows.
