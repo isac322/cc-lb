@@ -1654,6 +1654,7 @@ dependencies = [
  "cc-lb-clock",
  "cc-lb-domain",
  "cc-lb-oauth-protocol",
+ "cc-lb-signers",
  "cc-lb-storage-api",
  "cc-lb-upstream",
  "cc-lb-workspace-hack",

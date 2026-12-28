@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use cc_lb_aead::{AeadService, OAuthTokenBundle};
 use cc_lb_clock::{Clock, ClockHandle, unix_secs};
 use cc_lb_domain::Upstream;
+use cc_lb_signers::strip_provider_credential_headers;
 use cc_lb_storage_api::{StorageError, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore};
 use cc_lb_upstream::{
     ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError,
@@ -749,8 +750,7 @@ impl Signer for PersistedAnthropicOAuthSigner {
         self.maybe_trigger_soft_refresh(now);
         let header_value = bearer_header_value(self.access_token.expose_secret())?;
         let headers = shaped.headers_mut();
-        headers.remove("x-api-key");
-        headers.remove("x-openai-actor-authorization");
+        strip_provider_credential_headers(headers);
         // Cloudflare edge rejects Anthropic requests carrying an inbound `request-id` header.
         headers.remove("request-id");
         // A workspace only scopes API keys; an OAuth request never carries one.
@@ -2086,6 +2086,35 @@ mod tests {
 
         let updated = store.get_by_id(record.id).await.unwrap().unwrap();
         assert_eq!(updated.last_apply_error.as_deref(), Some("status_401"));
+    }
+
+    /// The stored bearer is the only credential sent upstream: every header a
+    /// client can carry a gateway key in is dropped, other metadata is not.
+    #[tokio::test]
+    async fn sign_strips_every_downstream_credential_header() {
+        let signer = persisted_signer().await;
+        let mut shaped = shaped_request();
+        let headers = shaped.headers_mut();
+        for name in ["authorization", "x-api-key", "x-goog-api-key", "api-key"] {
+            headers.append(name, HeaderValue::from_static("downstream-credential"));
+            headers.append(name, HeaderValue::from_static("downstream-credential-2"));
+        }
+        headers.insert("x-custom-trace", HeaderValue::from_static("keep-me"));
+
+        let signed = sign_request(signer.as_ref(), shaped).await.unwrap();
+
+        for name in ["x-api-key", "x-goog-api-key", "api-key"] {
+            assert!(!signed.headers().contains_key(name), "{name} was forwarded");
+        }
+        assert_eq!(
+            signed
+                .headers()
+                .get_all(AUTHORIZATION)
+                .iter()
+                .collect::<Vec<_>>(),
+            ["Bearer access-token"]
+        );
+        assert_eq!(signed.headers()["x-custom-trace"], "keep-me");
     }
 
     #[tokio::test]
