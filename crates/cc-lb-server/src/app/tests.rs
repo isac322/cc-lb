@@ -7048,6 +7048,52 @@ async fn dispatcher_uses_distinct_connection_pools_for_same_host_upstreams() {
 }
 
 #[tokio::test]
+async fn evicted_upstream_finishes_its_open_response_then_closes_its_connection() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let addr = listener.local_addr().expect("server addr");
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("client connects");
+        let mut request = Vec::new();
+        while !request.ends_with(b"{}") {
+            assert_ne!(stream.read_buf(&mut request).await.expect("request"), 0);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfirst")
+            .await
+            .expect("response starts");
+        finish_rx.await.expect("test finishes the response");
+        stream.write_all(b"-last").await.expect("response ends");
+        stream.read_buf(&mut request).await.expect("client closes")
+    });
+
+    let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+    let parts = dispatcher(&Config::default(), clock);
+    let url = Url::parse(&format!("http://{addr}/v1/messages")).expect("url parses");
+    let upstream = websocket_upstream(1, "pool-evicted", url.clone());
+    let response = parts
+        .dispatcher
+        .dispatch(signed_request_for_upstream(&upstream, url).await)
+        .await
+        .expect("dispatch succeeds");
+
+    assert!(parts.http_bulkheads.evict(&upstream.id.to_string()));
+    finish_tx.send(()).expect("server is waiting");
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .expect("the open response survives eviction");
+    assert_eq!(body, "first-last");
+
+    let read_after_response = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("the evicted upstream's connection closes")
+        .expect("server finishes");
+    assert_eq!(read_after_response, 0);
+}
+
+#[tokio::test]
 async fn responses_websocket_stalled_connect_on_one_lane_does_not_block_other_lane() {
     let fast_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fast");
     let fast_addr = fast_listener.local_addr().expect("fast addr");

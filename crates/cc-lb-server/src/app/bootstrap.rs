@@ -23,9 +23,9 @@ use cc_lb_control::{
 };
 use cc_lb_engine::{
     BreakerRuntimeConfig, BulkheadDispatch, BulkheadRegistry, BulkheadRuntimeConfig,
-    DrainController, Lifecycle, LifecycleConfig, MetricDnsResolver, SharedHttpsConnector,
-    SubscriptionQuotaSink, UpstreamDispatch, cache_keepalive::AnthropicKeepaliveDispatcher,
-    dns_cache::DnsResolverConfig,
+    DrainController, Lifecycle, LifecycleConfig, MetricDnsResolver, SubscriptionQuotaSink,
+    UpstreamDispatch, cache_keepalive::AnthropicKeepaliveDispatcher, dns_cache::DnsResolverConfig,
+    make_dispatcher_factory,
 };
 use cc_lb_event_pipeline::{
     SubscriptionQuotaWriterConfig, UpstreamRateLimitSink, start_subscription_quota_writer,
@@ -2383,14 +2383,13 @@ pub(super) fn dispatcher(config: &Config, _clock: ClockHandle) -> DispatcherPart
     });
     let http_bulkheads = Arc::new(BulkheadRegistry::new());
     let websocket_bulkheads = Arc::new(BulkheadRegistry::new());
-    let https_connector =
-        SharedHttpsConnector::new(dns_resolver.clone(), Some(upstream_connect_timeout));
-    let factory_dns_resolver = dns_resolver.clone();
+    let make_http_dispatcher =
+        make_dispatcher_factory(dns_resolver.clone(), Some(upstream_connect_timeout));
+    let websocket_dns_resolver = dns_resolver.clone();
     let dispatcher_factory = Arc::new(move |max_idle_per_host| {
-        let base = https_connector.build_dispatcher(max_idle_per_host);
         Arc::new(input_tokens_ws::InputTokensWebsocketDispatch::new(
-            base,
-            factory_dns_resolver.clone(),
+            make_http_dispatcher(max_idle_per_host),
+            websocket_dns_resolver.clone(),
             upstream_connect_timeout,
         )) as Arc<dyn UpstreamDispatch>
     });
