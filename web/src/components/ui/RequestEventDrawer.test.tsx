@@ -228,6 +228,19 @@ describe('RequestEventInspector', () => {
       );
     });
 
+    it('tells subscriptions without quota from a filter that allows none', () => {
+      renderDetail(
+        finalEvent({
+          principal_id: 'principal-7',
+          status: 429,
+          error_code: 'route_no_upstream_after_filter',
+        }),
+      );
+      expect(title()).toBe('All subscriptions used up429');
+      expect(panel().textContent).toMatch(/Wait for a limit to reset/);
+      expect(panel().textContent).not.toMatch(/Loosen the filter chain/);
+    });
+
     it.each([
       [403, 'model_not_allowed', 'Model not allowed', /allowed models/],
       [403, 'limit_rejected', 'Refused by cc-lb', /allowed models and enabled/],
