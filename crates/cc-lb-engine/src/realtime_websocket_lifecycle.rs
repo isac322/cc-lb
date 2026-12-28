@@ -1,9 +1,17 @@
+use super::limits::classify_limit_rejection;
 use super::*;
+use crate::live_budget::{LimitEnd, LiveBudgetPlan, LiveLimitSummary, TurnCoverage};
+use crate::provider_input_estimate::{
+    audio_tokens_per_second, estimate_gemini_increment, gemini_search_requested,
+};
 use crate::realtime_websocket::{
-    RealtimeWebSocketKind, RealtimeWebSocketObservation, RealtimeWebSocketSession,
-    RealtimeWebSocketTarget, gemini_model_from_setup, parse_gemini_setup,
+    LiveIngress, RealtimeWebSocketKind, RealtimeWebSocketObservation, RealtimeWebSocketSession,
+    RealtimeWebSocketTarget, either_case, gemini_issued_handle, gemini_model_from_setup,
+    gemini_resumption_from_setup, parse_gemini_setup,
 };
 use crate::responses_websocket::WebSocketErrorOrigin;
+use crate::upstream_affinity::live_handle_affinity_key;
+use cc_lb_vertex_rewrite::live_model_ref;
 
 impl Lifecycle {
     pub fn begin_realtime_websocket(
@@ -11,7 +19,8 @@ impl Lifecycle {
         auth: &crate::Authenticated,
         path: &str,
     ) -> RealtimeWebSocketObservation {
-        let (observer, request_id) = self.websocket_observer(path);
+        let (observer, request_id) =
+            self.websocket_observer_started_at(path, auth.request_started(Instant::now()));
         if let Some(observer) = observer.as_ref() {
             observer.mark_authn_reached();
             observer.set_protocol(cc_lb_request_log::RequestProtocol::Websocket);
@@ -27,7 +36,31 @@ impl Lifecycle {
             observer,
             completion_observer: Arc::clone(&self.completion_observer),
             request_id,
+            authenticated_at: Instant::now(),
+            setup_frame_wait_ms: None,
         }
+    }
+
+    /// Rejects a Muse upgrade that no upstream could serve. The handshake frame
+    /// names the model, so model and routing filters still run after it.
+    pub fn muse_websocket_upgrade_rejection(
+        &self,
+        auth: &crate::Authenticated,
+        headers: &HeaderMap,
+    ) -> Option<WebSocketError> {
+        let view = self.dynamic_view.load();
+        let mut candidates = build_candidates(
+            &view,
+            auth.principal_id(),
+            RequestKind::MuseTranscribe,
+            &[],
+            &HashMap::new(),
+            &*self.clock,
+        );
+        if candidates.is_empty() {
+            return Some(crate::muse_websocket::no_eligible_upstream());
+        }
+        crate::muse_websocket::retain_permitted_candidates(&mut candidates, headers).err()
     }
 
     /// Route, reserve and sign exactly one provider API-key connection.
@@ -47,22 +80,27 @@ impl Lifecycle {
             model,
             codex_backend,
         } = target;
-        let (gemini_model, (thinking_budget_tokens, thinking_level)) = if let Some(gemini_setup) =
-            matches!(kind, RealtimeWebSocketKind::Gemini)
-                .then(|| parse_gemini_setup(auth, &setup))
-                .flatten()
-        {
-            (
-                gemini_model_from_setup(&gemini_setup).map(str::to_owned),
-                if observation.observer.is_some() {
-                    gemini_live_thinking_metadata(&gemini_setup)
-                } else {
-                    (None, None)
-                },
-            )
-        } else {
-            (None, (None, None))
-        };
+        let gemini_setup = matches!(kind, RealtimeWebSocketKind::Gemini)
+            .then(|| parse_gemini_setup(auth, &setup))
+            .flatten();
+        let ingress = LiveIngress::from_path(path).unwrap_or(LiveIngress::Developer);
+        let live_model = live_setup_model(ingress, gemini_setup.as_ref());
+        let (gemini_model, (thinking_budget_tokens, thinking_level)) =
+            if let Some(gemini_setup) = gemini_setup.as_ref() {
+                (
+                    match &live_model {
+                        Ok(live_model) => live_model.as_ref().map(|live| live.model.clone()),
+                        Err(_) => gemini_model_from_setup(gemini_setup).map(str::to_owned),
+                    },
+                    if observation.observer.is_some() {
+                        gemini_live_thinking_metadata(gemini_setup)
+                    } else {
+                        (None, None)
+                    },
+                )
+            } else {
+                (None, (None, None))
+            };
         let model = gemini_model.as_deref().or(model);
         let call_id = path
             .strip_prefix("/v1/live/")
@@ -81,10 +119,21 @@ impl Lifecycle {
             url::form_urlencoded::parse(query.as_bytes())
                 .any(|(key, value)| key == "intent" && !value.trim().is_empty())
         });
+        // OpenAI rejects a `model` here; the client names it in `session.update`.
+        let public_transcription = matches!(kind, RealtimeWebSocketKind::Openai)
+            && !codex_backend
+            && path == "/v1/realtime"
+            && query.is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .filter(|(key, _)| key == "intent")
+                    .map(|(_, value)| value)
+                    .eq(["transcription"])
+            });
         let RealtimeWebSocketObservation {
             observer,
             completion_observer,
             request_id,
+            ..
         } = observation;
         let mut sanitized_headers = headers.clone();
         strip_hop_by_hop(&mut sanitized_headers);
@@ -96,8 +145,13 @@ impl Lifecycle {
         let identity = request_identity_metadata(
             &sanitized_headers,
             None,
-            matches!(kind, RealtimeWebSocketKind::Gemini)
-                .then_some(ProviderCapability::GeminiGenerateContent),
+            match kind {
+                RealtimeWebSocketKind::Openai => None,
+                RealtimeWebSocketKind::Gemini => Some(ProviderCapability::GeminiGenerateContent),
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                    Some(ProviderCapability::MuseTranscribe)
+                }
+            },
         );
         let thread_id = identity.thread_id.clone();
         let observed_session_id = identity.observed_session_id.clone();
@@ -105,7 +159,9 @@ impl Lifecycle {
         let session_id_source = identity.session_id_source.clone();
         let request_kind = Some(
             match kind {
-                RealtimeWebSocketKind::Openai => "realtime",
+                RealtimeWebSocketKind::Openai
+                | RealtimeWebSocketKind::MuseAsr
+                | RealtimeWebSocketKind::MuseVoice => "realtime",
                 RealtimeWebSocketKind::Gemini => "live",
             }
             .to_owned(),
@@ -146,6 +202,7 @@ impl Lifecycle {
             });
         }
         let result = async {
+            let live_target = live_model?.and_then(|live| live.target);
             let view = self.dynamic_view.load();
             use cc_lb_control::api_keys::principal_view::PrincipalStatus;
             if view.principal_view.principal_status(auth.principal_id()) != PrincipalStatus::Active
@@ -171,7 +228,9 @@ impl Lifecycle {
             }
             let allow_modelless = matches!(kind, RealtimeWebSocketKind::Openai)
                 && (call_id.is_some()
-                    || ((path == "/v1/live" || (codex_backend && has_intent))
+                    || ((path == "/v1/live"
+                        || public_transcription
+                        || (codex_backend && has_intent))
                         && !view.principal_view.has_model_allowlist(auth.principal_id())));
             if requested_model.is_none() && !allow_modelless {
                 return Err(WebSocketError::new(
@@ -233,6 +292,49 @@ impl Lifecycle {
             } else {
                 None
             };
+            let resumption = gemini_setup.as_ref().and_then(gemini_resumption_from_setup);
+            let resumed = match resumption
+                .and_then(|resumption| resumption.get("handle"))
+                .and_then(Value::as_str)
+                .filter(|handle| !handle.is_empty())
+            {
+                Some(handle) => self.resolve_live_handle(auth, &view, handle).await?,
+                None => None,
+            };
+            let owner = match gemini_setup.as_ref() {
+                Some(setup) => {
+                    let keys = live_setup_resources(setup, auth.principal_id())?;
+                    self.resolve_gemini_owner(auth, &keys)
+                        .await
+                        .map_err(|failure| failure.websocket_error())?
+                }
+                None => None,
+            };
+            if let (Some(resumed), Some(owner)) = (&resumed, &owner)
+                && (resumed.upstream_id, resumed.owner_epoch)
+                    != (owner.upstream_id, owner.owner_epoch)
+            {
+                return Err(live_owner_unavailable());
+            }
+            if let (Some(resumed), Some((_, location))) = (&resumed, &live_target)
+                && resumed.location != *location
+            {
+                return Err(live_owner_unavailable());
+            }
+            let owner_epoch = resumed
+                .as_ref()
+                .map(|resumed| resumed.owner_epoch)
+                .or(owner.as_ref().map(|owner| owner.owner_epoch));
+            let pinned_upstream_id = sideband_upstream_id
+                .or(resumed.as_ref().map(|resumed| resumed.upstream_id))
+                .or(owner.as_ref().map(|owner| owner.upstream_id));
+            let owner_unavailable = || {
+                if owner_epoch.is_some() {
+                    live_owner_unavailable()
+                } else {
+                    realtime_call_not_found()
+                }
+            };
             let mut clean_headers = sanitized_headers.clone();
             self.strip_ingress_headers_with_extra(&mut clean_headers, auth.strip_proxy_headers());
             let query = query
@@ -259,6 +361,9 @@ impl Lifecycle {
             let routing_request_kind = match kind {
                 RealtimeWebSocketKind::Openai => RequestKind::OpenaiResponses,
                 RealtimeWebSocketKind::Gemini => RequestKind::GeminiGenerateContent,
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                    RequestKind::MuseTranscribe
+                }
             };
             let mut candidates = build_candidates(
                 &view,
@@ -275,9 +380,20 @@ impl Lifecycle {
                 &mut candidates,
                 unix_secs(self.clock.now()),
             );
+            // The operator decides whether public transcriptions may send audio
+            // to a subscription account.
+            let api_key_only = public_transcription
+                && effective_policy(
+                    &self.config.openai_oauth_compat,
+                    cached.openai_oauth_compat(),
+                )
+                .transcription
+                    == cc_lb_domain::EnabledOrDisabled::Disabled;
             let openai_kind_eligible = |candidate_kind: CandidateUpstreamKind| {
                 if codex_backend {
                     candidate_kind == CandidateUpstreamKind::OpenaiOauth
+                } else if api_key_only {
+                    candidate_kind == CandidateUpstreamKind::OpenaiApiKey
                 } else {
                     matches!(
                         candidate_kind,
@@ -285,39 +401,63 @@ impl Lifecycle {
                     )
                 }
             };
-            if let Some(target) = sideband_upstream_id {
+            let kind_eligible = |candidate: &UpstreamCandidate| match kind {
+                RealtimeWebSocketKind::Openai => openai_kind_eligible(candidate.kind),
+                RealtimeWebSocketKind::Gemini => view
+                    .upstream_by_id(candidate.upstream_id)
+                    .is_some_and(|record| {
+                        ingress.serves(record)
+                            && live_target.as_ref().is_none_or(|target| {
+                                live_target_record(&view, record, target).is_some()
+                            })
+                    }),
+                // The client's headers decide; see below.
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => true,
+            };
+            let retain_eligible = |candidates: &mut Vec<UpstreamCandidate>| {
                 candidates.retain(|candidate| {
-                    candidate.upstream_id == target && openai_kind_eligible(candidate.kind)
+                    pinned_upstream_id.is_none_or(|owner| candidate.upstream_id == owner)
+                        && kind_eligible(candidate)
                 });
-            } else {
-                match kind {
-                    RealtimeWebSocketKind::Openai => {
-                        candidates.retain(|candidate| openai_kind_eligible(candidate.kind))
-                    }
-                    RealtimeWebSocketKind::Gemini => {
-                        let records = view.upstreams_snapshot();
-                        candidates.retain(|candidate| {
-                            records
-                                .iter()
-                                .find(|record| record.id == candidate.upstream_id)
-                                .is_some_and(live_eligible)
-                        });
-                    }
-                }
+            };
+            retain_eligible(&mut candidates);
+            if live_target.is_some() && pinned_upstream_id.is_none() && candidates.is_empty() {
+                return Err(WebSocketError::new(
+                    404,
+                    error_codes::ROUTE_NOT_CONFIGURED,
+                    "no upstream serves this Vertex project and location",
+                ));
             }
-            let fallback = if sideband_upstream_id.is_none() {
+            if matches!(
+                kind,
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice
+            ) {
+                crate::muse_websocket::retain_permitted_candidates(
+                    &mut candidates,
+                    &sanitized_headers,
+                )?;
+                crate::muse::retain_quota_available(
+                    &mut candidates,
+                    &ctx.canonical_model_id,
+                    unix_now_ms(&*self.clock),
+                );
+            }
+            let fallback = if pinned_upstream_id.is_none() {
                 eligibility.prefer(&mut candidates, |_| true)
             } else {
                 None
             };
             let started = Instant::now();
             let filters = pipeline.filters_for(kind.provider());
-            let mut filtered = execute_filter_pipeline(filters, &ctx, &principal, candidates);
+            let now_unix_millis = unix_now_ms(&*self.clock);
+            let mut filtered =
+                execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates);
             if filtered.failure.is_none()
                 && filtered.candidates.is_empty()
                 && let Some(pool) = fallback
             {
-                filtered = execute_filter_pipeline(filters, &ctx, &principal, pool);
+                filtered =
+                    execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, pool);
             }
             if let Some(observer) = observer.as_ref() {
                 for error in filtered.internal_errors.drain(..) {
@@ -345,16 +485,14 @@ impl Lifecycle {
                 }
                 return Err(error);
             }
-            if let Some(target) = sideband_upstream_id {
-                filtered.candidates.retain(|candidate| {
-                    candidate.upstream_id == target && openai_kind_eligible(candidate.kind)
-                });
+            if pinned_upstream_id.is_some() {
+                retain_eligible(&mut filtered.candidates);
             }
             let terminal =
                 self.select_terminal_upstream(pipeline.terminal.clone(), &filtered.candidates);
             let first_id = terminal.upstream_id.ok_or_else(|| {
-                if sideband_upstream_id.is_some() {
-                    realtime_call_not_found()
+                if pinned_upstream_id.is_some() {
+                    owner_unavailable()
                 } else {
                     WebSocketError::new(
                         503,
@@ -372,10 +510,11 @@ impl Lifecycle {
             let body_view = RequestBodyView {
                 parsed: Ok(body),
                 json_parse_ms: 0.0,
+                body_len: 0,
             };
             let mut attempted_id = None;
             let mut last_signing_error = None;
-            let (routed, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
+            let (routed, location, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
                 let id = match attempted_id {
                     None => first_id,
                     Some(failed_id) => filtered
@@ -399,8 +538,8 @@ impl Lifecycle {
                     .iter()
                     .find(|record| record.id == id)
                     .ok_or_else(|| {
-                        if sideband_upstream_id.is_some() {
-                            return realtime_call_not_found();
+                        if pinned_upstream_id.is_some() {
+                            return owner_unavailable();
                         }
                         WebSocketError::new(
                             503,
@@ -408,6 +547,27 @@ impl Lifecycle {
                             "selected upstream is unavailable",
                         )
                     })?;
+                // A resumed session exists only where its handle was issued, and
+                // a full resource name allows no other location.
+                let (record, location) = match (resumed.as_ref(), live_target.as_ref()) {
+                    (_, Some(target)) => (
+                        live_target_record(&view, record, target)
+                            .ok_or_else(live_owner_unavailable)?,
+                        None,
+                    ),
+                    (Some(owner), None) => (
+                        vertex_location::record_at(&view, record, &owner.location)
+                            .ok_or_else(live_owner_unavailable)?,
+                        None,
+                    ),
+                    (None, None) => vertex_location::live_location(
+                        &view,
+                        record,
+                        model.unwrap_or_default(),
+                        gemini_setup.as_ref(),
+                        unix_secs(self.clock.now()),
+                    ),
+                };
                 let (route, base_url) = route_for_record(record, cached).map_err(|message| {
                     WebSocketError::new(502, error_codes::ROUTE_NOT_CONFIGURED, message)
                 })?;
@@ -440,9 +600,8 @@ impl Lifecycle {
                         "could not shape provider WebSocket request",
                     )
                 })?;
-                let factory = view.signer_factory.with_router_choice(record.name.clone());
                 let signer_started = Instant::now();
-                let signer = match factory.build(&upstream).await {
+                let signer = match vertex_location::build_signer(&view, record, &upstream).await {
                     Ok(signer) => signer,
                     Err(_) => {
                         let error = WebSocketError::new(
@@ -492,17 +651,7 @@ impl Lifecycle {
                         StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
                     )
                 {
-                    let cfg = record.vertex.as_ref().ok_or_else(|| {
-                        WebSocketError::new(
-                            502,
-                            error_codes::ROUTE_NOT_CONFIGURED,
-                            "Vertex upstream is missing target configuration",
-                        )
-                    })?;
-                    url = cc_lb_vertex_rewrite::vertex_live_target(cfg, record.base_url.as_ref())
-                        .map_err(|_| {
-                        WebSocketError::new(502, "invalid_upstream_url", "invalid Vertex Live URL")
-                    })?;
+                    url = vertex_live_url(record)?;
                 } else {
                     if record.kind == StorageUpstreamKind::OpenaiOauth {
                         url = self.config.openai_realtime_origin.clone();
@@ -526,6 +675,7 @@ impl Lifecycle {
                 }
                 break (
                     routed,
+                    location,
                     signed,
                     url,
                     prepare_signer_ms,
@@ -534,9 +684,18 @@ impl Lifecycle {
                     shaped,
                 );
             };
+            let mut signed_headers = signed.headers().clone();
+            strip_hop_by_hop(&mut signed_headers);
+            let muse_credential = match kind {
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => Some(
+                    crate::muse_websocket::MuseFrameCredential::take_from(&mut signed_headers)?,
+                ),
+                RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => None,
+            };
             let oauth_token_generation = signed.oauth_token_generation();
-            if let Some(observer) = observer.as_ref() {
-                let info = route_info_for_routed(&routed, model);
+            let route_info = (observer.is_some() || location.is_some())
+                .then(|| route_info_for_routed(&routed, model));
+            if let (Some(observer), Some(info)) = (observer.as_ref(), route_info.clone()) {
                 observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
                     event_id: observer.event_id().to_owned(),
                     routing_trace: info.routing_trace.clone(),
@@ -545,9 +704,16 @@ impl Lifecycle {
             }
             let record = routed.record;
             let id = routed.route.upstream_id;
+            let current_epoch = if resumption.is_some() || owner_epoch.is_some() {
+                Some(self.live_owner_epoch(record, owner_epoch).await?)
+            } else {
+                None
+            };
+            let resumption_owner_epoch = resumption.and(current_epoch);
             let reserve_started = Instant::now();
             let pricing_context =
                 cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None);
+            let regional_price = vertex_location::admits_regional_price(&view, record);
             let mut limit = match self
                 .reserve_limit(
                     &view.principal_view,
@@ -556,14 +722,30 @@ impl Lifecycle {
                     record,
                     auth.success(),
                     pricing_context,
+                    regional_price,
                     None,
                     || {
+                        if kind == RealtimeWebSocketKind::Gemini {
+                            return LimitRequest::for_live_setup(
+                                gemini_setup.as_ref(),
+                                &ctx.canonical_model_id,
+                                record.kind,
+                            );
+                        }
                         let use_image_rates = realtime_use_image_rates(kind);
-                        let capability = classify_provider_capability(
-                            &ctx.method,
-                            &ctx.path,
-                            ctx.provider_scope,
-                        );
+                        let capability = match kind {
+                            RealtimeWebSocketKind::Openai | RealtimeWebSocketKind::Gemini => {
+                                classify_provider_capability(
+                                    &ctx.method,
+                                    &ctx.path,
+                                    ctx.provider_scope,
+                                )
+                            }
+                            // Both Muse sockets bill media time, never tokens.
+                            RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice => {
+                                Some(ProviderCapability::MuseTranscribe)
+                            }
+                        };
                         body_view.limit_request(
                             &ctx.canonical_model_id,
                             capability,
@@ -597,6 +779,7 @@ impl Lifecycle {
                     .with_origin(info.ws_origin));
                 }
             };
+            let limit_reserve_ms = duration_to_ms(reserve_started.elapsed());
             let reservation_id = limit
                 .as_ref()
                 .and_then(|limit| limit.reservation.as_ref())
@@ -615,12 +798,10 @@ impl Lifecycle {
                         amount: limit.as_ref().map_or(0, |limit| {
                             limit.request.max_tokens.unwrap_or(0).max(0) as u64
                         }),
-                        limit_reserve_ms: Some(duration_to_ms(reserve_started.elapsed())),
+                        limit_reserve_ms: Some(limit_reserve_ms),
                     },
                 });
             }
-            let mut signed_headers = signed.headers().clone();
-            strip_hop_by_hop(&mut signed_headers);
             // The provider joins a sideband only when its `OpenAI-Alpha` matches
             // the live call, and subscription calls are created with the
             // quicksilver protocol. Public clients never send it; Codex does,
@@ -633,8 +814,70 @@ impl Lifecycle {
                     .entry(name)
                     .or_insert(http::HeaderValue::from_static(value));
             }
+            let locations = location.zip(route_info).map(|(location, route)| {
+                LiveLocations::new(
+                    Arc::clone(&view),
+                    id,
+                    model.unwrap_or_default(),
+                    location,
+                    vertex_location::LiveAdmission {
+                        ctx: ctx.clone(),
+                        request: limit.as_ref().map(|limit| limit.request.clone()),
+                        limit_reserve_ms,
+                        regional_price,
+                        route,
+                    },
+                )
+            });
+            let continuous_output = gemini_setup
+                .as_ref()
+                .is_some_and(|setup| gemini_translates_continuously(setup, model));
+            let reservation = limit.as_mut().and_then(|limit| limit.reservation.take());
+            let budget_plan = limit
+                .as_ref()
+                .zip(gemini_setup.as_ref())
+                .filter(|_| reservation.is_some())
+                .and_then(|(limit, setup)| {
+                    self.live_budget_plan(
+                        &view.principal_view,
+                        &ctx,
+                        &limit.subject,
+                        limit.service_tier.clone(),
+                        &limit.request,
+                        setup,
+                        record,
+                        continuous_output,
+                    )
+                });
+            if budget_plan.is_some()
+                && let Some(reservation) = &reservation
+            {
+                reservation.keep_while_held();
+            }
+            // Only a frame transform can change the setup afterwards.
+            let readmission = (kind == RealtimeWebSocketKind::Gemini
+                && routed
+                    .route
+                    .dialect
+                    .realtime_frame_transform_hook()
+                    .is_some())
+            .then(|| {
+                Box::new(LiveReadmission {
+                    view: Arc::clone(&view),
+                    ctx: ctx.clone(),
+                    subject: limit.as_ref().map(|limit| limit.subject.clone()),
+                    regional_price,
+                })
+            });
             Ok(RealtimeWebSocketSession {
+                locations,
+                handshakes: 0,
+                resumption_owner_epoch,
+                kind,
+                muse_credential,
+                muse_server_delegation: false,
                 upstream_kind: record.kind,
+                owner_epoch: record.owner_epoch,
                 credential_revision: record.revision,
                 candidate: WebSocketCandidate {
                     upstream_id: id,
@@ -646,6 +889,7 @@ impl Lifecycle {
                             | StorageUpstreamKind::AnthropicApiKey
                             | StorageUpstreamKind::GeminiApiKey
                             | StorageUpstreamKind::VertexApiKey
+                            | StorageUpstreamKind::MuseApiKey
                     ),
                 },
                 url,
@@ -683,16 +927,23 @@ impl Lifecycle {
                     websocket.close.code = tracing::field::Empty,
                     websocket.close.reason = tracing::field::Empty,
                 ),
-                reservation: limit.as_mut().and_then(|limit| limit.reservation.take()),
+                reservation,
+                budget_plan,
+                readmission,
                 limit_engine: self.limit_engine.clone(),
                 model: model.unwrap_or_default().to_owned(),
                 principal: principal.clone(),
                 vertex_config: record.vertex.clone(),
+                vertex_regional_endpoint: routing::is_vertex_regional_endpoint(record),
+                continuous_output,
                 upstream: routed.route.upstream.clone(),
                 path: path.to_owned(),
                 dialect: routed.route.dialect.clone(),
                 provider_request_id: None,
-                proxy_setup_ms: Some(duration_to_ms(setup_started.elapsed())),
+                // Signing is its own stage.
+                proxy_setup_ms: Some(
+                    duration_to_ms(setup_started.elapsed()).saturating_sub(sign_ms),
+                ),
                 setup_timings: cc_lb_lifecycle::RequestSetupTimings {
                     prepare_signer_ms: Some(prepare_signer_ms),
                     ..Default::default()
@@ -700,6 +951,8 @@ impl Lifecycle {
                 sign_ms: Some(sign_ms),
                 oauth_token_generation,
                 connection_timings: Default::default(),
+                attempt_started: Instant::now(),
+                retry_overhead: None,
                 connected_at: None,
                 first_frame_observed: false,
                 resign: Some(crate::realtime_websocket::RealtimeResignContext {
@@ -712,8 +965,21 @@ impl Lifecycle {
         }
         .await;
         if let (Err(error), Some(observer)) = (&result, observer.as_ref()) {
+            observer.set_termination_timings(
+                Some(duration_to_ms(setup_started.elapsed())),
+                None,
+                None,
+            );
             observer.terminate_failure(InternalFailure {
-                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                // A Live client is upgraded before its setup names the model.
+                status: match kind {
+                    RealtimeWebSocketKind::Gemini => StatusCode::SWITCHING_PROTOCOLS,
+                    RealtimeWebSocketKind::Openai
+                    | RealtimeWebSocketKind::MuseAsr
+                    | RealtimeWebSocketKind::MuseVoice => {
+                        StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY)
+                    }
+                },
                 error_code: error.code,
                 error: InternalError {
                     stage: InternalErrorStage::Router,
@@ -726,10 +992,658 @@ impl Lifecycle {
     }
 }
 
-/// Returns whether a stored upstream may receive a Gemini Live connection.
-///
-/// Vertex API keys are excluded: the Live endpoint requires OAuth credentials
-/// that assert a principal, just like the cache and model-catalog RPCs.
+/// Live translation streams until the connection closes and has no turns.
+fn gemini_translates_continuously(setup: &Value, model: Option<&str>) -> bool {
+    let configured = ["generationConfig", "generation_config"]
+        .iter()
+        .filter_map(|name| setup.get(name))
+        .any(|config| {
+            ["translationConfig", "translation_config"]
+                .iter()
+                .any(|name| config.get(name).is_some_and(Value::is_object))
+        });
+    configured || model.is_some_and(|model| model.contains("live-translate"))
+}
+
+/// The model that a Live setup names, and where its resource name puts it.
+struct LiveSetupModel {
+    model: String,
+    /// Project and location.
+    target: Option<(String, String)>,
+}
+
+fn live_setup_model(
+    ingress: LiveIngress,
+    setup: Option<&Value>,
+) -> Result<Option<LiveSetupModel>, WebSocketError> {
+    let Some(name) = setup
+        .and_then(|setup| setup.get("model"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    match live_model_ref(name) {
+        Ok(live) if ingress == LiveIngress::Vertex || !live.publisher => Ok(Some(LiveSetupModel {
+            model: live.model.to_owned(),
+            target: live
+                .target
+                .map(|(project, location)| (project.to_owned(), location.to_owned())),
+        })),
+        // The Developer API judges its own model names.
+        Err(_) if ingress == LiveIngress::Developer => Ok(setup
+            .and_then(gemini_model_from_setup)
+            .map(|model| LiveSetupModel {
+                model: model.to_owned(),
+                target: None,
+            })),
+        _ => Err(WebSocketError::new(
+            400,
+            "invalid_request_error",
+            "the setup message has an invalid model name",
+        )),
+    }
+}
+
+/// `record` at exactly the configured project and location of `target`.
+fn live_target_record<'v>(
+    view: &'v DynamicView,
+    record: &'v UpstreamRecord,
+    (project, location): &(String, String),
+) -> Option<&'v UpstreamRecord> {
+    vertex_location::record_at(view, record, location).filter(|record| {
+        record.vertex.as_ref().is_some_and(|config| {
+            matches!(
+                &config.target,
+                cc_lb_domain::VertexTarget::Regional { project_id, .. }
+                    if project_id.as_ref() == project
+            )
+        })
+    })
+}
+
+/// The provider resources that a Live setup names.
+fn live_setup_resources(
+    setup: &Value,
+    principal_id: &str,
+) -> Result<Vec<UpstreamAffinityKey>, WebSocketError> {
+    extract_request_affinity_keys_with_scope(
+        ProviderCapability::GeminiGenerateContent,
+        setup,
+        principal_id,
+        crate::upstream_affinity::OpenaiResponseReferenceScope::Durable,
+    )
+    .map_err(|_| {
+        WebSocketError::new(
+            400,
+            "invalid_request_error",
+            UPSTREAM_AFFINITY_KEY_LIMIT_MESSAGE,
+        )
+    })
+}
+
+/// What admits a session again after a plugin changed its setup.
+pub(crate) struct LiveReadmission {
+    view: Arc<DynamicView>,
+    ctx: RequestContext,
+    subject: Option<AuthLimitSubject>,
+    regional_price: bool,
+}
+
+impl Lifecycle {
+    /// The limits that the relay enforces, or `None` for a key without a token
+    /// or cost limit.
+    #[allow(clippy::too_many_arguments)]
+    fn live_budget_plan(
+        &self,
+        view: &PrincipalView,
+        ctx: &RequestContext,
+        subject: &AuthLimitSubject,
+        service_tier: Option<String>,
+        request: &LimitRequest,
+        setup: &Value,
+        record: &UpstreamRecord,
+        continuous_output: bool,
+    ) -> Option<LiveBudgetPlan> {
+        let engine = self.limit_engine.as_ref()?;
+        let limits = engine.session_limits(view, &subject.record, &subject.principal_id)?;
+        let model = request.model.as_str();
+        let resolution = cache::gemini_generation_config(setup)
+            .and_then(|config| either_case(config, "mediaResolution", "media_resolution"));
+        let estimate = |value: Option<&Value>| {
+            value.map_or(0, |value| {
+                estimate_gemini_increment(value, model, resolution).text
+            })
+        };
+        let coverage = either_case(setup, "realtimeInputConfig", "realtime_input_config")
+            .and_then(|config| either_case(config, "turnCoverage", "turn_coverage"))
+            .and_then(Value::as_str);
+        let output_may_be_audio = request
+            .modality_estimate
+            .is_some_and(|estimate| estimate.output_may_be_audio);
+        Some(LiveBudgetPlan {
+            engine: Arc::clone(engine),
+            limits: limits.into(),
+            estimator: self.limit_cost_estimator.clone(),
+            model: model.to_owned(),
+            pricing_context: cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None),
+            service_tier,
+            regional_endpoint: routing::is_vertex_regional_endpoint(record),
+            audio_tokens_per_second: audio_tokens_per_second(model, Some(record.kind)),
+            media_resolution: resolution.cloned(),
+            max_output: extract_requested_max_tokens(
+                Some(setup),
+                Some(ProviderCapability::GeminiGenerateContent),
+            )
+            .and_then(|tokens| u64::try_from(tokens).ok()),
+            output_may_be_audio,
+            translates_to_audio: continuous_output && output_may_be_audio,
+            coverage: match coverage {
+                // Translation bills every second, and signals no speech.
+                _ if continuous_output => TurnCoverage::AllInput,
+                Some("TURN_INCLUDES_ALL_INPUT") => TurnCoverage::AllInput,
+                Some("TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO") => TurnCoverage::AllVideo,
+                _ => TurnCoverage::Activity,
+            },
+            continuous: continuous_output || model.split('-').any(|word| word == "transcribe"),
+            initial_history: either_case(setup, "historyConfig", "history_config")
+                .and_then(|config| {
+                    either_case(
+                        config,
+                        "initialHistoryInClientContent",
+                        "initial_history_in_client_content",
+                    )
+                })
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            system_tokens: estimate(either_case(
+                setup,
+                "systemInstruction",
+                "system_instruction",
+            )),
+            tool_tokens: estimate(setup.get("tools")),
+            search: gemini_search_requested(setup),
+            summary: LiveLimitSummary {
+                subject: cc_lb_lifecycle::LimitSubject {
+                    principal_id: subject.principal_id.clone(),
+                    key_id: subject.key_id.clone(),
+                },
+                request: cc_lb_lifecycle::LimitRequestSummary {
+                    model: model.to_owned(),
+                    path: ctx.path.clone(),
+                    method: ctx.method.as_str().to_owned(),
+                },
+                route: cc_lb_lifecycle::RouteSummary {
+                    upstream_name: record.name.clone(),
+                },
+            },
+        })
+    }
+
+    /// The close and the audit record of a session that its limits ended.
+    pub(crate) fn live_limit_rejection(
+        end: &LimitEnd,
+        plan: &LiveBudgetPlan,
+    ) -> (WebSocketError, cc_lb_lifecycle::LimitDecisionKind) {
+        let (error, limit_violation) = match end {
+            LimitEnd::Rejected(reason) => {
+                let rejection = classify_limit_rejection(
+                    reason,
+                    &plan.model,
+                    &plan.summary.subject.principal_id,
+                );
+                (
+                    WebSocketError::new(
+                        rejection.status.as_u16(),
+                        rejection.error_code,
+                        rejection.client_message,
+                    )
+                    .with_origin(rejection.ws_origin),
+                    rejection.limit_violation.map(str::to_owned),
+                )
+            }
+            LimitEnd::Gone => (live_reservation_gone(), None),
+        };
+        let decision = cc_lb_lifecycle::LimitDecisionKind::Rejected {
+            reason: error.code.to_owned(),
+            status: error.status,
+            subject: plan.summary.subject.clone(),
+            request_summary: plan.summary.request.clone(),
+            route_summary: plan.summary.route.clone(),
+            limit_violation,
+        };
+        (error, decision)
+    }
+
+    /// Admits a session for the setup that a plugin produced. The session was
+    /// already routed, so the plugin may not change what routed it.
+    pub fn readmit_live_setup(
+        &self,
+        auth: &crate::Authenticated,
+        session: &mut RealtimeWebSocketSession,
+        original: &[u8],
+        effective: &[u8],
+    ) -> Result<(), WebSocketError> {
+        let conflict = || {
+            WebSocketError::new(
+                500,
+                "plugin_setup_conflict",
+                "a plugin changed the model, session or resources of the setup",
+            )
+        };
+        let before = parse_gemini_setup(auth, original).ok_or_else(conflict)?;
+        let setup = parse_gemini_setup(auth, effective).ok_or_else(conflict)?;
+        let handle = |setup| {
+            gemini_resumption_from_setup(setup)
+                .map(|resumption| resumption.get("handle").and_then(Value::as_str))
+        };
+        let resources = |setup| {
+            live_setup_resources(setup, auth.principal_id())
+                .map(|keys| keys.into_iter().collect::<HashSet<_>>())
+        };
+        if before.get("model") != setup.get("model")
+            || handle(&before) != handle(&setup)
+            || resources(&before)? != resources(&setup)?
+        {
+            return Err(conflict());
+        }
+        let readmission = session.readmission.take().ok_or_else(conflict)?;
+        let LiveReadmission {
+            view,
+            ctx,
+            subject,
+            regional_price,
+        } = *readmission;
+        let record = view
+            .upstream_by_id(session.candidate.upstream_id)
+            .ok_or_else(conflict)?;
+        let request =
+            LimitRequest::for_live_setup(Some(&setup), &ctx.canonical_model_id, record.kind);
+        session.continuous_output = gemini_translates_continuously(&setup, Some(&session.model));
+        if let (Some(engine), Some(subject), Some(reservation)) = (
+            self.limit_engine.as_ref(),
+            subject.as_ref(),
+            session.reservation.as_ref(),
+        ) {
+            let (max_input, service_tier, _, cost) = self.compute_limit_reservation_inputs(
+                &ctx,
+                record,
+                &request,
+                cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None),
+                regional_price,
+                true,
+            );
+            match engine.resize_reservation_estimates_by_id(
+                &view.principal_view,
+                &subject.record,
+                &subject.principal_id,
+                reservation.id(),
+                &request.model,
+                request.max_tokens,
+                max_input,
+                cost,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return Err(live_reservation_gone()),
+                Err(reason) => {
+                    return Err(Self::limit_rejection_to_ws_error(
+                        session.observer.as_ref(),
+                        Self::build_limit_rejection_err(
+                            &view.principal_view,
+                            engine.as_ref(),
+                            &ctx,
+                            subject,
+                            record,
+                            &request,
+                            reason,
+                        ),
+                    ));
+                }
+            }
+            if session.budget_plan.is_some() {
+                session.budget_plan = self.live_budget_plan(
+                    &view.principal_view,
+                    &ctx,
+                    subject,
+                    service_tier,
+                    &request,
+                    &setup,
+                    record,
+                    session.continuous_output,
+                );
+            }
+        }
+        if let Some(admitted) = session
+            .locations
+            .as_mut()
+            .and_then(|locations| locations.admission.request.as_mut())
+        {
+            *admitted = request;
+        }
+        Ok(())
+    }
+}
+
+fn live_reservation_gone() -> WebSocketError {
+    WebSocketError::new(
+        503,
+        error_codes::LIMIT_UNAVAILABLE,
+        "the session reservation is no longer active",
+    )
+    .with_origin(WebSocketErrorOrigin::LocalLimitUnavailable)
+}
+
+/// Where the session of a resumption handle lives.
+struct LiveHandleOwner {
+    upstream_id: Uuid,
+    owner_epoch: u64,
+    location: String,
+}
+
+impl Lifecycle {
+    /// Finds the session of a handle that this principal received. `None` means
+    /// that no binding exists, as for a handle issued before bindings did. A
+    /// handle whose location is no longer configured is an error.
+    async fn resolve_live_handle(
+        &self,
+        auth: &crate::Authenticated,
+        view: &DynamicView,
+        handle: &str,
+    ) -> Result<Option<LiveHandleOwner>, WebSocketError> {
+        // Disabled upstreams count: their sessions must not go elsewhere.
+        let locations: HashSet<&str> = view
+            .upstreams_snapshot()
+            .iter()
+            .filter(|record| live_eligible(record))
+            .flat_map(|record| match view.vertex_location_records(record.id) {
+                [] => std::slice::from_ref(record),
+                records => records,
+            })
+            .map(|record| vertex_location::location_of(record).unwrap_or_default())
+            .collect();
+        let locations: Vec<_> = locations.into_iter().collect();
+        let keys: Vec<_> = locations
+            .iter()
+            .copied()
+            .map(Some)
+            .chain([None])
+            .map(|location| live_handle_affinity_key(auth.principal_id(), location, handle))
+            .collect();
+        let store = self
+            .upstream_affinity_store
+            .as_ref()
+            .ok_or_else(live_affinity_failed)?;
+        let bindings = store
+            .resolve_upstream_affinities(
+                &keys,
+                unix_secs(self.clock.now()),
+                self.config.upstream_affinity_ttl.as_secs(),
+            )
+            .await
+            .map_err(|_| live_affinity_failed())?;
+        let issued = !bindings.is_empty();
+        let owner = bindings
+            .into_iter()
+            .filter_map(|binding| {
+                let index = keys.iter().position(|key| *key == binding.key)?;
+                Some((binding, *locations.get(index)?))
+            })
+            .max_by_key(|(binding, _)| binding.observed_at_unix_secs)
+            .map(|(binding, location)| LiveHandleOwner {
+                upstream_id: binding.upstream_id,
+                owner_epoch: binding.owner_epoch,
+                location: location.to_owned(),
+            });
+        if issued && owner.is_none() {
+            return Err(live_owner_unavailable());
+        }
+        Ok(owner)
+    }
+
+    /// The identity epoch under which `record` issues handles. It must still be
+    /// the one that owns the handle or resources of the setup.
+    async fn live_owner_epoch(
+        &self,
+        record: &UpstreamRecord,
+        expected: Option<u64>,
+    ) -> Result<u64, WebSocketError> {
+        let store = self
+            .upstream_affinity_store
+            .as_ref()
+            .ok_or_else(live_affinity_failed)?;
+        let epoch = store
+            .read_upstream_owner_epoch(record.id, record.revision)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(live_affinity_failed)?;
+        if expected.is_some_and(|expected| expected != epoch) {
+            return Err(live_owner_unavailable());
+        }
+        Ok(epoch)
+    }
+
+    /// Work that binds the resumption handle in a provider frame to the upstream
+    /// and location that issued it, or `None` when the frame has no handle to
+    /// bind. Finish it before delivering the frame. It borrows nothing, so the
+    /// relay can serve the rest of the session meanwhile.
+    pub fn bind_live_handle(
+        &self,
+        _auth: &crate::Authenticated,
+        session: &RealtimeWebSocketSession,
+        frame: &[u8],
+    ) -> Option<impl Future<Output = Result<(), WebSocketError>> + Send + use<>> {
+        // Google keeps a handle for up to 24 hours of an active session and an
+        // hour after its connection ends.
+        const LIVE_HANDLE_RETENTION_SECS: u64 = 25 * 3_600;
+        let owner_epoch = session.resumption_owner_epoch?;
+        let handle = gemini_issued_handle(frame)?;
+        let location = match session.vertex_config().map(|config| &config.target) {
+            Some(cc_lb_domain::VertexTarget::Regional { location, .. }) => location,
+            Some(cc_lb_domain::VertexTarget::Express) | None => "",
+        };
+        let now_unix_secs = unix_secs(self.clock.now());
+        let bindings = [Some(location), None].map(|location| UpstreamAffinityBinding {
+            key: live_handle_affinity_key(&session.principal.id, location, &handle),
+            upstream_id: session.candidate.upstream_id,
+            owner_epoch,
+            observed_at_unix_secs: now_unix_secs,
+            expires_at_unix_secs: Some(now_unix_secs.saturating_add(LIVE_HANDLE_RETENTION_SECS)),
+        });
+        let store = self.upstream_affinity_store.clone();
+        let ttl_secs = self.config.upstream_affinity_ttl.as_secs();
+        let upstream_id = session.candidate.upstream_id;
+        Some(async move {
+            store
+                .ok_or_else(live_affinity_failed)?
+                .bind_upstream_affinities(&bindings, now_unix_secs, ttl_secs)
+                .await
+                .map_err(|_| {
+                    tracing::warn!(
+                        %upstream_id,
+                        "failed to bind a Live resumption handle before delivering it"
+                    );
+                    live_affinity_failed()
+                })
+        })
+    }
+
+    /// Whether a rejection of this session's setup could move it to another
+    /// Vertex location.
+    pub fn live_fallback_available(&self, session: &RealtimeWebSocketSession) -> bool {
+        session
+            .locations
+            .as_ref()
+            .is_some_and(|locations| locations.has_next(unix_secs(self.clock.now())))
+    }
+
+    /// Learns from a provider close that arrived before any provider data.
+    pub fn observe_live_setup_close(
+        &self,
+        session: &mut RealtimeWebSocketSession,
+        code: u16,
+        reason: &str,
+    ) -> LiveRejection {
+        match session.locations.as_mut() {
+            Some(locations) if !session.first_frame_observed => {
+                locations.observe_close(code, reason, unix_secs(self.clock.now()))
+            }
+            _ => LiveRejection::Unrelated,
+        }
+    }
+
+    /// Points a session at its next allowed Vertex location. The caller must
+    /// have closed the previous connection and released its permit.
+    pub async fn move_live_session(
+        &self,
+        auth: &crate::Authenticated,
+        session: &mut RealtimeWebSocketSession,
+    ) -> Result<(), WebSocketError> {
+        let no_location = || {
+            WebSocketError::new(
+                503,
+                error_codes::ROUTE_NOT_CONFIGURED,
+                "no Vertex location is left for this session",
+            )
+        };
+        let locations = session.locations.as_mut().ok_or_else(no_location)?;
+        let view = Arc::clone(locations.view());
+        let next = locations
+            .advance(unix_secs(self.clock.now()))
+            .ok_or_else(no_location)?;
+        let record = &view.vertex_location_records(session.candidate.upstream_id)[next];
+        let regional_price = vertex_location::admits_regional_price(&view, record);
+        let admission = &mut locations.admission;
+
+        admission.route.vertex_regional_endpoint = routing::is_vertex_regional_endpoint(record);
+        if let Some(observer) = session.observer.as_ref() {
+            observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                event_id: observer.event_id().to_owned(),
+                routing_trace: admission.route.routing_trace.clone(),
+                result: Ok(admission.route.clone()),
+            });
+        }
+
+        if admission.regional_price != regional_price
+            && let Some(request) = admission.request.clone()
+        {
+            // The rejected connection was not billed. Refund its hold before
+            // the replacement is checked, so both never count at once.
+            drop(session.reservation.take());
+            if let Some(observer) = session.observer.as_ref() {
+                observer.clear_limit_reservation();
+            }
+            let mut limit = self
+                .reserve_limit(
+                    &view.principal_view,
+                    &admission.ctx,
+                    &session.principal,
+                    record,
+                    auth.success(),
+                    cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None),
+                    regional_price,
+                    None,
+                    || request,
+                )
+                .await
+                .map_err(|error| {
+                    Self::limit_rejection_to_ws_error(session.observer.as_ref(), error)
+                })?;
+            admission.regional_price = regional_price;
+            session.reservation = limit.as_mut().and_then(|limit| limit.reservation.take());
+            if session.budget_plan.is_some()
+                && let Some(reservation) = &session.reservation
+            {
+                reservation.keep_while_held();
+            }
+            if let (Some(observer), Some(reservation)) =
+                (session.observer.as_ref(), session.reservation.as_ref())
+            {
+                if let Some(engine) = self.limit_engine.as_ref() {
+                    observer
+                        .attach_limit_reservation(Arc::clone(engine), reservation.id().to_owned());
+                }
+                observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
+                    event_id: observer.event_id().to_owned(),
+                    decision: cc_lb_lifecycle::LimitDecisionKind::Reserved {
+                        reservation_id: reservation.id().to_owned(),
+                        amount: limit.as_ref().map_or(0, |limit| {
+                            limit.request.max_tokens.unwrap_or(0).max(0) as u64
+                        }),
+                        // The time of this replacement is retry overhead.
+                        limit_reserve_ms: Some(admission.limit_reserve_ms),
+                    },
+                });
+            }
+        }
+
+        let signing_failed =
+            |message: &'static str| WebSocketError::new(502, "upstream_signing_failed", message);
+        let upstream = upstream_for_record(record).map_err(|message| {
+            WebSocketError::new(502, error_codes::ROUTE_NOT_CONFIGURED, message)
+        })?;
+        let shaped = raw_passthrough_request(
+            record.base_url.as_ref(),
+            &admission.ctx,
+            &session.principal,
+            &upstream,
+            false,
+        )
+        .map_err(|_| signing_failed("could not shape provider WebSocket request"))?;
+        let signer = vertex_location::build_signer(&view, record, &upstream)
+            .await
+            .map_err(|_| signing_failed("could not load provider credentials"))?;
+        let sign_started = Instant::now();
+        let signed = sign_request(signer.as_ref(), shaped.clone())
+            .await
+            .map_err(|_| signing_failed("could not sign provider WebSocket request"))?;
+        session.begin_signed_attempt(sign_started);
+        session.oauth_token_generation = signed.oauth_token_generation();
+        let mut headers = signed.headers().clone();
+        strip_hop_by_hop(&mut headers);
+        session.headers = headers;
+        session.url = vertex_live_url(record)?;
+        session.vertex_config = record.vertex.clone();
+        session.vertex_regional_endpoint = routing::is_vertex_regional_endpoint(record);
+        session.upstream = upstream;
+        session.resign = Some(crate::realtime_websocket::RealtimeResignContext {
+            signer,
+            shaped,
+            add_alpha_header: false,
+            retried: false,
+        });
+        tracing::info!(
+            upstream = %record.name,
+            to_location = vertex_location::location_of(record),
+            "Live model is not served at this Vertex location; trying the next one"
+        );
+        Ok(())
+    }
+}
+
+fn vertex_live_url(record: &UpstreamRecord) -> Result<Url, WebSocketError> {
+    let cfg = record.vertex.as_ref().ok_or_else(|| {
+        WebSocketError::new(
+            502,
+            error_codes::ROUTE_NOT_CONFIGURED,
+            "Vertex upstream is missing target configuration",
+        )
+    })?;
+    cc_lb_vertex_rewrite::vertex_live_target(cfg, record.base_url.as_ref())
+        .map_err(|_| WebSocketError::new(502, "invalid_upstream_url", "invalid Vertex Live URL"))
+}
+
+fn live_owner_unavailable() -> WebSocketError {
+    WebSocketError::new(
+        409,
+        error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+        UPSTREAM_AFFINITY_TARGET_INELIGIBLE_MESSAGE,
+    )
+}
+
+fn live_affinity_failed() -> WebSocketError {
+    WebSocketError::new(503, "api_error", UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE)
+}
+
 fn realtime_call_not_found() -> WebSocketError {
     WebSocketError::new(
         404,
@@ -738,6 +1652,10 @@ fn realtime_call_not_found() -> WebSocketError {
     )
 }
 
+/// Returns whether a stored upstream may receive a Gemini Live connection.
+///
+/// Vertex API keys are excluded: the Live endpoint requires OAuth credentials
+/// that assert a principal, just like the cache and model-catalog RPCs.
 pub fn live_eligible(record: &UpstreamRecord) -> bool {
     matches!(
         (record.kind, record.credential_mode),
@@ -771,6 +1689,8 @@ mod tests {
     fn realtime_admission_uses_image_rates_only_for_openai() {
         assert!(realtime_use_image_rates(RealtimeWebSocketKind::Openai));
         assert!(!realtime_use_image_rates(RealtimeWebSocketKind::Gemini));
+        assert!(!realtime_use_image_rates(RealtimeWebSocketKind::MuseAsr));
+        assert!(!realtime_use_image_rates(RealtimeWebSocketKind::MuseVoice));
     }
 
     #[test]
@@ -799,6 +1719,33 @@ mod tests {
             "thinkingBudget": -1
         }});
         assert_eq!(gemini_live_thinking_metadata(&setup), (None, None));
+    }
+
+    #[test]
+    fn only_translation_sessions_stream_without_turns() {
+        let plain = serde_json::json!({"generationConfig": {"responseModalities": ["AUDIO"]}});
+        for (setup, model, expected) in [
+            (&plain, "gemini-4-live-translate", true),
+            (&plain, "gemini-3.5-live-translate-preview", true),
+            (&plain, "gemini-3.5-transcribe-live", false),
+            (&plain, "gemini-3.8-live", false),
+            (
+                &serde_json::json!({"generationConfig": {"translationConfig": {"targetLanguageCode": "ko"}}}),
+                "tuned-model",
+                true,
+            ),
+            (
+                &serde_json::json!({"generation_config": {"translation_config": {}}}),
+                "tuned-model",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                gemini_translates_continuously(setup, Some(model)),
+                expected,
+                "{model}"
+            );
+        }
     }
 
     #[test]

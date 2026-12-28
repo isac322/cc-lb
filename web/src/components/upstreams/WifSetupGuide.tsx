@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   ExternalLink,
   Minus,
   X,
@@ -17,14 +16,8 @@ import {
   type WifTargetProvider,
 } from '../../lib/api';
 import { PROVIDER_LABELS, type ProviderFamily } from '../../lib/providers';
-import { useCopyButton } from '../../lib/useCopyButton';
-import {
-  Button,
-  buttonClassName,
-  cx,
-  Notice,
-  Skeleton,
-} from '../ui/primitives';
+import { CodeBlock, CopyField } from '../kit/CopyField';
+import { buttonClassName, cx, Notice, Skeleton } from '../ui/primitives';
 
 /** Render inline backtick spans from backend guide copy as styled <code> tags. */
 function renderInlineCode(text: string): ReactNode {
@@ -44,7 +37,7 @@ function renderInlineCode(text: string): ReactNode {
   );
 }
 
-function FieldCopyRow({
+function RegistrationField({
   label,
   value,
   copyable,
@@ -55,27 +48,16 @@ function FieldCopyRow({
   copyable: boolean;
   hint?: string | null;
 }) {
-  const { copied, copy } = useCopyButton();
+  if (copyable) {
+    return <CopyField label={label} value={value} note={hint ?? undefined} />;
+  }
   return (
-    <div className="flex min-w-0 items-center justify-between gap-2 rounded-sm border border-subtle bg-bg px-2.5 py-1.5">
-      <div className="min-w-0">
-        <div className="text-caption font-medium text-text-faint">{label}</div>
-        <div className="break-all font-mono text-data text-text">{value}</div>
-        {hint ? (
-          <div className="text-caption text-text-muted">{hint}</div>
-        ) : null}
+    <div className="min-w-0">
+      <div className="text-label text-text-muted">{label}</div>
+      <div className="mt-0.5 font-mono text-[0.8125rem] leading-5 text-text wrap-anywhere">
+        {value}
       </div>
-      {copyable ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={`Copy ${label}`}
-          iconLeft={copied ? <Check className="text-ok" /> : <Copy />}
-          onClick={() => void copy(value)}
-        >
-          {copied ? 'Copied' : 'Copy'}
-        </Button>
-      ) : null}
+      {hint ? <div className="text-caption text-text-faint">{hint}</div> : null}
     </div>
   );
 }
@@ -90,45 +72,30 @@ function StepCliBlock({
   defaultExpanded: boolean;
 }) {
   const [open, setOpen] = useState(defaultExpanded);
-  const { copied, copy } = useCopyButton();
+  const Chevron = open ? ChevronDown : ChevronRight;
 
   useEffect(() => {
     setOpen(defaultExpanded);
   }, [defaultExpanded]);
 
   return (
-    <div className="pt-1">
+    <div className="flex flex-col items-start gap-2">
       <SdkButton
         type="button"
-        className="inline-flex min-h-7 max-md:min-h-10 items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+        className="inline-flex min-h-8 items-center gap-1.5 rounded-xs text-body-sm font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-lg:min-h-11"
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
       >
-        {open ? (
-          <ChevronDown className="size-3.5" aria-hidden="true" />
-        ) : (
-          <ChevronRight className="size-3.5" aria-hidden="true" />
-        )}
+        <Chevron className="size-4" strokeWidth={1.75} aria-hidden="true" />
         {label}
       </SdkButton>
       {open ? (
-        <div className="mt-1.5 overflow-hidden rounded-sm border border-subtle bg-bg">
-          <div className="flex items-center justify-between border-b border-subtle px-2.5 py-1 text-caption text-text-muted">
-            <span>CLI</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={`Copy ${label}`}
-              iconLeft={copied ? <Check className="text-ok" /> : <Copy />}
-              onClick={() => void copy(command)}
-            >
-              {copied ? 'Copied' : 'Copy'}
-            </Button>
-          </div>
-          <pre className="overflow-x-auto p-2.5 font-mono text-data text-text">
-            {command}
-          </pre>
-        </div>
+        <CodeBlock
+          className="w-full"
+          label="Command"
+          code={command}
+          copyLabel={`Copy ${label}`}
+        />
       ) : null}
     </div>
   );
@@ -218,23 +185,22 @@ export function WifSetupGuide({
   }, [identityId, resolvedTargetProvider, exchangeKind, onInspectChange]);
 
   return (
-    <div className="well flex flex-col gap-3.5 p-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-label text-text">
-            {displayLabel ?? PROVIDER_LABELS[provider]} console steps
-          </div>
-          <div className="text-caption text-text-faint">
-            Using{' '}
-            <span className="font-mono text-text-muted">{identityId}</span>
-          </div>
-        </div>
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <p className="min-w-0 text-body text-text-muted">
+          In the {displayLabel ?? PROVIDER_LABELS[provider]} console, trust the
+          identity{' '}
+          <span className="font-mono text-[0.8125rem] text-text">
+            {identityId}
+          </span>
+          .
+        </p>
         {activeData ? (
           <a
             href={activeData.console_url}
             target="_blank"
             rel="noopener noreferrer"
-            className={cx(buttonClassName('secondary', 'sm'), 'shrink-0')}
+            className={cx(buttonClassName(), 'shrink-0')}
           >
             {activeData.console_label}
             <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.75} />
@@ -254,7 +220,7 @@ export function WifSetupGuide({
                 'This identity is incompatible with the selected provider.'}
             </div>
             {activeData.recommended_alternative ? (
-              <div className="mt-1 text-caption text-text-muted">
+              <div className="mt-1 text-body-sm">
                 {activeData.recommended_alternative}
               </div>
             ) : null}
@@ -263,8 +229,8 @@ export function WifSetupGuide({
           <>
             {!activeData.probe_ok && activeData.probe_error ? (
               <Notice tone="info">
-                Live Stage 1 claim lookup unavailable ({activeData.probe_error}
-                ). Showing guidance from deployment configuration.
+                The identity could not be read live ({activeData.probe_error}).
+                These steps use the server settings instead.
               </Notice>
             ) : null}
 
@@ -274,34 +240,31 @@ export function WifSetupGuide({
               </Notice>
             ))}
 
-            <ol className="flex flex-col gap-3.5">
+            <ol className="flex flex-col gap-5">
               {activeData.registration_steps.map((step, index) => (
                 <li
                   key={step.title}
-                  className="relative flex items-start gap-2.5"
+                  className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-x-3"
                 >
-                  {index < activeData.registration_steps.length - 1 ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute left-[9px] top-5 -bottom-3.5 w-px bg-overlay-4"
-                    />
-                  ) : null}
-                  <span className="relative mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg text-caption font-medium tabular-nums text-text-muted">
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-6 items-center justify-center rounded-full bg-raise text-caption tabular-nums text-text-muted"
+                  >
                     {index + 1}
                   </span>
-                  <div className="min-w-0 flex-1 flex flex-col gap-1.5">
-                    <div className="text-body-sm font-medium text-text leading-5">
-                      {renderInlineCode(step.title)}
+                  <div className="flex min-w-0 flex-col gap-2 pt-0.5">
+                    <div className="text-body font-medium text-text">
+                      {renderInlineCode(step.title.replace(/^Step \d+ · /, ''))}
                     </div>
                     {step.action ? (
-                      <div className="text-caption text-text-muted">
+                      <div className="max-w-[65ch] text-body-sm text-text-muted">
                         {renderInlineCode(step.action)}
                       </div>
                     ) : null}
                     {step.fields.length > 0 ? (
-                      <div className="grid grid-cols-1 gap-1.5 pt-0.5">
+                      <div className="flex flex-col gap-3">
                         {step.fields.map((field) => (
-                          <FieldCopyRow
+                          <RegistrationField
                             key={`${step.title}:${field.label}`}
                             label={field.label}
                             value={field.value}
@@ -312,7 +275,7 @@ export function WifSetupGuide({
                       </div>
                     ) : null}
                     {step.note ? (
-                      <div className="text-caption text-text-faint">
+                      <div className="max-w-[65ch] text-body-sm text-text-faint">
                         {renderInlineCode(step.note)}
                       </div>
                     ) : null}
@@ -341,8 +304,22 @@ const STAGE_META: ReadonlyArray<{
 }> = [
   { key: 'stage1', label: 'Workload token' },
   { key: 'stage2', label: 'Provider exchange' },
-  { key: 'stage3', label: 'API probe' },
+  { key: 'stage3', label: 'Test request' },
 ];
+
+const STAGE_RESULT: Record<
+  WifPreflightStageResult['status'],
+  { Icon: typeof Check; word: string; tone: string }
+> = {
+  passed: { Icon: Check, word: 'passed', tone: 'text-traffic-success-text' },
+  failed: { Icon: X, word: 'failed', tone: 'text-danger-text' },
+  unverified: {
+    Icon: AlertTriangle,
+    word: 'not verified',
+    tone: 'text-warn-text',
+  },
+  skipped: { Icon: Minus, word: 'skipped', tone: 'text-text-faint' },
+};
 
 export function WifPreflightStages({
   stages,
@@ -368,76 +345,37 @@ export function WifPreflightStages({
 
   return (
     <div
-      className="well flex flex-col gap-2 p-2.5"
+      className="flex flex-col gap-3"
       data-testid="wif-preflight-stages"
       role={verdict === 'failed' ? 'alert' : 'status'}
       aria-live={verdict === 'failed' ? 'assertive' : 'polite'}
     >
-      <div className="flex flex-wrap items-center gap-1.5">
+      <ol className="flex flex-col gap-1.5">
         {STAGE_META.map(({ key, label }) => {
           const item = stages[key];
-          const pillClass =
-            item.status === 'passed'
-              ? 'border-traffic-success/40 bg-traffic-success/10 text-traffic-success-text'
-              : item.status === 'failed'
-                ? 'border-danger/40 bg-danger/10 text-danger-text'
-                : item.status === 'unverified'
-                  ? 'border-warn/40 bg-warn/10 text-warn-text'
-                  : 'border-subtle bg-panel text-text-faint';
-          const Icon =
-            item.status === 'passed'
-              ? Check
-              : item.status === 'failed'
-                ? X
-                : item.status === 'unverified'
-                  ? AlertTriangle
-                  : Minus;
-          const srStatus =
-            item.status === 'passed'
-              ? 'passed'
-              : item.status === 'failed'
-                ? 'failed'
-                : item.status === 'unverified'
-                  ? 'unverified'
-                  : 'skipped';
+          const { Icon, word, tone } = STAGE_RESULT[item.status];
+          const explain =
+            item.status === 'failed' || item.status === 'unverified';
           return (
-            <span
-              key={key}
-              className={cx(
-                'inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-caption font-medium tabular-nums',
-                pillClass,
-              )}
-              title={`${item.detail}${item.summary ? ` (${item.summary})` : ''}`}
-            >
+            <li key={key} className="flex items-start gap-2 text-body-sm">
               <Icon
-                className="size-3 shrink-0"
+                className={cx('mt-px size-4 shrink-0', tone)}
                 strokeWidth={1.75}
                 aria-hidden="true"
               />
-              <span className="sr-only">{srStatus}: </span>
-              {label}
-            </span>
+              <span className="min-w-0 text-text-muted wrap-anywhere">
+                <span className="font-medium text-text">{label}</span>{' '}
+                <span className={tone}>{word}</span>
+                {explain
+                  ? `. ${item.detail}${item.summary ? ` (${item.summary})` : ''}`
+                  : item.summary
+                    ? `, ${item.summary}`
+                    : ''}
+              </span>
+            </li>
           );
         })}
-      </div>
-      {STAGE_META.map(({ key, label }) => {
-        const item = stages[key];
-        if (item.status !== 'failed' && item.status !== 'unverified') {
-          return null;
-        }
-        return (
-          <div
-            key={`${key}-detail`}
-            className={cx(
-              'text-caption',
-              item.status === 'failed' ? 'text-danger-text' : 'text-warn-text',
-            )}
-          >
-            <span className="font-medium">{label}:</span> {item.detail}
-            {item.summary ? ` (${item.summary})` : ''}
-          </div>
-        );
-      })}
+      </ol>
       {showTrailingDetail ? (
         <Notice tone="danger" role="alert">
           {detail}

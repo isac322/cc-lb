@@ -36,7 +36,7 @@ pub fn canonical_model_id(provider: Provider, requested: &str) -> &str {
 ///
 /// Known models delegate to the isolated provider adapter registry (`AnthropicProviderAdapter`
 /// in `cc-lb-provider-anthropic` owns Anthropic's threshold table). Unknown models default to
-/// 1,024 tokens with a warning log.
+/// 1,024 tokens, with one warning per model.
 ///
 /// # Examples
 ///
@@ -52,7 +52,10 @@ pub fn cache_threshold_tokens(canonical: &str) -> usize {
     {
         return threshold;
     }
-    tracing::warn!(model = %canonical, "unknown model, defaulting cache threshold to 1024");
+    static WARNED: cc_lb_provider_spi::WarnOnce = cc_lb_provider_spi::WarnOnce::new();
+    if WARNED.first(canonical) {
+        tracing::warn!(model = %canonical, "unknown model, defaulting cache threshold to 1024");
+    }
     1024
 }
 
@@ -184,8 +187,14 @@ mod tests {
     }
 
     #[test]
-    fn claude55_models_are_dateless_canonical_with_512_threshold() {
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+    fn claude55_and_56_models_are_dateless_canonical_with_512_threshold() {
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
             assert_eq!(canonical_model_id(Provider::Anthropic, model), model);
             assert_eq!(cache_threshold_tokens(model), 512);
         }

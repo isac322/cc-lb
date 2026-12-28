@@ -14,14 +14,14 @@ export const TIME_PRESET_SECONDS: Record<TimePreset, number> = {
   '7d': 7 * 24 * 3600,
 };
 
-export const ALL_TIME_PRESET = { value: 'all', label: 'All time' } as const;
+export const ALL_TIME_PRESET = { value: 'all', label: 'All' } as const;
 
 export const TIME_PRESET_OPTIONS: readonly {
   value: TimePreset;
   label: string;
 }[] = TIME_PRESETS.map((value) => ({ value, label: value }));
 
-/** Presets plus a trailing "All time", for pages with unbounded history. */
+/** Presets plus a trailing "All", for pages with unbounded history. */
 export const TIME_PRESET_OPTIONS_WITH_ALL: readonly {
   value: TimePreset | 'all';
   label: string;
@@ -29,7 +29,7 @@ export const TIME_PRESET_OPTIONS_WITH_ALL: readonly {
 
 // Shared persisted range for surfaces whose selection is not owned by the
 // URL (embedded charts, dialogs). URL-driven pages keep their own search
-// param — Logs in particular keeps its "All" default and never uses this.
+// param — Logs in particular keeps its own default and never uses this.
 const SHARED_TIME_RANGE_KEY = 'cclb.timeRange';
 const DEFAULT_SHARED_TIME_RANGE: TimePreset = '7d';
 

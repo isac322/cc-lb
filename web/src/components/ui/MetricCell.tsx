@@ -38,7 +38,8 @@ function MetricStack({
  * One request-table metric (latency, tokens, cost): the total on top and its
  * composition as a thin stacked bar underneath, scaled within the cell. Hover
  * opens `popover`; the cell is a button, so keyboard users open the same
- * breakdown with Enter or Space. Clicks never reach the row.
+ * breakdown with Enter or Space, and a tap opens it on touch. A mouse click
+ * opens the row, like everywhere else in it.
  */
 export function MetricCell({
   className,
@@ -63,13 +64,17 @@ export function MetricCell({
   children: ReactNode;
 }) {
   return (
-    <td
-      className={cx('p-0 text-right whitespace-nowrap', className)}
-      onClick={(event) => event.stopPropagation()}
-    >
-      <Hint label={popover} openOnFocus={false}>
+    <td className={cx('p-0 text-right whitespace-nowrap', className)}>
+      <Hint
+        label={popover}
+        side="bottom"
+        openOnFocus={false}
+        stopClickPropagation={false}
+        ignoreMouseClick
+      >
         <button
           type="button"
+          data-row-click=""
           aria-label={label}
           aria-describedby={describedBy}
           className="block w-full min-w-18 cursor-help rounded-sm border-0 bg-transparent px-3 py-1.5 text-inherit [text-align:inherit] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
@@ -84,12 +89,22 @@ export function MetricCell({
 }
 
 /** A metric the request never recorded: a dash over an empty bar slot. */
-export function EmptyMetricCell({ className }: { className?: string }) {
+export function EmptyMetricCell({
+  label,
+  className,
+}: {
+  /** What is missing, for screen readers. */
+  label: string;
+  className?: string;
+}) {
   return (
     <td className={cx('p-0 text-right whitespace-nowrap', className)}>
       <span className="block min-w-18 px-3 py-1.5">
         <MetricStack segments={[]}>
-          <span className="text-text-faint">—</span>
+          <span className="text-text-faint">
+            <span aria-hidden="true">—</span>
+            <span className="sr-only">{label}</span>
+          </span>
         </MetricStack>
       </span>
     </td>

@@ -1,10 +1,18 @@
 #![forbid(unsafe_code)]
 
 pub mod gemini_target;
+pub mod muse;
 
 pub use gemini_target::{
     GeminiOAuthOperation, GeminiOAuthTarget, GeminiOperationFamily, GeminiProjectPolicy,
     resolve_gemini_oauth_target,
+};
+
+pub use muse::{
+    MUSE_DEVICE_AUTHORIZATION_URL, MUSE_DEVICE_GRANT, MUSE_DEVICE_TOKEN_URL,
+    MUSE_KEY_EXCHANGE_API_VERSION, MUSE_KEY_EXCHANGE_URL, MUSE_OAUTH_CLIENT_ID, MuseImportError,
+    MuseImportedGrant, MuseKeyExchange, MuseTokenGrant, muse_account_id, muse_api_origin,
+    parse_muse_import,
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

@@ -24,5 +24,6 @@ proptest.workspace = true
 
 
 [dev-dependencies]
+cc-lb-clock = { path = "../../crates/cc-lb-clock" }
 cc-lb-engine = { path = "../../crates/cc-lb-engine" }
 cc-lb-workspace-hack.workspace = true

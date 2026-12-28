@@ -201,6 +201,7 @@ async fn list_and_detail_include_follow_up_at_turn_boundary_like_summary_async()
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
@@ -316,6 +317,7 @@ async fn list_and_detail_include_follow_up_at_subsecond_ttl_boundary_async() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });

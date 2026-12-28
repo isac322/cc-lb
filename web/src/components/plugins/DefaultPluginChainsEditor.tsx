@@ -1,12 +1,8 @@
-import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
-import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
-import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
-import { type ReactNode, useMemo, useState } from 'react';
-import { toast } from 'sonner';
+import { type ReactNode, useMemo, useRef, useState } from 'react';
+import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { reportFailure } from '../../lib/errors';
 import {
-  type ChainSlot,
   type DefaultPluginChainEntry,
   type PluginEntry,
   useDefaultPluginChain,
@@ -16,675 +12,364 @@ import {
   useReorderDefaultChain,
   useReplaceDefaultShape,
 } from '../../lib/queries';
-import { undoToast } from '../../lib/undoToast';
-import { HelpIcon } from '../ui/HelpIcon';
+import { undoToast } from '../kit/undoToast';
+import { LoadFailure } from '../ui/LoadFailure';
+import { cx, Skeleton } from '../ui/primitives';
 import {
-  Badge,
-  Button,
-  buttonClassName,
-  Card,
-  cx,
-  IconButton,
-  Notice,
-  Section,
-  Skeleton,
-  Spinner,
-} from '../ui/primitives';
+  AddFilterMenu,
+  ChainAdd,
+  ChainNode,
+  ChainPath,
+  ChainStep,
+  ShapeChoice,
+} from './slots/ChainPath';
+import { pluginSummary, supportsSlot } from './slots/model';
+import { useSteadyMoves } from './slots/useSteadyMoves';
 
-function pluginSupportsSlot(plugin: PluginEntry, slot: ChainSlot): boolean {
-  return Boolean(plugin.supported_slots?.includes(slot));
+/** Filters share their revisions, so only the last change can be undone. */
+export const FILTERS_UNDO = 'plugin-defaults:router';
+const SHAPE_UNDO = 'plugin-defaults:shape';
+const NO_EDIT = 'You need permission to change plugin chains.';
+
+function inOrder(entries: readonly DefaultPluginChainEntry[] | undefined) {
+  return [...(entries ?? [])].sort((a, b) => a.order - b.order);
 }
 
-function DefaultRadioMark({ isMutating }: { isMutating: boolean }) {
-  if (isMutating) {
-    return <Spinner className="size-3.5 text-accent" />;
-  }
-  return (
-    <span className="flex size-4 items-center justify-center rounded-full border border-subtle-strong">
-      <RadioIndicator className="size-2 rounded-full bg-accent" />
-    </span>
-  );
+function reorderBody(entries: readonly DefaultPluginChainEntry[]) {
+  return entries.map((entry, index) => ({
+    id: entry.id,
+    order: (index + 1) * 100,
+    expected_revision: entry.revision,
+  }));
 }
 
-function DefaultShapeRadioCard({
-  value,
-  name,
-  desc,
-  isBuiltin,
-  isActive,
-  isMutating,
-  disabled,
-}: {
-  value: string;
-  name: string;
-  desc: string;
-  isBuiltin?: boolean;
-  isActive: boolean;
-  isMutating: boolean;
-  disabled: boolean;
-}) {
+function PathSkeleton() {
   return (
-    <li>
-      <label
-        className={cx(
-          'flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors',
-          isActive ? 'bg-selected' : 'hover:bg-hover-bg',
-          disabled ? 'pointer-events-none control-disabled' : '',
-        )}
-      >
-        <Radio
-          className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center focus-visible:outline-2 focus-visible:outline-accent"
-          disabled={disabled}
-          value={value}
-        >
-          <DefaultRadioMark isMutating={isMutating} />
-        </Radio>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span
-              className={cx(
-                'truncate text-body font-medium',
-                disabled ? 'text-text-faint' : 'text-text',
-              )}
-            >
-              {name}
-            </span>
-            {isBuiltin ? <Badge tone="neutral">Built-in</Badge> : null}
-          </div>
-          <div
-            className={cx(
-              'mt-0.5 text-body-sm',
-              disabled ? 'text-text-faint' : 'text-text-muted',
-            )}
-          >
-            {desc}
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading defaults for new principals"
+      className="flex flex-col gap-6"
+    >
+      {['w-20', 'w-56', 'w-64', 'w-48', 'w-24', 'w-40'].map((width) => (
+        <div key={width} className="grid grid-cols-[1.25rem_1fr] gap-x-4">
+          <Skeleton className="mx-auto mt-1.5 size-2 rounded-full" />
+          <div className="flex flex-col gap-2">
+            <Skeleton className={cx('h-4', width)} />
+            <Skeleton className="h-4 w-full max-w-md" />
           </div>
         </div>
-      </label>
-    </li>
+      ))}
+    </div>
   );
 }
 
-function DefaultRouterChainEditor({
+/** What every new principal starts with, edited in place with Undo. */
+export function DefaultPluginChainsEditor({
   onNavigateToPlugin,
-  className,
 }: {
   onNavigateToPlugin?: (id: string) => void;
-  className?: string;
 }) {
   const canEdit = useOrdinaryPermission()('plugin_chains:update');
-  const chain = useDefaultPluginChain('router');
+  const router = useDefaultPluginChain('router');
+  const shape = useDefaultPluginChain('shape');
   const registry = usePluginRegistry();
   const insert = useInsertDefaultChainEntry();
   const reorder = useReorderDefaultChain();
-  const del = useDeleteDefaultChainEntry();
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const remove = useDeleteDefaultChainEntry();
+  const replaceShape = useReplaceDefaultShape();
+  const [savingShape, setSavingShape] = useState<string | null>();
+  const steadyMoves = useSteadyMoves();
+  const pathRef = useRef<HTMLDivElement>(null);
+  // One write at a time. The pending state arrives a render late, so a quick
+  // second click would pass it.
+  const writing = useRef(false);
 
-  const entries = useMemo<DefaultPluginChainEntry[]>(
-    () => [...(chain.data?.entries ?? [])].sort((a, b) => a.order - b.order),
-    [chain.data],
+  const steps = useMemo(() => inOrder(router.data?.entries), [router.data]);
+  const shapeEntry = useMemo(
+    () => inOrder(shape.data?.entries)[0],
+    [shape.data],
   );
-  const registryEntries = registry.data?.entries ?? [];
-  const routerPlugins = useMemo(
-    () => registryEntries.filter((p) => pluginSupportsSlot(p, 'router')),
-    [registryEntries],
+  const plugins = registry.data?.entries ?? [];
+  const byId = new Map(plugins.map((plugin) => [plugin.id, plugin]));
+  const nameOf = (id: string) => byId.get(id)?.name ?? id;
+
+  // Without the library the path still shows, with IDs for names.
+  const queries = isPermissionDenied(registry.error)
+    ? [router, shape]
+    : [router, shape, registry];
+  const failed = queries.filter(
+    (query) => query.isError && query.data === undefined,
   );
-
-  const isBusy = insert.isPending || reorder.isPending || del.isPending;
-  const insertingPluginId = insert.isPending
-    ? (insert.variables?.wasm_registry_id ?? null)
-    : null;
-  const deletingEntryId = del.isPending ? (del.variables?.id ?? null) : null;
-  const initialError = chain.isError && chain.data === undefined;
-  const loading = chain.isLoading && chain.data === undefined;
-
-  const swapAndReorder = (indexA: number, indexB: number) => {
-    if (isBusy) return;
-    const itemA = entries[indexA];
-    const itemB = entries[indexB];
-    if (!itemA || !itemB) return;
-    const next = [...entries];
-    next[indexA] = itemB;
-    next[indexB] = itemA;
-    reorder.mutate(
-      next.map((entry, idx) => ({
-        id: entry.id,
-        order: (idx + 1) * 100,
-        expected_revision: entry.revision,
-      })),
+  if (failed.length > 0) {
+    return (
+      <LoadFailure
+        what="the defaults"
+        error={failed[0]?.error}
+        onRetry={() => {
+          for (const query of failed) void query.refetch();
+        }}
+      />
     );
+  }
+
+  // Also while offline: an empty path would claim there are no defaults.
+  if (queries.some((query) => query.data === undefined)) {
+    return <PathSkeleton />;
+  }
+
+  const busy = insert.isPending || reorder.isPending || remove.isPending;
+  const progress = insert.isPending
+    ? 'Adding the filter'
+    : remove.isPending
+      ? 'Removing the filter'
+      : reorder.isPending
+        ? 'Moving the filter'
+        : replaceShape.isPending
+          ? 'Changing the shape'
+          : '';
+
+  const start = () => {
+    if (busy || writing.current) return false;
+    writing.current = true;
+    return true;
+  };
+  const onSettled = () => {
+    writing.current = false;
   };
 
   const addFilter = (plugin: PluginEntry) => {
-    if (isBusy) return;
+    if (!start()) return;
     insert.mutate(
+      { slot: 'router', wasm_registry_id: plugin.id, position: 'last' },
       {
-        slot: 'router',
-        wasm_registry_id: plugin.id,
-        position: 'last',
-      },
-      {
-        onSuccess: (created) => {
-          setPickerOpen(false);
+        onSettled,
+        onSuccess: (created) =>
           undoToast({
-            message: `Added ${plugin.name} to default router chain`,
+            key: FILTERS_UNDO,
+            message: `${plugin.name} added`,
             onUndo: () =>
-              del.mutate(
-                { id: created.id, revision: created.revision },
-                {
-                  onSuccess: () =>
-                    toast.success(`Removed ${plugin.name} from default chain`),
-                },
-              ),
+              remove.mutate({ id: created.id, revision: created.revision }),
+          }),
+      },
+    );
+  };
+
+  const moveStep = (index: number, direction: -1 | 1) => {
+    const entry = steps[index];
+    const other = steps[index + direction];
+    if (!entry || !other || !start()) return;
+    const next = [...steps];
+    next[index] = other;
+    next[index + direction] = entry;
+    reorder.mutate(reorderBody(next), {
+      onSettled,
+      onSuccess: (saved) =>
+        undoToast({
+          key: FILTERS_UNDO,
+          message: `${nameOf(entry.wasm_registry_id)} is now step ${index + direction + 1}`,
+          onUndo: () => {
+            const byEntryId = new Map(
+              saved.entries.map((item) => [item.id, item]),
+            );
+            reorder.mutate(
+              reorderBody(steps.map((item) => byEntryId.get(item.id) ?? item)),
+            );
+          },
+        }),
+    });
+  };
+
+  const removeStep = (index: number) => {
+    const entry = steps[index];
+    if (!entry || !start()) return;
+    const before = steps[index + 1]?.id;
+    const after = steps[index - 1]?.id;
+    remove.mutate(
+      { id: entry.id, revision: entry.revision },
+      {
+        onSettled,
+        onSuccess: () => {
+          pathRef.current?.focus({ preventScroll: true });
+          undoToast({
+            key: FILTERS_UNDO,
+            message: `${nameOf(entry.wasm_registry_id)} removed`,
+            onUndo: () =>
+              insert.mutate({
+                slot: 'router',
+                wasm_registry_id: entry.wasm_registry_id,
+                config: entry.config,
+                position: before ? { before } : after ? { after } : 'first',
+              }),
           });
         },
       },
     );
   };
 
-  const removeFilter = (entry: DefaultPluginChainEntry, name: string) => {
-    if (isBusy) return;
-    const index = entries.findIndex((item) => item.id === entry.id);
-    const beforeId =
-      index >= 0 && index + 1 < entries.length
-        ? entries[index + 1]?.id
-        : undefined;
-    const afterId = index > 0 ? entries[index - 1]?.id : undefined;
-    const restorePosition: 'first' | { before: string } | { after: string } =
-      beforeId ? { before: beforeId } : afterId ? { after: afterId } : 'first';
-
-    del.mutate(
-      { id: entry.id, revision: entry.revision },
-      {
-        onSuccess: () =>
-          undoToast({
-            message: `Removed ${name} from default router chain`,
-            onUndo: () =>
-              insert.mutate(
-                {
-                  slot: 'router',
-                  wasm_registry_id: entry.wasm_registry_id,
-                  config: entry.config,
-                  position: restorePosition,
-                },
-                {
-                  onSuccess: () =>
-                    toast.success(`Restored ${name} to default router chain`),
-                },
-              ),
-          }),
-      },
-    );
-  };
-
-  const subtitle = loading ? (
-    <Skeleton as="span" className="block h-4 w-44" />
-  ) : initialError ? (
-    'Unavailable'
-  ) : entries.length === 0 ? (
-    'No filters · new principals start with an empty router chain'
-  ) : (
-    <span className="tabular-nums">
-      {entries.length} {entries.length === 1 ? 'filter' : 'filters'} · copied in
-      order when creating principals
-    </span>
-  );
-
-  const addFilterAction =
-    !initialError && !loading ? (
-      <Popover
-        open={pickerOpen}
-        onOpenChange={(open, details) => {
-          if (!open && insert.isPending) {
-            details.cancel();
-            return;
-          }
-          setPickerOpen(open);
-        }}
-      >
-        <PopoverTrigger
-          disabled={isBusy}
-          className={cx(
-            buttonClassName('secondary', 'sm'),
-            isBusy && 'control-disabled',
-          )}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {insert.isPending ? (
-            <>
-              <Spinner className="size-3.5" />
-              <span>Adding...</span>
-            </>
-          ) : (
-            <>
-              <Plus className="size-3.5" aria-hidden="true" />
-              <span>Add filter</span>
-            </>
-          )}
-        </PopoverTrigger>
-
-        <PopoverContent
-          align="end"
-          sideOffset={6}
-          collisionPadding={5}
-          aria-label="Add filter"
-          className="glass-strong z-50 w-72 rounded-md p-1"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {routerPlugins.length === 0 ? (
-            <div className="px-2 py-2 text-body-sm text-text-muted">
-              No router plugins available.
-            </div>
-          ) : (
-            routerPlugins.map((plugin) => {
-              const inChain = entries.some(
-                (e) => e.wasm_registry_id === plugin.id,
-              );
-              const isInserting = insertingPluginId === plugin.id;
-              const disabled = inChain || isBusy;
-              return (
-                <SdkButton
-                  key={plugin.id}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => addFilter(plugin)}
-                  className={cx(
-                    'flex w-full flex-col gap-0.5 rounded-sm px-2 py-1.5 text-left text-body transition-colors',
-                    'hover:bg-overlay-2 disabled:control-disabled focus-visible:outline-2 focus-visible:outline-accent',
-                    isInserting && 'cursor-progress',
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={cx(
-                        'truncate font-medium',
-                        disabled ? 'text-text-faint' : 'text-text',
-                      )}
-                    >
-                      {plugin.name}
-                    </span>
-                    {isInserting ? (
-                      <Spinner className="size-3 text-text-faint" />
-                    ) : inChain ? (
-                      <span className="shrink-0 text-caption text-text-faint">
-                        In chain
-                      </span>
-                    ) : null}
-                  </div>
-                  <span className="truncate text-caption text-text-faint">
-                    {plugin.metadata?.purpose ??
-                      (plugin.description ||
-                        plugin.label ||
-                        'Custom router filter')}
-                  </span>
-                </SdkButton>
-              );
-            })
-          )}
-        </PopoverContent>
-      </Popover>
-    ) : null;
-
-  return (
-    <Section
-      className={className}
-      title="Router"
-      subtitle={subtitle}
-      action={canEdit ? addFilterAction : undefined}
-      titleAddon={
-        <HelpIcon
-          label="Default router chain info"
-          text="Copied onto newly created principals (manual creation and Federation JIT provisioning). Existing principals are not modified."
-        />
-      }
-    >
-      {initialError ? (
-        <Notice
-          tone="danger"
-          title="Could not load default router chain"
-          action={
-            <Button size="sm" onClick={() => void chain.refetch()}>
-              Retry
-            </Button>
-          }
-        >
-          Check the admin connection and try again.
-        </Notice>
-      ) : loading ? (
-        <Card className="p-4">
-          <div className="space-y-3" aria-hidden="true">
-            <Skeleton className="h-12" />
-            <Skeleton className="h-12" />
-          </div>
-        </Card>
-      ) : (
-        <Card>
-          {isBusy ? (
-            <div
-              role="status"
-              className="flex items-center gap-2 border-b border-row px-4 py-2 text-caption text-text-faint"
-            >
-              <Spinner className="size-3" />
-              {insert.isPending
-                ? 'Adding filter...'
-                : del.isPending
-                  ? 'Removing filter...'
-                  : 'Reordering steps...'}
-            </div>
-          ) : null}
-
-          {entries.length === 0 ? (
-            <div className="px-4 py-8 text-center text-body-sm text-text-muted">
-              No default router filters — newly created principals start without
-              router filters.
-            </div>
-          ) : (
-            <ul className="divide-y divide-row">
-              {entries.map((entry, idx) => {
-                const reg = registryEntries.find(
-                  (candidate) => candidate.id === entry.wasm_registry_id,
-                );
-                const pluginName = reg?.name ?? entry.wasm_registry_id;
-                const purpose =
-                  reg?.metadata?.purpose ??
-                  reg?.description ??
-                  reg?.label ??
-                  'User-uploaded filter.';
-                return (
-                  <li
-                    key={entry.id}
-                    className="flex items-center gap-3 px-4 py-3.5 max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-0.5"
-                  >
-                    <div className="w-12 shrink-0 text-caption tabular-nums text-text-faint max-md:col-start-1 max-md:row-start-1 max-md:w-auto">
-                      Step {idx + 1}
-                    </div>
-                    <div className="min-w-0 flex-1 max-md:col-start-1 max-md:row-start-2">
-                      <div className="flex items-center gap-2">
-                        {onNavigateToPlugin && reg ? (
-                          <SdkButton
-                            type="button"
-                            className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                            onClick={() => onNavigateToPlugin(reg.id)}
-                          >
-                            {pluginName}
-                          </SdkButton>
-                        ) : reg ? (
-                          <a
-                            href={`/plugins?plugin=${reg.id}`}
-                            className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                          >
-                            {pluginName}
-                          </a>
-                        ) : (
-                          <span className="truncate text-body font-medium text-text">
-                            {pluginName}
-                          </span>
-                        )}
-                        {reg?.is_builtin ? (
-                          <Badge className="shrink-0" tone="neutral">
-                            Built-in
-                          </Badge>
-                        ) : null}
-                      </div>
-                      <div className="mt-0.5 truncate text-body-sm text-text-muted max-md:line-clamp-2 max-md:whitespace-normal">
-                        {purpose}
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1 max-md:col-start-2 max-md:row-span-2 max-md:row-start-1">
-                      <IconButton
-                        label="Move filter up"
-                        disabled={!canEdit || idx === 0 || isBusy}
-                        onClick={() => swapAndReorder(idx, idx - 1)}
-                      >
-                        <ArrowUp />
-                      </IconButton>
-                      <IconButton
-                        label="Move filter down"
-                        disabled={
-                          !canEdit || idx === entries.length - 1 || isBusy
-                        }
-                        onClick={() => swapAndReorder(idx, idx + 1)}
-                      >
-                        <ArrowDown />
-                      </IconButton>
-                      <IconButton
-                        label="Remove filter"
-                        className="hover:text-danger-text"
-                        disabled={!canEdit || isBusy}
-                        onClick={() => removeFilter(entry, pluginName)}
-                      >
-                        {deletingEntryId === entry.id ? (
-                          <Spinner className="text-danger-text" />
-                        ) : (
-                          <Trash2 />
-                        )}
-                      </IconButton>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </Card>
-      )}
-    </Section>
-  );
-}
-
-function DefaultShapeSlotEditor({ className }: { className?: string }) {
-  const canEdit = useOrdinaryPermission()('plugin_chains:update');
-  const chain = useDefaultPluginChain('shape');
-  const registry = usePluginRegistry();
-  const replaceShape = useReplaceDefaultShape();
-  const [mutatingId, setMutatingId] = useState<string | null>(null);
-
-  const entries = useMemo<DefaultPluginChainEntry[]>(
-    () => [...(chain.data?.entries ?? [])].sort((a, b) => a.order - b.order),
-    [chain.data],
-  );
-  const activeEntry = entries[0];
-  const shapeCandidates = useMemo(
-    () =>
-      (registry.data?.entries ?? []).filter((p) =>
-        pluginSupportsSlot(p, 'shape'),
-      ),
-    [registry.data],
-  );
-
-  const activeName = activeEntry
-    ? (shapeCandidates.find((c) => c.id === activeEntry.wasm_registry_id)
-        ?.name ?? activeEntry.wasm_registry_id)
-    : 'None';
-
-  const shapeWritePending = mutatingId !== null || replaceShape.isPending;
-  const initialError = chain.isError && chain.data === undefined;
-  const loading = chain.isLoading && chain.data === undefined;
-
-  const handleSelect = async (pluginId: string | null) => {
-    if (!canEdit || shapeWritePending) return;
-    const currentPluginId = activeEntry?.wasm_registry_id ?? null;
-    if (pluginId === currentPluginId) return;
-
-    setMutatingId(pluginId ?? 'none');
+  const writeShape = async (
+    pluginId: string | null,
+    current: DefaultPluginChainEntry | null | undefined,
+    config?: unknown,
+  ) => {
+    setSavingShape(pluginId);
     try {
-      await replaceShape.mutateAsync({
-        expected_entry_id: activeEntry?.id ?? null,
-        expected_revision: activeEntry?.revision ?? null,
+      const { entry } = await replaceShape.mutateAsync({
+        expected_entry_id: current?.id ?? null,
+        expected_revision: current?.revision ?? null,
         wasm_registry_id: pluginId,
+        ...(config === undefined ? {} : { config }),
       });
-      const pluginName =
-        shapeCandidates.find((c) => c.id === pluginId)?.name ?? pluginId;
-      toast.success(
-        pluginId
-          ? `Default shape set to ${pluginName}`
-          : 'Default shape cleared',
-      );
-    } catch (err) {
-      const error = err as { message?: string };
-      toast.error(
-        `Failed to update default shape: ${error?.message ?? 'Unknown error'}`,
-      );
+      return { entry };
+    } catch (error) {
+      reportFailure('The default shape was not changed', error);
+      return null;
     } finally {
-      setMutatingId(null);
+      setSavingShape(undefined);
     }
   };
 
-  const subtitle = loading ? (
-    <Skeleton as="span" className="block h-4 w-36" />
-  ) : initialError ? (
-    'Unavailable'
-  ) : (
-    <span>
-      Active default: <span className="text-text">{activeName}</span>
-    </span>
-  );
+  const chooseShape = async (pluginId: string | null) => {
+    const previous = shapeEntry;
+    if (pluginId === (previous?.wasm_registry_id ?? null) || !start()) return;
+    const saved = await writeShape(pluginId, previous);
+    onSettled();
+    if (!saved) return;
+    undoToast({
+      key: SHAPE_UNDO,
+      message: pluginId ? `${nameOf(pluginId)} set as shape` : 'Shape removed',
+      onUndo: () =>
+        void writeShape(
+          previous?.wasm_registry_id ?? null,
+          saved.entry,
+          previous?.config,
+        ),
+    });
+  };
 
   return (
-    <Section
-      className={className}
-      title="Shape"
-      subtitle={subtitle}
-      titleAddon={
-        <HelpIcon
-          label="Default shape slot info"
-          text="Transforms requests and responses for newly created principals; None leaves the router dialect unchanged."
-        />
-      }
-    >
-      {initialError ? (
-        <Notice
-          tone="danger"
-          title="Could not load default shape plugin"
-          action={
-            <Button size="sm" onClick={() => void chain.refetch()}>
-              Retry
-            </Button>
-          }
-        >
-          Check the admin connection and try again.
-        </Notice>
-      ) : loading ? (
-        <Card className="p-4">
-          <div className="space-y-3" aria-hidden="true">
-            <Skeleton className="h-12" />
-            <Skeleton className="h-12" />
-          </div>
-        </Card>
-      ) : (
-        <Card>
-          <RadioGroup
-            className="divide-y divide-row"
-            aria-label="Default shape plugin"
-            aria-busy={shapeWritePending || undefined}
-            disabled={!canEdit || shapeWritePending}
-            name="default-shape-slot"
-            onValueChange={(nextValue) => {
-              void handleSelect(nextValue === 'none' ? null : nextValue);
-            }}
-            render={<ul />}
-            value={activeEntry?.wasm_registry_id ?? 'none'}
-          >
-            <DefaultShapeRadioCard
-              value="none"
-              name="None"
-              desc="New principals start without a shape plugin."
-              isActive={!activeEntry}
-              isMutating={mutatingId === 'none'}
-              disabled={!canEdit || shapeWritePending}
-            />
-            {shapeCandidates.map((plugin) => (
-              <DefaultShapeRadioCard
-                key={plugin.id}
-                value={plugin.id}
-                name={plugin.name}
-                desc={
-                  plugin.description || plugin.label || 'Custom shape plugin'
+    <div className="flex max-w-form flex-col gap-6">
+      <p className="text-body text-pretty text-text-muted">
+        Existing principals keep what they have.
+        {canEdit ? null : ` ${NO_EDIT}`}
+      </p>
+      {/* Takes focus after a removal: the pressed button is gone by then. */}
+      <div
+        ref={pathRef}
+        tabIndex={-1}
+        className="rounded-xs outline-none"
+        aria-busy={busy || undefined}
+        onClickCapture={steadyMoves}
+      >
+        <ChainPath ariaLabel="How a new principal's request finds its upstream">
+          <ChainNode label="Request arrives" />
+          {steps.map((entry, index) => {
+            const plugin = byId.get(entry.wasm_registry_id);
+            return (
+              <ChainStep
+                key={entry.id}
+                plugin={plugin}
+                name={nameOf(entry.wasm_registry_id)}
+                position={index + 1}
+                total={steps.length}
+                busy={busy}
+                removing={remove.variables?.id === entry.id && remove.isPending}
+                disabledReason={canEdit ? undefined : NO_EDIT}
+                onOpen={
+                  onNavigateToPlugin && plugin
+                    ? () => onNavigateToPlugin(plugin.id)
+                    : undefined
                 }
-                isBuiltin={plugin.is_builtin}
-                isActive={activeEntry?.wasm_registry_id === plugin.id}
-                isMutating={mutatingId === plugin.id}
-                disabled={!canEdit || shapeWritePending}
+                onMove={(direction) => moveStep(index, direction)}
+                onRemove={() => removeStep(index)}
               />
-            ))}
-          </RadioGroup>
-        </Card>
-      )}
-    </Section>
-  );
-}
-
-export function DefaultPluginChainsEditor({
-  onNavigateToPlugin,
-}: {
-  onNavigateToPlugin?: (id: string) => void;
-}) {
-  return (
-    <div className="grid grid-cols-1 items-start gap-x-10 gap-y-10 lg:grid-cols-12">
-      <DefaultRouterChainEditor
-        className="lg:col-span-7"
-        onNavigateToPlugin={onNavigateToPlugin}
-      />
-      <DefaultShapeSlotEditor className="lg:col-span-5" />
+            );
+          })}
+          {canEdit ? (
+            <ChainAdd>
+              <AddFilterMenu
+                plugins={plugins.filter((plugin) =>
+                  supportsSlot(plugin, 'router'),
+                )}
+                usedIds={new Set(steps.map((entry) => entry.wasm_registry_id))}
+                busy={busy}
+                onAdd={addFilter}
+              />
+            </ChainAdd>
+          ) : steps.length === 0 ? (
+            <ChainNode label="No filters" />
+          ) : null}
+          <ChainNode label="If several upstreams are left, pick">
+            First available
+          </ChainNode>
+          <ChainNode last label="Before it is sent, change the request">
+            <ShapeChoice
+              plugins={plugins.filter((plugin) =>
+                supportsSlot(plugin, 'shape'),
+              )}
+              value={shapeEntry?.wasm_registry_id ?? null}
+              pendingValue={savingShape}
+              disabled={!canEdit}
+              onChange={(id) => void chooseShape(id)}
+            />
+          </ChainNode>
+        </ChainPath>
+      </div>
+      <span role="status" className="sr-only">
+        {progress}
+      </span>
     </div>
   );
 }
 
+/** The defaults in one sentence, for forms that create a principal. */
 export function DefaultPluginChainsSummary({
   editAction,
 }: {
   editAction: ReactNode;
 }) {
-  const routerChain = useDefaultPluginChain('router');
-  const shapeChain = useDefaultPluginChain('shape');
+  const router = useDefaultPluginChain('router');
+  const shape = useDefaultPluginChain('shape');
   const registry = usePluginRegistry();
 
-  const loading =
-    routerChain.isLoading || shapeChain.isLoading || registry.isLoading;
-  const hasError =
-    (routerChain.isError && routerChain.data === undefined) ||
-    (shapeChain.isError && shapeChain.data === undefined) ||
-    (registry.isError && registry.data === undefined);
-  const registryEntries = registry.data?.entries ?? [];
-  const nameOf = (id: string) =>
-    registryEntries.find((entry) => entry.id === id)?.name ?? id;
-
-  const routerNames = [...(routerChain.data?.entries ?? [])]
-    .sort((a, b) => a.order - b.order)
-    .map((entry) => nameOf(entry.wasm_registry_id));
-  const shapeEntry = [...(shapeChain.data?.entries ?? [])].sort(
-    (a, b) => a.order - b.order,
-  )[0];
+  const queries = isPermissionDenied(registry.error)
+    ? [router, shape]
+    : [router, shape, registry];
+  const failed = queries.some(
+    (query) => query.isError && query.data === undefined,
+  );
+  const loading = queries.some((query) => query.data === undefined);
+  const byId = new Map(
+    (registry.data?.entries ?? []).map((plugin) => [plugin.id, plugin]),
+  );
+  const filters = inOrder(router.data?.entries);
+  const shapeEntry = inOrder(shape.data?.entries)[0];
+  const name = (id: string) => (
+    <span title={pluginSummary(byId.get(id))}>{byId.get(id)?.name ?? id}</span>
+  );
 
   return (
-    <div className="well flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5">
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5 text-label font-medium text-text">
-          <span>New principal plugins</span>
-          <HelpIcon
-            label="Default plugins info"
-            text="Copied onto this principal when created. Changing defaults later does not modify existing principals."
-          />
-        </div>
-        <div className="mt-0.5 text-body-sm text-text-muted">
-          {loading ? (
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+      <div className="min-w-0 flex-1 basis-56">
+        <div className="text-label text-text">Starts with these plugins</div>
+        <div className="mt-0.5 text-body-sm text-text-muted wrap-anywhere">
+          {loading && !failed ? (
             <Skeleton className="mt-1 h-4 w-48" />
-          ) : hasError ? (
-            <span>Unavailable</span>
+          ) : failed ? (
+            'The defaults could not be loaded. They still apply.'
           ) : (
             <>
-              <span>
-                Router:{' '}
-                <span className="text-text">
-                  {routerNames.length > 0 ? routerNames.join(', ') : 'None'}
-                </span>
-              </span>
-              <span className="mx-1.5 text-text-faint">·</span>
-              <span>
-                Shape:{' '}
-                <span className="text-text">
-                  {shapeEntry ? nameOf(shapeEntry.wasm_registry_id) : 'None'}
-                </span>
-              </span>
+              Router filters:{' '}
+              {filters.length === 0
+                ? 'none'
+                : filters.map((entry, index) => (
+                    <span key={entry.id}>
+                      {index > 0 ? ', then ' : null}
+                      {name(entry.wasm_registry_id)}
+                    </span>
+                  ))}
+              . Shape: {shapeEntry ? name(shapeEntry.wasm_registry_id) : 'none'}
+              .
             </>
           )}
         </div>

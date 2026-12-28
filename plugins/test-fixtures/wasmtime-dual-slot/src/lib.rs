@@ -108,6 +108,16 @@ mod fixture {
         shape(req)
     }
     #[cc_lb_pdk_wasmtime::handler(
+        shape,
+        provider = "muse",
+        wire = 2,
+        description = "Shape Muse",
+        usage = "QA"
+    )]
+    pub fn shape_muse(req: ShapeRequest) -> ShapeResponse {
+        shape(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
         filter,
         provider = "openai",
         wire = 3,
@@ -135,6 +145,16 @@ mod fixture {
         usage = "QA"
     )]
     pub fn filter_xai(req: v3::FilterRequest) -> FilterResponse {
+        filter(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
+        filter,
+        provider = "muse",
+        wire = 3,
+        description = "Filter Muse",
+        usage = "QA"
+    )]
+    pub fn filter_muse(req: v3::FilterRequest) -> FilterResponse {
         filter(req)
     }
     #[cc_lb_pdk_wasmtime::handler(
@@ -168,6 +188,16 @@ mod fixture {
         response(req)
     }
     #[cc_lb_pdk_wasmtime::handler(
+        transform_response,
+        provider = "muse",
+        wire = 2,
+        description = "Muse response marker",
+        usage = "QA"
+    )]
+    pub fn response_muse(req: TransformResponseRequest) -> TransformResponseResult {
+        response(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
         transform_sse_event,
         provider = "openai",
         wire = 2,
@@ -195,6 +225,16 @@ mod fixture {
         usage = "QA"
     )]
     pub fn sse_xai(req: TransformSseEventRequest) -> TransformSseEventResult {
+        sse(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
+        transform_sse_event,
+        provider = "muse",
+        wire = 2,
+        description = "Preserve Muse SSE",
+        usage = "QA"
+    )]
+    pub fn sse_muse(req: TransformSseEventRequest) -> TransformSseEventResult {
         sse(req)
     }
 }

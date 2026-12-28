@@ -222,7 +222,7 @@ pub async fn spawn_admin_server_with_config_clock_and_auth(
         startup_config_overrides: Default::default(),
         storage: Some(storage.clone()),
         key_store: Some(key_store(storage.clone())),
-        aead: Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
+        aead: Arc::new(test_aead()),
         lifecycle: None,
         lazy_refresher: None,
         runtime: None,
@@ -338,6 +338,74 @@ pub async fn templated_sqlite_storage(path: &std::path::Path, clock: ClockHandle
     open_sqlite_existing(&url, clock)
         .await
         .expect("admin templated sqlite opens")
+}
+
+/// The key every admin test server seals credentials with.
+pub fn test_aead() -> cc_lb_aead::AeadService {
+    cc_lb_aead::AeadService::from_master_key([0; 32])
+}
+
+/// A stored sign-in that opens with the admin test key.
+pub fn sealed_oauth_tokens(upstream_id: uuid::Uuid) -> cc_lb_storage_api::OAuthTokensCreate {
+    let bundle = cc_lb_aead::OAuthTokenBundle {
+        access_token: "access".to_owned(),
+        refresh_token: "refresh".to_owned(),
+        expires_at_unix_secs: 4_000_000_000,
+        refresh_token_expires_at_unix_secs: None,
+        account_id: None,
+        project_id: Some("test-project".to_owned()),
+        oauth_profile: Default::default(),
+        scopes: Vec::new(),
+        never_refresh: false,
+        muse: None,
+    };
+    cc_lb_storage_api::OAuthTokensCreate {
+        tokens: cc_lb_aead::EncryptedOAuthTokens::encrypt(
+            &test_aead(),
+            &bundle,
+            upstream_id.as_bytes(),
+        )
+        .expect("seal test sign-in"),
+        never_refresh: false,
+    }
+}
+
+/// Creates an Anthropic subscription upstream that is able to serve.
+pub async fn create_connected_oauth_upstream(
+    server: &SpawnedAdminServer,
+    name: &str,
+) -> uuid::Uuid {
+    use cc_lb_storage_api::{UpstreamStore, UpstreamUpdate};
+
+    let (status, _, body) = server
+        .client
+        .post_json(
+            "/admin/v1/upstreams",
+            serde_json::json!({ "name": name, "kind": "anthropic_oauth" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: uuid::Uuid = body["id"]
+        .as_str()
+        .expect("created upstream has id")
+        .parse()
+        .expect("created upstream id is uuid");
+    let record = UpstreamStore::get_by_id(server.storage.as_ref(), id)
+        .await
+        .expect("read upstream")
+        .expect("upstream exists");
+    UpstreamStore::update(
+        server.storage.as_ref(),
+        id,
+        record.revision,
+        UpstreamUpdate {
+            oauth_tokens: Some(sealed_oauth_tokens(id)),
+            ..UpstreamUpdate::default()
+        },
+    )
+    .await
+    .expect("connect upstream");
+    id
 }
 
 pub async fn sqlite_storage_with_clock(

@@ -12,6 +12,8 @@ import type {
 import { ID, installFixtures, scenarios } from '../e2e/codexCreditsFixture';
 import { UI_SDK_QA_OUT_DIR, uiSdkFor } from './ui-sdk-browser';
 
+// `.or()` pairs name the layout before the 2026-12 redesign first, then the new
+// one: a base branch may still serve either.
 const args = process.argv.slice(2);
 const legacyBaseline = args.includes('--legacy-baseline');
 const [appRoot, outputRoot, sourceSha, portArg = '5174'] = args.filter((arg) => arg !== '--legacy-baseline');
@@ -64,33 +66,43 @@ try {
         const page = await context.newPage();
         await installFixtures(page, scenarios[0].observations);
         await page.goto(`http://127.0.0.1:${port}/`);
-        const overview = page.getByTestId('upstream-usage-row');
+        const overview = page
+          .getByTestId('upstream-usage-row')
+          .or(page.locator('main').getByRole('link', { name: 'Codex credit fixture', exact: true }));
         await expect(overview).toHaveCount(1);
-        await expect(overview.getByRole('meter', { name: '5h window used', exact: true })).toHaveAttribute('aria-valuenow', '25');
-        await expect(overview.getByRole('meter', { name: '7d window used', exact: true })).toHaveAttribute('aria-valuenow', '50');
+        await expect(page.getByRole('meter', { name: /^(5h window used|5-hour limit)$/ })).toHaveAttribute('aria-valuenow', '25');
+        await expect(page.getByRole('meter', { name: /^(7d window used|Weekly limit)$/ })).toHaveAttribute('aria-valuenow', '50');
+        const credits = page.getByTestId('codex-credit-facts').or(page.locator('[data-slot="credits"]'));
         const sdk = legacyBaseline ? undefined : uiSdkFor(page);
-        if (sdk) {
-          await expect.poll(() => sdk.read({ component: 'radio', label: 'Usage range', selectedLabel: '7d' }), {
-            message: 'The SDK Usage range should show the default 7d period',
+        // Phones choose the range from a select in the new layout.
+        if (sdk && width >= 640) {
+          await expect.poll(async () => [
+            ...await sdk.read({ component: 'radio', label: 'Usage range', selectedLabel: '7d' }),
+            ...await sdk.read({ component: 'radio', label: 'Time range', selectedLabel: '7d' }),
+          ], {
+            message: 'The SDK time range should show the default 7d period',
           }).toHaveLength(1);
         }
         await page.screenshot({ path: resolve(outputRoot, `${width}-overview.png`), fullPage: true });
-        const overviewCredits = await page.getByTestId('codex-credit-facts').count();
+        const overviewCredits = await credits.count();
         await overview.click();
         await expect(page).toHaveURL(
           (url) => url.pathname === '/upstreams' && url.searchParams.get('selectedId') === ID,
         );
         const detail = page.getByTestId('quota-snapshot-grid');
         await expect(detail).toBeVisible();
-        await expect(detail.getByRole('meter', { name: '5h', exact: true })).toHaveAttribute('aria-valuenow', '25');
-        await expect(detail.getByRole('meter', { name: '7d', exact: true })).toHaveAttribute('aria-valuenow', '50');
+        await expect(detail.getByRole('meter', { name: /^(5h|5-hour limit)$/ })).toHaveAttribute('aria-valuenow', '25');
+        await expect(detail.getByRole('meter', { name: /^(7d|Weekly limit)$/ })).toHaveAttribute('aria-valuenow', '50');
         if (sdk) {
-          await expect.poll(() => sdk.read({ component: 'switch', label: 'Enabled', state: { checked: true } }), {
+          await expect.poll(async () => [
+            ...await sdk.read({ component: 'switch', label: 'Enabled', state: { checked: true } }),
+            ...await sdk.read({ component: 'switch', label: 'Use Codex credit fixture', state: { checked: true } }),
+          ], {
             message: 'The SDK should report the selected Codex upstream as enabled',
           }).toHaveLength(1);
         }
         await page.screenshot({ path: resolve(outputRoot, `${width}-detail.png`), fullPage: true });
-        return { width, overviewCreditSummaries: overviewCredits, detailCreditSummaries: await page.getByTestId('codex-credit-facts').count() };
+        return { width, overviewCreditSummaries: overviewCredits, detailCreditSummaries: await credits.count() };
       } finally {
         await context.close();
       }

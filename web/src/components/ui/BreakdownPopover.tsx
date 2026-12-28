@@ -1,4 +1,4 @@
-import { splitNum } from '../../lib/format';
+import { share } from '../../lib/numbers';
 import { cx } from './primitives';
 
 interface PopoverRow {
@@ -94,7 +94,6 @@ export function BreakdownPopover({
       ) : (
         <div className="flex flex-col gap-1">
           {visible.map((r, index) => {
-            const pct = total > 0 ? Math.round((r.value / total) * 100) : 0;
             const isZero = r.value <= 0;
             return (
               <div
@@ -115,7 +114,7 @@ export function BreakdownPopover({
                   <DecimalFigure text={rowTexts[index]} fraction={fraction} />
                 </span>
                 <span className="tabular-nums text-text-faint w-9 shrink-0 text-right">
-                  {isZero ? '—' : `${pct}%`}
+                  {isZero ? '—' : share(r.value / total)}
                 </span>
               </div>
             );
@@ -136,9 +135,4 @@ export function BreakdownPopover({
       ) : null}
     </div>
   );
-}
-
-export function fmtTokens(v: number): string {
-  const { value, unit } = splitNum(v);
-  return value + unit;
 }

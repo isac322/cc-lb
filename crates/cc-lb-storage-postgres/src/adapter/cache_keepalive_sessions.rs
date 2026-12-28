@@ -392,6 +392,20 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
         let updated_at = u64_to_i64(now_unix_secs, "cache keepalive updated_at")?;
         let generation = u64_to_i64(generation, "cache keepalive generation")?;
         let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
+        // Often another replica has already replaced this generation. The update
+        // below would reject the payload only after receiving all its megabytes.
+        let awaited: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM cache_keepalive_sessions
+             WHERE session_key_hash = $1 AND generation = $2 AND status = 'active' AND enqueue_state = 'pending')",
+        )
+        .bind(session_key_hash)
+        .bind(generation)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?;
+        if !awaited {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "UPDATE cache_keepalive_sessions SET encrypted_payload = $1, updated_at = $2
              WHERE session_key_hash = $3 AND generation = $4 AND status = 'active' AND enqueue_state = 'pending'",

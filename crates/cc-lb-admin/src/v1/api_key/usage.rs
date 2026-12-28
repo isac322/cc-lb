@@ -247,10 +247,18 @@ pub(crate) async fn get_upstream_usage(
                 Some(ProviderReportState::NotApplicable),
                 None,
             ),
+            // Meta exposes no usage-report API either.
+            UpstreamKind::MuseApiKey => (
+                Provenance::estimated(None),
+                Some(Provider::Muse),
+                Some(ProviderReportState::NotApplicable),
+                None,
+            ),
             UpstreamKind::AnthropicOauth
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
-            | UpstreamKind::XaiOauth => (
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => (
                 Provenance::estimated(None),
                 None,
                 Some(ProviderReportState::NotApplicable),
@@ -532,6 +540,7 @@ pub(crate) async fn put_upstream_credit_grant(
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth
     ) {
         return Err(UpstreamError::InvalidInput {
             field: "upstream_id".to_owned(),
@@ -543,6 +552,12 @@ pub(crate) async fn put_upstream_credit_grant(
             field: "total_amount_usd_micros".to_owned(),
             reason: "must be greater than zero".to_owned(),
         });
+    }
+    if body.baseline_spent_usd_micros > body.total_amount_usd_micros {
+        return Err(bad_request(
+            "credit_spent_above_total",
+            "The amount already spent cannot be above the total.",
+        ));
     }
     let label = body
         .label
@@ -566,6 +581,12 @@ pub(crate) async fn put_upstream_credit_grant(
         Some(explicit) => explicit,
         None => existing.as_ref().and_then(|g| g.expires_at_unix_secs),
     };
+    if expires_at_unix_secs.is_some_and(|expires| expires <= tracking_start_unix_secs) {
+        return Err(bad_request(
+            "credit_expiry_not_after_start",
+            "The expiry must be after the tracking start.",
+        ));
+    }
     let write = UpstreamCreditGrantWrite {
         upstream_id: record.id,
         total_amount_usd_micros: body.total_amount_usd_micros,

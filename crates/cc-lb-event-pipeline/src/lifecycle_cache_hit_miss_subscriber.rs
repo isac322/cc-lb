@@ -262,6 +262,7 @@ fn emit_metric(metrics_hook: &dyn EngineMetricsHook, partial: &Partial, status: 
             "openai" => "openai",
             "gemini" => "gemini",
             "xai" => "xai",
+            "muse" => "muse",
             _ => "unknown",
         };
         let mode = match native.mode.as_str() {
@@ -545,9 +546,6 @@ mod tests {
             duration_ms: 12,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -556,13 +554,14 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }
@@ -827,6 +826,53 @@ mod tests {
                 handle_event(&hook, &mut partials, 16, event);
             }
             assert_eq!(*hook.events.lock().unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn muse_native_cache_outcomes_keep_their_provider_label() {
+        for (read, evidence, outcome) in [
+            (
+                1_792,
+                cc_lb_request_log::RequestCacheEvidence::Positive,
+                "hit",
+            ),
+            (0, cc_lb_request_log::RequestCacheEvidence::Zero, "miss"),
+        ] {
+            let hook = NativeMetricsHook::default();
+            let mut partials = HashMap::new();
+            for event in [
+                LifecycleEvent::ParseCompleted {
+                    event_id: eid("muse"),
+                    result: Ok(ParseInfo {
+                        native_cache: Some(RequestNativeCacheObservation {
+                            provider: "muse".into(),
+                            mode: "implicit".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+                LifecycleEvent::UsageObserved {
+                    event_id: eid("muse"),
+                    usage: UsageSnapshot {
+                        cache_read_input_tokens: read,
+                        cache_read_evidence: Some(evidence),
+                        ..Default::default()
+                    },
+                    source: UsageSource::NonStreamBody,
+                },
+                terminated("muse", 200, TerminationReason::Success),
+            ] {
+                handle_event(&hook, &mut partials, 16, event);
+            }
+            assert!(
+                hook.events
+                    .lock()
+                    .unwrap()
+                    .contains(&format!("outcome:muse:implicit:{outcome}")),
+                "{outcome}"
+            );
         }
     }
 

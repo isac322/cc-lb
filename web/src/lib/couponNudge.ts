@@ -34,6 +34,8 @@ export interface CouponNudge {
   /** ms epoch of the soonest usable-grant expiry inside the 24h or
    *  before-reset notice window. Null when no usable grant is at risk. */
   expiresSoonAt: number | null;
+  /** That expiry comes before a covered limit resets by itself. */
+  beforeReset: boolean;
 }
 
 const MINUTE_MS = 60_000;
@@ -214,23 +216,29 @@ export function deriveCouponNudge(
     usableCount: usableGrants.reduce((sum, g) => sum + g.resets_left, 0),
     earliestExpiry,
     expiresSoonAt,
+    beforeReset: soonestRiskReason === 'before_reset',
   };
   if (usableGrants.length === 0) {
     return { ...base, kind: 'quiet', label: null, detail: null };
   }
 
   if (expiresSoonAt != null) {
-    const beforeReset = soonestRiskReason === 'before_reset';
+    const { beforeReset } = base;
     const expiresIn = formatWait(expiresSoonAt - nowMs);
-    let subject = beforeReset ? 'Coupon' : 'Earliest reset';
+    let subject = beforeReset ? 'This limit reset' : 'The earliest limit reset';
     if (soonestRiskIsOpenAI) {
-      subject = usableGrants.length > 1 ? 'Earliest at-risk coupon' : 'Coupon';
+      subject =
+        usableGrants.length > 1
+          ? 'The earliest limit reset'
+          : 'This limit reset';
     }
-    const suffix = beforeReset ? ' (before natural reset)' : '';
+    const suffix = beforeReset ? ', before the limits reset by themselves' : '';
     return {
       ...base,
       kind: 'expiry',
-      label: beforeReset ? 'Expires before reset' : 'Reset expiring soon',
+      label: beforeReset
+        ? 'Expires before the limits reset'
+        : 'Limit reset expires soon',
       detail: `${subject} expires ${expiresIn}${suffix}.`,
     };
   }

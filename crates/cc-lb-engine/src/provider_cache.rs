@@ -10,7 +10,7 @@ use std::time::Instant;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::provider_capability::ProviderCapability;
+use crate::provider_capability::{ProviderCapability, gemini_context_caching_unsupported};
 use cc_lb_request_log::{RequestCacheEvidence, RequestNativeCacheObservation};
 
 const MAX_BOUNDARY_BYTES: usize = 512;
@@ -221,6 +221,17 @@ fn analyze_gemini_prefixes(
             mode: mode.to_owned(),
             evidence: RequestCacheEvidence::Unreported,
             evidence_source: Some("unsupported_model_or_api".to_owned()),
+            ..Default::default()
+        };
+    }
+    if explicit_resource.is_none() && gemini_context_caching_unsupported(model) {
+        // Without a prefix nothing predicts or records reuse. Any cache read the
+        // provider still reports stays valid evidence.
+        return RequestNativeCacheObservation {
+            provider: "gemini".to_owned(),
+            mode: mode.to_owned(),
+            evidence: RequestCacheEvidence::Unreported,
+            evidence_source: Some("provider_usage_metadata".to_owned()),
             ..Default::default()
         };
     }
@@ -845,6 +856,36 @@ mod tests {
         for model in ["gemini-1.5-pro", "gemini-40"] {
             assert_eq!(analyze_gemini(&original, model).identity_hash, None);
         }
+    }
+
+    #[test]
+    fn models_without_caching_predict_no_reuse_but_keep_reported_reads() {
+        let body = json!({"contents":[{"parts":[{"text":"x".repeat(40_000)}]}]});
+        for model in [
+            "gemini-3.8-flash-tts",
+            "models/gemini-2.5-pro-preview-tts",
+            "gemini-3.5-transcribe",
+        ] {
+            let mut prefixes = Vec::new();
+            let native = analyze_gemini_prefixes(&body, model, &mut prefixes);
+            assert!(prefixes.is_empty(), "{model}");
+            assert_eq!(native.identity_hash, None, "{model}");
+            assert_eq!(native.boundary, None, "{model}");
+            assert_eq!(
+                project_usage(
+                    &native,
+                    RequestCacheEvidence::Positive,
+                    64,
+                    RequestCacheEvidence::Unreported,
+                    None,
+                ),
+                (RequestCacheEvidence::Positive, Some(64), None),
+                "{model}"
+            );
+        }
+        let mut prefixes = Vec::new();
+        analyze_gemini_prefixes(&body, "gemini-3.8-flash", &mut prefixes);
+        assert!(!prefixes.is_empty());
     }
 
     #[test]

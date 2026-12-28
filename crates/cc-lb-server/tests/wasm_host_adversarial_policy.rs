@@ -1,17 +1,116 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cc_lb_domain::{Principal, PrincipalKind, Provider, Upstream, UpstreamIdentity};
+use cc_lb_domain::{
+    Principal, PrincipalKind, Provider, Upstream, UpstreamCandidate, UpstreamIdentity, UpstreamKind,
+};
 use cc_lb_plugin_wire::schema::{ProviderFamily, WireSchema};
 use cc_lb_plugin_wire::v2::ShapeResponse;
+use cc_lb_routing::{FilterPlugin, RoutingContext};
 use cc_lb_runtime_wasmtime::{
     HotEngineConfig, RuntimeSlotKey, RuntimeSlotRole, WasmPluginWireDispatch, WasmtimeRuntime,
     policy::ShapeOriginPolicy,
 };
-use cc_lb_server::wasm_host::WasmtimeUpstreamDialect;
+use cc_lb_server::wasm_host::{
+    WasmtimeFilterPlugin, WasmtimeUpstreamDialect, project_config_claims,
+};
 use cc_lb_upstream::{DialectShapeContext, shape_request};
-use http::{HeaderMap, Method};
+use http::{HeaderMap, HeaderValue, Method};
 use rkyv::rancor::Error as RkyvError;
+use uuid::Uuid;
+
+#[test]
+fn wasm_filter_v4_time_gate_uses_host_time_not_request_headers() {
+    const DEADLINE: u64 = 1_700_000_000_123;
+    let wasm = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/wasm32-unknown-unknown/release/wasmtime_filter_service_tier.wasm"),
+    )
+    .expect("read compiled V3/V4 filter fixture");
+    let runtime = WasmtimeRuntime::with_defaults().expect("runtime");
+    let slot = runtime
+        .register_filter(
+            RuntimeSlotKey::global("time-gate", RuntimeSlotRole::Filter),
+            "wasmtime-filter-service-tier",
+            &wasm,
+        )
+        .expect("register V4 filter");
+    let dispatch = WasmPluginWireDispatch::from_slot(slot, runtime.config_arc());
+    let filter = WasmtimeFilterPlugin::for_provider(
+        &dispatch,
+        ProviderFamily::Gemini,
+        Uuid::nil(),
+        "time-gate",
+    )
+    .expect("Gemini time gate")
+    .with_claims(project_config_claims(&serde_json::json!({
+        "deadline_unix_millis": DEADLINE,
+    })));
+
+    let principal = Principal {
+        id: "tenant-time-gate".to_owned(),
+        kind: PrincipalKind::ApiKey,
+    };
+    let upstream_id = Uuid::from_u128(1);
+    let candidates = [UpstreamCandidate {
+        upstream_id,
+        name: "gemini".to_owned(),
+        kind: UpstreamKind::GeminiApiKey,
+        subscription_quotas: Vec::new(),
+        observed_at_unix_secs: 0,
+        cache_score: None,
+        base_url: None,
+        plan_capacity_ratio: None,
+        organization_type: None,
+        rate_limit_tier: None,
+        seat_tier: None,
+    }];
+    let mut ctx = RoutingContext {
+        request_id: "req-time-gate".to_owned(),
+        now_unix_millis: DEADLINE - 1,
+        thread_id: None,
+        requested_service_tier: None,
+        downstream_headers: HeaderMap::new(),
+        method: Method::POST,
+        path: "/v1beta/models/gemini-2.5-flash:generateContent".to_owned(),
+        query: None,
+        body_bytes: Bytes::from_static(br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#),
+        canonical_model_id: "gemini-2.5-flash".to_owned(),
+        cache_pricing: Default::default(),
+    };
+
+    // Same request and guest, with only the host timestamp changing.
+    ctx.downstream_headers.insert(
+        "x-cc-lb-now-unix-millis",
+        HeaderValue::from_str(&(DEADLINE + 1).to_string()).expect("spoofed time header"),
+    );
+    for (now, expected_kept) in [
+        (DEADLINE - 1, std::slice::from_ref(&upstream_id)),
+        (DEADLINE, &[]),
+        (DEADLINE + 1, &[]),
+    ] {
+        ctx.now_unix_millis = now;
+        let output = filter
+            .filter(&ctx, &principal, &candidates)
+            .expect("dispatch V4 time gate");
+        assert_eq!(
+            output.kept_upstream_ids.as_slice(),
+            expected_kept,
+            "host time {now}"
+        );
+    }
+
+    // Spoofing the opposite side of the deadline cannot reopen the gate.
+    ctx.downstream_headers.insert(
+        "x-cc-lb-now-unix-millis",
+        HeaderValue::from_str(&(DEADLINE - 1).to_string()).expect("spoofed time header"),
+    );
+    let output = filter
+        .filter(&ctx, &principal, &candidates)
+        .expect("dispatch V4 time gate with changed header");
+    assert!(output.kept_upstream_ids.is_empty());
+    assert_eq!(output.reason, format!("{upstream_id}: deadline reached"));
+}
 
 fn encode_leb128(bytes: &mut Vec<u8>, mut value: u64) {
     loop {

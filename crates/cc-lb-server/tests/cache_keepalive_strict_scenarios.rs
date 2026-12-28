@@ -831,6 +831,51 @@ async fn real_followup_fences_due_sqlite_renewal(pause: ProxyPause, session: Opt
     assert_eq!(harness.count_renewal_rows().await, (0, 0));
 }
 
+#[tokio::test]
+async fn graceful_shutdown_stores_a_held_snapshot_and_its_renewal_job() {
+    let harness = Harness::with_options(HarnessOptions {
+        keepalive_snapshot_hold_secs: 120,
+        ..HarnessOptions::default()
+    })
+    .await
+    .expect("harness");
+    let session_key_hash = harness.session_key_hash(SESSION, None);
+    post_with_claude_code_headers(
+        &harness,
+        strict_body(
+            "claude-opus-5-5",
+            "held-snapshot",
+            83_900,
+            "5m",
+            "first",
+            json!({"type": "auto"}),
+        ),
+        SESSION,
+        None,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while harness.read_session(&session_key_hash).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the session row is written at once");
+    let held = harness.read_session_record(&session_key_hash).await;
+    assert_eq!(held.enqueue_state, CacheKeepaliveEnqueueState::Pending);
+    assert!(held.encrypted_payload.is_empty());
+    assert_eq!(harness.keepalive_job_count().await, 0);
+
+    harness.start_shutdown();
+
+    harness
+        .wait_for_enqueued_generation(&session_key_hash, 1)
+        .await;
+    let stored = harness.read_session_record(&session_key_hash).await;
+    assert!(!stored.encrypted_payload.is_empty());
+    assert_eq!(harness.keepalive_job_count().await, 1);
+}
+
 async fn post_with_claude_code_headers(
     harness: &Harness,
     body: Vec<u8>,

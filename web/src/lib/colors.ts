@@ -6,6 +6,8 @@ export const WINDOW_DURATION_SECS: Record<string, number> = {
   third_party_5h: 18000,
   third_party_7d: 604800,
   xai_weekly: 604800,
+  muse_5h: 18000,
+  muse_7d: 604800,
   '7d_sonnet': 604800,
   '7d_opus': 604800,
   '7d_fable': 604800,
@@ -25,6 +27,8 @@ const WINDOW_SERIES_TOKEN: Record<string, string> = {
   third_party_7d: 'var(--color-series-opus)',
   xai_weekly: 'var(--color-series-7d)',
   xai_monthly: 'var(--color-series-1mo)',
+  muse_5h: 'var(--color-series-5h)',
+  muse_7d: 'var(--color-series-7d)',
   '7d_fable': 'var(--color-series-fable)',
   '7d_sonnet': 'var(--color-series-sonnet)',
   '7d_opus': 'var(--color-series-opus)',
@@ -44,6 +48,11 @@ export function getWindowColor(window: string): {
 } {
   const token = WINDOW_SERIES_TOKEN[window] ?? 'var(--color-neutral)';
   return { stroke: token, fill: token };
+}
+
+/** The one colour a quota window has in every swatch, meter, line and legend. */
+export function windowColor(window: string): string {
+  return getWindowColor(window).stroke;
 }
 
 // FNV-1a: better hue distribution than djb2 for short opaque ids.

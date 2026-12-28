@@ -23,11 +23,14 @@ use std::{collections::BTreeSet, fmt::Write as _, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use cc_lb_storage_api::{
     MetaStore, RequestEventHistogramQuery, RequestEventKind, RequestEventListQuery,
-    RequestEventStore, RequestEventStreamFilters,
+    RequestEventStore, RequestEventStreamFilters, StatusClass,
 };
 use cc_lb_storage_postgres::{
     PostgresStorage,
-    adapter::request_events::{explain_request_event_histogram, explain_request_event_list},
+    adapter::{
+        background_index::{BACKGROUND_INDEXES, build},
+        request_events::{explain_request_event_histogram, explain_request_event_list},
+    },
 };
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -110,6 +113,152 @@ fn request_event_filter_indexes_match_p1_2_gate_outcome() {
             result
         })
         .expect("postgres request-event filter index P1-2 gate");
+}
+
+#[tokio::test]
+async fn error_filters_use_the_error_order_index() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: isolated Postgres URL not set");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let result = check_error_filters(&fixture.pool).await;
+    fixture.drop_schema().await?;
+    result
+}
+
+async fn check_error_filters(pool: &PgPool) -> Result<()> {
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    storage.initialize().await?;
+    for index in &BACKGROUND_INDEXES {
+        ensure!(build(&pool.connect_options(), index).await?);
+    }
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (ts, event_id, list_ts_ms, list_event_key, list_status, error_code, event_kind) \
+         SELECT to_timestamp(1700000000 + g), g::text, (1700000000 + g) * 1000::bigint, g::text, \
+                CASE g % 1000 WHEN 0 THEN 503 WHEN 1 THEN 429 ELSE 200 END, \
+                CASE WHEN g % 1000 = 2 THEN 'upstream_stream_error' END, 'messages' \
+         FROM generate_series(1, 20000) g",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("ANALYZE request_events_v1")
+        .execute(pool)
+        .await?;
+
+    for (name, status_class, errors_only, expected) in [
+        ("errors", None, true, 60),
+        ("4xx", Some(StatusClass::FourXx), false, 20),
+        ("5xx", Some(StatusClass::FiveXx), false, 20),
+    ] {
+        let query = RequestEventListQuery {
+            until_unix_secs: u64::MAX,
+            limit: 100,
+            filters: RequestEventStreamFilters {
+                status_class,
+                errors_only,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = explain_request_event_list(&storage, &query)
+            .await?
+            .with_context(|| format!("{name} produced no plan"))?;
+        ensure!(
+            summarize(&plan)
+                .indexes
+                .contains("request_events_v1_error_order_idx"),
+            "{name} must read only error rows: {plan}"
+        );
+        let rows = storage.list_request_events(&query).await?;
+        ensure!(
+            rows.len() == expected,
+            "{name} returned {} rows",
+            rows.len()
+        );
+    }
+    Ok(())
+}
+
+/// The Logs page counts its whole history by default. That must not read table
+/// rows, which are wide.
+#[tokio::test]
+async fn histogram_counts_from_its_index_alone() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: isolated Postgres URL not set");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let result = check_histogram_index(&fixture.pool).await;
+    fixture.drop_schema().await?;
+    result
+}
+
+async fn check_histogram_index(pool: &PgPool) -> Result<()> {
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    storage.initialize().await?;
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (ts, event_id, list_ts_ms, list_event_key, list_status, event_kind, principal_id, \
+          upstream_request_id) \
+         SELECT to_timestamp(1700000000 + g), g::text, (1700000000 + g) * 1000::bigint, g::text, \
+                200, 'messages', 'principal-' || g % 2, repeat('x', 600) \
+         FROM generate_series(1, 20000) g",
+    )
+    .execute(pool)
+    .await?;
+    for index in &BACKGROUND_INDEXES {
+        ensure!(build(&pool.connect_options(), index).await?);
+    }
+    let vacuum_scale: Option<String> = sqlx::query_scalar(
+        "SELECT o.option_value FROM pg_class c, pg_options_to_table(c.reloptions) o \
+         WHERE c.oid = 'request_events_v1'::regclass \
+           AND o.option_name = 'autovacuum_vacuum_insert_scale_factor'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    ensure!(
+        vacuum_scale.as_deref() == Some("0.01"),
+        "recent rows would wait for a vacuum: {vacuum_scale:?}"
+    );
+    sqlx::query("ANALYZE request_events_v1")
+        .execute(pool)
+        .await?;
+    // What a vacuum records. A real one depends on the transactions that other
+    // tests hold open on this server.
+    sqlx::query(
+        "UPDATE pg_class SET relallvisible = relpages WHERE oid = 'request_events_v1'::regclass",
+    )
+    .execute(pool)
+    .await?;
+    for principal_id in [None, Some("principal-1".to_owned())] {
+        let plan = explain_request_event_histogram(
+            &storage,
+            &RequestEventHistogramQuery {
+                since_unix_secs: 1_700_000_000,
+                until_unix_secs: 1_700_020_000,
+                bucket_ms: 600_000,
+                bucket_count: 34,
+                filters: RequestEventStreamFilters {
+                    principal_id,
+                    // `Audio` also reads `audio_activity`, as the page's
+                    // default does.
+                    event_kinds: Some(vec![RequestEventKind::Messages, RequestEventKind::Audio]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?
+        .context("histogram produced no plan")?;
+        let text = plan.to_string();
+        ensure!(
+            text.contains("Index Only Scan") && text.contains("request_events_v1_histogram_idx"),
+            "the histogram must read only its index: {plan}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -496,6 +645,7 @@ async fn explain_case(storage: &PostgresStorage, case: &Case) -> Result<Value> {
                     limit: 50,
                     filters,
                     source_kind,
+                    ..Default::default()
                 },
             )
             .await?
@@ -591,9 +741,9 @@ async fn run_gate(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
 
-    // Autocommitted batches: the xmin horizon is cluster-wide, so one long
-    // 200k-row transaction would hold back xmin-guarded reads (tail cursor,
-    // delta, usage rollup) in every concurrently running test process.
+    // Autocommitted batches: one long 200k-row transaction
+    // would hold back the live cursor and usage rollup of every
+    // test that shares this database.
     for batch_start in (1..=ROWS).step_by(usize::try_from(SEED_BATCH_ROWS)?) {
         let batch_end = (batch_start + SEED_BATCH_ROWS - 1).min(ROWS);
         let mut tx = pool.begin().await?;

@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use cc_lb_storage_api::{
     OverviewExcludedErrorBucket, PricingCompletenessInput, PrincipalUsageScope,
     PrincipalUsageTotal, RequestEvent, RequestEventStore, StorageError, StorageResult, UsageRollup,
-    UsageRollupResolution, UsageRollupRun, UsageRollupStore, normalize_usage_rollup_dimension,
+    UsageRollupGrouping, UsageRollupResolution, UsageRollupRun, UsageRollupStore,
+    normalize_usage_rollup_dimension,
 };
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
@@ -126,7 +127,7 @@ impl RollupDelta {
         self.effective_cache_write_input_tokens = self
             .effective_cache_write_input_tokens
             .saturating_add(event_effective_writes);
-        if event.status >= 400 {
+        if event.is_error() {
             self.error_count = self.error_count.saturating_add(1);
         }
         self.latency_count = self.latency_count.saturating_add(1);
@@ -145,7 +146,9 @@ impl RollupDelta {
             self.sign_ms_count = self.sign_ms_count.saturating_add(1);
             self.sign_ms_sum = self.sign_ms_sum.saturating_add(value);
         }
-        if let Some(value) = event.upstream_ttfb_ms {
+        // Without a body interval the headers never arrived, and the value is
+        // the time spent waiting for them rather than a TTFB.
+        if let (Some(value), Some(_)) = (event.upstream_ttfb_ms, event.upstream_body_ms) {
             self.upstream_ttfb_ms_count = self.upstream_ttfb_ms_count.saturating_add(1);
             self.upstream_ttfb_ms_sum = self.upstream_ttfb_ms_sum.saturating_add(value);
         }
@@ -340,6 +343,125 @@ impl UsageRollupStore for PostgresStorage {
                 })
             })
             .collect()
+    }
+
+    async fn query_collapsed_usage_rollups(
+        &self,
+        resolution: UsageRollupResolution,
+        (start, end): (u64, u64),
+        upstream_ids: Option<&[Uuid]>,
+        principal_id: Option<&str>,
+        grouping: UsageRollupGrouping,
+    ) -> StorageResult<Option<Vec<UsageRollup>>> {
+        if end < start || upstream_ids.is_some_and(<[_]>::is_empty) {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut query = sqlx::QueryBuilder::<Postgres>::new(match grouping {
+            UsageRollupGrouping::Bucket => {
+                "SELECT rollup.bucket_start_unix_secs AS bucket_start, \
+                 NULL::uuid AS upstream_id, NULL::text AS upstream_name, "
+            }
+            UsageRollupGrouping::Upstream => {
+                "SELECT MIN(rollup.bucket_start_unix_secs) AS bucket_start, rollup.upstream_id, \
+                 (ARRAY_AGG(rollup.upstream_name ORDER BY rollup.bucket_start_unix_secs))[1] \
+                 AS upstream_name, "
+            }
+        });
+        query
+            .push("'' AS principal_id, NULL::smallint AS partition, ")
+            .push(PRINCIPAL_TOTALS_AGGREGATES)
+            .push(" FROM usage_rollups_v2 AS rollup WHERE rollup.resolution = ")
+            .push_bind(resolution.as_str())
+            .push(" AND rollup.bucket_start_unix_secs >= ")
+            .push_bind(u64_to_i64(start, "usage rollup range start")?)
+            .push(" AND rollup.bucket_start_unix_secs < ")
+            .push_bind(u64_to_i64(end, "usage rollup range end")?);
+        match upstream_ids {
+            Some([id]) => {
+                query.push(" AND rollup.upstream_id = ").push_bind(*id);
+            }
+            Some(ids) => {
+                query
+                    .push(" AND rollup.upstream_id = ANY(")
+                    .push_bind(ids)
+                    .push(")");
+            }
+            None => {}
+        }
+        if let Some(id) = principal_id {
+            query.push(" AND rollup.principal_id = ").push_bind(id);
+        }
+        query.push(match grouping {
+            UsageRollupGrouping::Bucket => " GROUP BY rollup.bucket_start_unix_secs",
+            UsageRollupGrouping::Upstream => " GROUP BY rollup.upstream_id",
+        });
+
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        let mut rollups = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(total) = row_to_principal_usage_total(&row)? else {
+                return Ok(None);
+            };
+            rollups.push(UsageRollup {
+                resolution,
+                bucket_start: i64_to_u64(
+                    row.try_get("bucket_start").map_err(map_sqlx_error)?,
+                    "usage rollup bucket start",
+                )?,
+                principal: total.principal_id,
+                upstream_id: row
+                    .try_get::<Option<Uuid>, _>("upstream_id")
+                    .map_err(map_sqlx_error)?
+                    .unwrap_or_default(),
+                upstream_name: row
+                    .try_get::<Option<String>, _>("upstream_name")
+                    .map_err(map_sqlx_error)?
+                    .unwrap_or_default(),
+                model: String::new(),
+                request_count: total.pricing.request_count,
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                cache_creation_input_tokens: total.cache_creation_input_tokens,
+                cache_read_input_tokens: total.cache_read_input_tokens,
+                cache_write_input_tokens: total.cache_write_input_tokens,
+                cache_write_input_tokens_30m: total.cache_write_input_tokens_30m,
+                cache_write_input_tokens_12h: total.cache_write_input_tokens_12h,
+                effective_cache_write_input_tokens: None,
+                error_count: total.error_count,
+                latency_count: total.latency_count,
+                latency_ms_sum: total.latency_ms_sum,
+                latency_ms_min: total.latency_ms_min,
+                latency_ms_max: total.latency_ms_max,
+                proxy_setup_ms_count: total.proxy_setup_ms_count,
+                proxy_setup_ms_sum: total.proxy_setup_ms_sum,
+                shape_ms_count: total.shape_ms_count,
+                shape_ms_sum: total.shape_ms_sum,
+                sign_ms_count: total.sign_ms_count,
+                sign_ms_sum: total.sign_ms_sum,
+                upstream_ttfb_ms_count: total.upstream_ttfb_ms_count,
+                upstream_ttfb_ms_sum: total.upstream_ttfb_ms_sum,
+                upstream_body_ms_count: total.upstream_body_ms_count,
+                upstream_body_ms_sum: total.upstream_body_ms_sum,
+                virtual_cost_micros: total.pricing.virtual_cost_micros,
+                cost_input_micros: 0,
+                cost_output_micros: 0,
+                cost_cache_creation_5m_micros: 0,
+                cost_cache_creation_1h_micros: 0,
+                cost_cache_read_micros: 0,
+                cost_cache_write_30m_micros: 0,
+                cost_cache_write_12h_micros: 0,
+                cost_components_event_count: 0,
+                priced_event_count: total.pricing.priced_event_count,
+                unpriced_event_count: total.pricing.unpriced_event_count,
+                unmetered_event_count: total.pricing.unmetered_event_count,
+            });
+        }
+        Ok(Some(rollups))
     }
 
     async fn query_principal_usage_totals(
@@ -1095,6 +1217,7 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
     if let Some(run) = reconcile_gemini_model_identity(storage).await? {
         return Ok(run);
     }
+    let foreign = super::request_events::foreign_xids(storage).await?;
     let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
 
     let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
@@ -1165,11 +1288,11 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
         };
     let backfill_has_work = (upper_seq > 0 || upper_xid != "0")
         && (backfill_xid.as_str(), backfill_seq) != (upper_xid.as_str(), upper_seq);
-    // Page by the composite (tx_id, seq) cursor below the snapshot xmin horizon,
+    // Page by the composite (tx_id, seq) cursor below the event horizon,
     // never by seq alone: a lower seq can COMMIT after a higher seq (BIGSERIAL is
     // assigned at INSERT, visible at COMMIT), so a seq high-water-mark would skip
-    // it forever. xmin never advances past an in-flight txn, so tx_id order does not.
-    let rows = sqlx::query(
+    // it forever. The horizon never advances past an in-flight txn, so tx_id order does not.
+    let rows = sqlx::query(concat!(
         "SELECT seq, tx_id::text AS tx_id_text, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, \
           source_kind, event_kind, list_ts_ms, principal_id, upstream_id, upstream_name, model, \
           list_status, input_tokens, tool_use_prompt_tokens, output_tokens, cache_creation_input_tokens, \
@@ -1179,10 +1302,12 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
           list_cost_cache_read_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, \
           duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, error_code \
           FROM request_events_v1 \
-          WHERE (tx_id, seq) > ($1::xid8, $2) \
-            AND tx_id < pg_snapshot_xmin(pg_current_snapshot()) \
-          ORDER BY tx_id ASC, seq ASC LIMIT $3",
-    )
+          WHERE (tx_id, seq) > ($2::xid8, $3) \
+            AND tx_id < ",
+        super::request_events::event_horizon!(),
+        " ORDER BY tx_id ASC, seq ASC LIMIT $4",
+    ))
+    .bind(foreign)
     .bind(&previous_xid)
     .bind(previous_seq)
     .bind(ROLLUP_BATCH_LIMIT)

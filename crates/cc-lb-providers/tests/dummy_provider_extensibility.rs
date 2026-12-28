@@ -75,7 +75,7 @@ impl ProviderAdapter for DummyProviderAdapter {
 #[test]
 fn builtin_registry_covers_all_providers_and_upstream_kinds() {
     let registry = builtin_provider_registry();
-    assert_eq!(registry.len(), 5);
+    assert_eq!(registry.len(), 6);
     assert_eq!(
         registry
             .for_wire_provider(Provider::Anthropic)
@@ -103,6 +103,13 @@ fn builtin_registry_covers_all_providers_and_upstream_kinds() {
             .expect("xAI")
             .provider_id(),
         ProviderId::XAI
+    );
+    assert_eq!(
+        registry
+            .for_wire_provider(Provider::Muse)
+            .expect("muse")
+            .provider_id(),
+        ProviderId::MUSE
     );
 
     let expected = [
@@ -176,6 +183,20 @@ fn builtin_registry_covers_all_providers_and_upstream_kinds() {
             "https://cli-chat-proxy.grok.com/",
             "https://cli-chat-proxy.grok.com/",
         ),
+        (
+            UpstreamKind::MuseApiKey,
+            "muse_api_key",
+            "https://api.meta.ai/",
+            "https://api.meta.ai/",
+            "https://api.meta.ai/",
+        ),
+        (
+            UpstreamKind::MuseOauth,
+            "muse_oauth",
+            "https://api.meta.ai/",
+            "https://api.meta.ai/",
+            "https://api.meta.ai/",
+        ),
     ];
 
     for (kind, metric, runtime_url, control_url, preflight_url) in expected {
@@ -205,7 +226,7 @@ fn dummy_provider_registers_without_touching_spi_or_builtins() {
         .register(Arc::new(DummyProviderAdapter::new()))
         .expect("dummy provider registers cleanly");
 
-    assert_eq!(registry.len(), 6);
+    assert_eq!(registry.len(), 7);
     let dummy_id = ProviderId::from_static("dummy");
     let dummy_auth_id = AuthKindId::from_static("dummy_api_key");
 

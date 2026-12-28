@@ -10,11 +10,12 @@ import {
   CalendarWeekdays,
   CalendarWeeks,
 } from '@ui-sdk/react/calendar';
-import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { Calendar as CalendarIcon } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatDatePart, parseDatePart } from '../../lib/calendarDate';
-import { cx, Modal } from './primitives';
+import { useLocale } from '../../lib/locale';
+import { Popover, PopoverContent, PopoverTrigger } from './Popover';
+import { cx } from './primitives';
 
 interface CalendarPopoverProps {
   readonly value: string;
@@ -24,11 +25,12 @@ interface CalendarPopoverProps {
 }
 
 const DESKTOP_QUERY = '(min-width: 1024px)';
-// Phones: the trigger fills the field's 32px left inset at full field height,
-// so the icon is a 40px-tall target without covering typed text.
+// Below `lg` the trigger fills the field's 32px left inset at full field
+// height, so the icon is a 44px-tall target without covering typed text. The
+// calendar then opens below the field, so the trigger keeps to its top.
 const TRIGGER_CLASS = cx(
-  'absolute left-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center',
-  'w-6 h-6 max-md:left-0 max-md:w-8 max-md:h-10 lg:w-5 lg:h-5 rounded-sm text-text-faint hover:text-text hover:bg-overlay-5 transition-colors',
+  'absolute left-1.5 top-1/2 -translate-y-1/2 max-lg:top-0 max-lg:translate-y-0 inline-flex items-center justify-center',
+  'w-6 h-6 max-lg:left-0 max-lg:w-8 max-lg:h-11 lg:w-5 lg:h-5 rounded-sm text-text-faint hover:text-text hover:bg-overlay-5 transition-colors',
   'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent',
 );
 
@@ -75,14 +77,15 @@ function CalendarContent({
   readonly selected: string | null;
   readonly onSelect: (date: string) => void;
 }) {
+  const { effective: locale } = useLocale();
   return (
     <Calendar
       value={selected}
       defaultMonth={selected?.slice(0, 7)}
       showOutsideDays
       fixedWeeks
-      locale="en-US"
-      lang="en-US"
+      locale={locale}
+      lang={locale}
       weekdayFormat="two-letter"
       className="rdp-root cclb-calendar"
       onValueChange={(date) => {
@@ -161,6 +164,47 @@ function CalendarContent({
   );
 }
 
+/** The chosen day, else today: where the arrow keys start. */
+const startDay = (calendar: HTMLElement | null) =>
+  calendar?.querySelector<HTMLElement>('.rdp-selected button') ??
+  calendar?.querySelector<HTMLElement>('.rdp-today button') ??
+  null;
+
+/** The calendar in place, below the field: no dialog over the dialog. */
+function InlineCalendar({
+  selected,
+  onSelect,
+  onEscape,
+}: {
+  readonly selected: string | null;
+  readonly onSelect: (date: string) => void;
+  readonly onEscape: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // The days are drawn one step after the calendar itself.
+    const frame = requestAnimationFrame(() => {
+      startDay(ref.current)?.focus({ preventScroll: true });
+      ref.current?.scrollIntoView?.({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  return (
+    <div
+      ref={ref}
+      className="mt-2 flex justify-center"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        onEscape();
+      }}
+    >
+      <CalendarContent selected={selected} onSelect={onSelect} />
+    </div>
+  );
+}
+
 export function CalendarPopover({
   value,
   onPickDate,
@@ -171,36 +215,44 @@ export function CalendarPopover({
   const date = parseDatePart(value);
   const selected = date === undefined ? null : formatDatePart(date);
   const isDesktop = useDesktopCalendar();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const calendarRef = useRef<HTMLDivElement>(null);
   const selectDate = (isoDate: string) => {
     onPickDate(isoDate);
     setOpen(false);
+    if (!isDesktop) triggerRef.current?.focus();
   };
 
   if (!isDesktop) {
     return (
       <>
         <SdkButton
+          ref={triggerRef}
           type="button"
           aria-label={triggerLabel}
+          aria-expanded={open}
           className={TRIGGER_CLASS}
-          onClick={() => setOpen(true)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' || !open) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen(false);
+          }}
+          onClick={() => setOpen((shown) => !shown)}
         >
           <CalendarIcon className="w-4 h-4" />
         </SdkButton>
-        <Modal
-          open={open}
-          onOpenChange={(nextOpen, eventDetails) => {
-            setOpen(nextOpen);
-            if (!nextOpen && eventDetails.reason === 'escape-key') onEscape?.();
-          }}
-          title="Choose date"
-          description={triggerLabel}
-          size="sm"
-        >
-          <div className="flex justify-center">
-            <CalendarContent selected={selected} onSelect={selectDate} />
-          </div>
-        </Modal>
+        {open ? (
+          <InlineCalendar
+            selected={selected}
+            onSelect={selectDate}
+            onEscape={() => {
+              setOpen(false);
+              triggerRef.current?.focus();
+              onEscape?.();
+            }}
+          />
+        ) : null}
       </>
     );
   }
@@ -217,6 +269,8 @@ export function CalendarPopover({
         <CalendarIcon className="w-4 h-4" />
       </PopoverTrigger>
       <PopoverContent
+        ref={calendarRef}
+        initialFocus={() => startDay(calendarRef.current)}
         align="start"
         side="top"
         sideOffset={6}

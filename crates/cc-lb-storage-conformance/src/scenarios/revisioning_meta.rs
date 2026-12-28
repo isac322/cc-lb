@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use cc_lb_storage_api::{ConfigDraftState, ConfigStore, HistoryEntry, MetaStore, StorageError};
+use cc_lb_storage_api::{
+    BackendKind, ConfigDraftState, ConfigStore, ConfigVersion, HistoryEntry, MetaStore,
+    StorageError,
+};
 use serde_json::json;
 
 use crate::harness::{ConformanceBackend, ConformanceFixture};
@@ -109,6 +112,7 @@ where
                 storage.as_ref(),
                 revision,
                 1_800_000_000 + revision,
+                &json!({ "timeouts": { "drain_secs": revision } }),
             )
             .await?;
         }
@@ -119,9 +123,96 @@ where
             .map(|revision| HistoryEntry {
                 revision,
                 applied_at_unix_secs: 1_800_000_000 + revision,
+                has_config: true,
             })
             .collect::<Vec<_>>();
         assert_eq!(entries, expected);
+        assert_eq!(storage.get_config_version(10).await?, None);
+        assert_eq!(
+            storage.get_config_version(11).await?,
+            Some(ConfigVersion {
+                revision: 11,
+                applied_at_unix_secs: 1_800_000_011,
+                config: Some(json!({ "timeouts": { "drain_secs": 11 } })),
+            })
+        );
+
+        Ok(())
+    }
+    .await;
+    let teardown = fixture.teardown().await;
+    result?;
+    teardown
+}
+
+/// Rows of a release without stored contents and rows of this one stand side
+/// by side, and each release reads what the other wrote.
+pub async fn config_history_mixed_releases<B>(backend: Arc<B>) -> Result<()>
+where
+    B: ConformanceBackend,
+{
+    let mut fixture = ConformanceFixture::new(Arc::clone(&backend)).await?;
+    let result: Result<()> = async {
+        let storage = fixture.storage();
+        // The older release's own INSERT, and a check of what its SELECT needs.
+        let (older_insert, older_read) = match backend.kind() {
+            BackendKind::Postgres => (
+                "INSERT INTO config_history_v1 (revision, applied_at_unix_secs, created_at)
+                 VALUES (1, 1800000001, NOW())",
+                "UPDATE config_history_v1 SET created_at = created_at
+                 WHERE revision = 2 AND applied_at_unix_secs = 1800000002",
+            ),
+            BackendKind::Sqlite => (
+                r#"INSERT INTO config_history_v1 (id, payload, created_at, updated_at)
+                   VALUES ('1', '{"revision":1,"applied_at_unix_secs":1800000001}', unixepoch(), unixepoch())"#,
+                "UPDATE config_history_v1 SET updated_at = updated_at
+                 WHERE id = '2' AND json_extract(payload, '$.revision') = 2
+                   AND json_extract(payload, '$.applied_at_unix_secs') = 1800000002",
+            ),
+        };
+        assert_eq!(backend.execute_raw_sql(&storage, older_insert).await?, 1);
+        let config = json!({
+            "storage": { "kind": "sqlite", "path": "/data/cc-lb.sqlite" },
+            "timeouts": { "drain_secs": 5 },
+        });
+        storage
+            .append_config_history(2, 1_800_000_002, &config)
+            .await?;
+
+        assert_eq!(
+            storage.list_config_history(10).await?,
+            [
+                HistoryEntry {
+                    revision: 2,
+                    applied_at_unix_secs: 1_800_000_002,
+                    has_config: true,
+                },
+                HistoryEntry {
+                    revision: 1,
+                    applied_at_unix_secs: 1_800_000_001,
+                    has_config: false,
+                },
+            ]
+        );
+        assert_eq!(
+            storage.get_config_version(1).await?,
+            Some(ConfigVersion {
+                revision: 1,
+                applied_at_unix_secs: 1_800_000_001,
+                config: None,
+            })
+        );
+        assert_eq!(
+            storage.get_config_version(2).await?,
+            Some(ConfigVersion {
+                revision: 2,
+                applied_at_unix_secs: 1_800_000_002,
+                config: Some(config),
+            })
+        );
+        assert_eq!(storage.get_config_version(3).await?, None);
+        assert_eq!(storage.get_config_version(u64::MAX).await?, None);
+        assert_eq!(backend.execute_raw_sql(&storage, older_read).await?, 1);
 
         Ok(())
     }

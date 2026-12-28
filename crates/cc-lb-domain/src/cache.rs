@@ -206,6 +206,8 @@ pub enum NativeCachePricingProvider {
     Gemini,
     /// xAI pricing.
     Xai,
+    /// Muse (Meta Model API) pricing.
+    Muse,
     /// Provider not recognized.
     Unknown,
 }
@@ -337,6 +339,7 @@ mod tests {
             (NativeCachePricingProvider::OpenAi, "\"open_ai\""),
             (NativeCachePricingProvider::Gemini, "\"gemini\""),
             (NativeCachePricingProvider::Xai, "\"xai\""),
+            (NativeCachePricingProvider::Muse, "\"muse\""),
             (NativeCachePricingProvider::Unknown, "\"unknown\""),
         ] {
             let encoded = serde_json::to_string(&variant).expect("serialize provider");

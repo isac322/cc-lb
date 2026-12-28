@@ -32,6 +32,7 @@ async fn create_vertex(storage: &SqliteStorage, name: &str) -> TestResult<Upstre
                     location: "us-central1".into(),
                 },
                 api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                fallback_locations: Vec::new(),
             }),
             vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
             vertex_quota_project_id: Some("quota-project-123".to_owned()),
@@ -187,6 +188,7 @@ async fn qa_sto_3_sqlite_vertex_check_rejects_invalid_rows_and_accepts_positive_
                         location: location.into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                    fallback_locations: Vec::new(),
                 }),
                 vertex_credential_type: None,
                 vertex_quota_project_id: None,
@@ -218,6 +220,50 @@ async fn qa_sto_3_sqlite_vertex_check_rejects_invalid_rows_and_accepts_positive_
     }
     Ok(())
 }
+#[tokio::test]
+async fn sqlite_0160_reads_existing_vertex_rows_without_fallback_locations() -> TestResult {
+    let temp_dir = tempfile::tempdir()?;
+    let database_url = format!(
+        "sqlite://{}",
+        temp_dir.path().join("fallbacks.sqlite").display()
+    );
+    let storage = open(&database_url).await?;
+    let current = sqlx::migrate!("./migrations");
+    Migrator::with_migrations(
+        current
+            .iter()
+            .filter(|migration| migration.version < 160)
+            .cloned()
+            .collect(),
+    )
+    .run(storage.pool())
+    .await?;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO upstream_spec_v1
+         (id,name,kind,base_url,enabled,created_at,updated_at,vertex_project_id,vertex_location,vertex_api_version,vertex_express)
+         VALUES (?,'existing','vertex_api_key','https://vertex.example.test/',1,1,1,'project-12345','global','v1',0)",
+    )
+    .bind(id.to_string())
+    .execute(storage.pool())
+    .await?;
+    storage.initialize().await?;
+
+    let record = storage.get_by_id(id).await?.expect("existing row");
+    assert_eq!(
+        record.vertex,
+        Some(cc_lb_domain::VertexUpstreamConfig {
+            target: cc_lb_domain::VertexTarget::Regional {
+                project_id: "project-12345".into(),
+                location: "global".into(),
+            },
+            api_version: cc_lb_domain::VertexApiVersion::V1,
+            fallback_locations: Vec::new(),
+        })
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn qa_sto_4_sqlite_vertex_record_round_trips_without_configuration_loss() -> TestResult {
     let temp_dir = tempfile::tempdir()?;
@@ -276,6 +322,7 @@ async fn qa_sto_5_sqlite_vertex_owner_epoch_matrix_and_stale_binding_fence() -> 
                         location: "us-central1".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1,
+                    fallback_locations: Vec::new(),
                 })),
                 ..UpstreamUpdate::default()
             },
@@ -293,6 +340,7 @@ async fn qa_sto_5_sqlite_vertex_owner_epoch_matrix_and_stale_binding_fence() -> 
                         location: "us-central1".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1,
+                    fallback_locations: Vec::new(),
                 })),
                 ..UpstreamUpdate::default()
             },
@@ -310,6 +358,7 @@ async fn qa_sto_5_sqlite_vertex_owner_epoch_matrix_and_stale_binding_fence() -> 
                         location: "europe-west4".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1,
+                    fallback_locations: Vec::new(),
                 })),
                 ..UpstreamUpdate::default()
             },
@@ -508,6 +557,7 @@ async fn qa_sec_5_sqlite_dump_contains_no_vertex_secret_plaintext() -> TestResul
                     location: "us-central1".into(),
                 },
                 api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                fallback_locations: Vec::new(),
             }),
             vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
             vertex_quota_project_id: Some("quota-project-123".to_owned()),

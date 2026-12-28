@@ -34,123 +34,20 @@ impl CollectError {
     }
 }
 
-/// Stack-local body collection timings for buffered compatibility paths (`ResponsesAggregate`
-/// and `Compact`), avoiding per-frame locks and heartbeat `select!` polling on the proxy path.
-pub(crate) struct CompatBodyTiming {
-    pub(crate) collect_started: std::time::Instant,
-    wait_elapsed: std::time::Duration,
-    wait_started: bool,
-    active_wait_started: Option<std::time::Instant>,
-    process_elapsed: std::time::Duration,
-    process_started: bool,
-    pub(crate) first_body_chunk_at: Option<std::time::Instant>,
-    pub(crate) body_chunk_count: u64,
-}
-
-impl CompatBodyTiming {
-    pub(crate) fn start() -> Self {
-        Self {
-            collect_started: std::time::Instant::now(),
-            wait_elapsed: std::time::Duration::ZERO,
-            wait_started: false,
-            active_wait_started: None,
-            process_elapsed: std::time::Duration::ZERO,
-            process_started: false,
-            first_body_chunk_at: None,
-            body_chunk_count: 0,
-        }
-    }
-
-    pub(crate) fn snapshot(&self, now: std::time::Instant) -> cc_lb_lifecycle::RequestIoTimings {
-        let mut wait_elapsed = self.wait_elapsed;
-        if let Some(started_at) = self.active_wait_started {
-            wait_elapsed = wait_elapsed.saturating_add(now.saturating_duration_since(started_at));
-        }
-        cc_lb_lifecycle::RequestIoTimings {
-            response_body_wait_ms: self
-                .wait_started
-                .then_some(wait_elapsed.as_secs_f64() * 1_000.0),
-            response_body_process_ms: self
-                .process_started
-                .then_some(self.process_elapsed.as_secs_f64() * 1_000.0),
-            ..Default::default()
-        }
-    }
-    pub(crate) fn record_data_chunk(&mut self, ready_at: std::time::Instant) {
-        self.first_body_chunk_at.get_or_insert(ready_at);
-        self.body_chunk_count = self.body_chunk_count.saturating_add(1);
-    }
-
-    pub(crate) fn record_process_since(&mut self, started_at: std::time::Instant) {
-        self.process_started = true;
-        self.process_elapsed = self.process_elapsed.saturating_add(started_at.elapsed());
-    }
-}
-
-async fn next_body_frame_timed(
-    body: &mut Body,
-    timing: Option<&mut CompatBodyTiming>,
-) -> (
-    Option<Result<hyper::body::Frame<Bytes>, axum::Error>>,
-    Option<std::time::Instant>,
-) {
-    match timing {
-        Some(stats) => {
-            let wait_started_at = std::time::Instant::now();
-            stats.wait_started = true;
-            stats.active_wait_started = Some(wait_started_at);
-            let frame = body.frame().await;
-            let ready_at = std::time::Instant::now();
-            stats.active_wait_started = None;
-            stats.wait_elapsed = stats
-                .wait_elapsed
-                .saturating_add(ready_at.saturating_duration_since(wait_started_at));
-            (frame, Some(ready_at))
-        }
-        None => (body.frame().await, None),
-    }
-}
-
 /// Collect an upstream body without allowing an unbounded compatibility buffer.
-pub(crate) async fn collect_body_with_timing(
-    body: Body,
-    cap: usize,
-    mut timing: Option<&mut CompatBodyTiming>,
-) -> Result<Bytes, CollectError> {
-    let mut body = body;
+pub(crate) async fn collect_body(mut body: Body, cap: usize) -> Result<Bytes, CollectError> {
     let mut bytes = BytesMut::new();
-    loop {
-        let (frame, frame_ready_at) = next_body_frame_timed(&mut body, timing.as_deref_mut()).await;
-        let Some(frame) = frame else {
-            break;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| CollectError::BodyRead)?;
+        let Ok(data) = frame.into_data() else {
+            continue;
         };
-        let result = match frame {
-            Ok(frame) => match frame.into_data() {
-                Ok(data) => {
-                    if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-                        stats.record_data_chunk(ready_at);
-                    }
-                    if data.len() > cap.saturating_sub(bytes.len()) {
-                        Err(CollectError::BodyTooLarge)
-                    } else {
-                        bytes.extend_from_slice(&data);
-                        Ok(())
-                    }
-                }
-                Err(_) => Ok(()),
-            },
-            Err(_) => Err(CollectError::BodyRead),
-        };
-        if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-            stats.record_process_since(ready_at);
+        if data.len() > cap.saturating_sub(bytes.len()) {
+            return Err(CollectError::BodyTooLarge);
         }
-        result?;
+        bytes.extend_from_slice(&data);
     }
     Ok(bytes.freeze())
-}
-
-pub(crate) async fn collect_body(body: Body, cap: usize) -> Result<Bytes, CollectError> {
-    collect_body_with_timing(body, cap, None).await
 }
 
 pub(crate) struct AggregatedResponse {
@@ -167,21 +64,13 @@ pub(crate) async fn aggregate_response(
     response: Response<Body>,
     echo_metadata: Option<Value>,
     cap: usize,
-    mut timing: Option<&mut CompatBodyTiming>,
     tier_policy: crate::usage_parser::ServiceTierMergePolicy,
 ) -> Result<AggregatedResponse, CollectError> {
     let (parts, body) = response.into_parts();
     let status = parts.status;
     let headers = parts.headers;
-    let body = collect_body_with_timing(body, cap, timing.as_deref_mut()).await?;
-
-    let process_started_at = timing.as_ref().map(|_| std::time::Instant::now());
-    let aggregated = finish_aggregate_response(status, &headers, &body, echo_metadata, tier_policy);
-    if let (Some(stats), Some(started_at)) = (timing, process_started_at) {
-        stats.process_started = true;
-        stats.process_elapsed = stats.process_elapsed.saturating_add(started_at.elapsed());
-    }
-    aggregated
+    let body = collect_body(body, cap).await?;
+    finish_aggregate_response(status, &headers, &body, echo_metadata, tier_policy)
 }
 
 fn finish_aggregate_response(
@@ -309,7 +198,6 @@ fn reattach_prefix_body(
 pub(crate) async fn inspect_pre_output_overload(
     response: Response<Body>,
     cap: usize,
-    mut timing: Option<&mut CompatBodyTiming>,
 ) -> Result<PreOutputInspection, CollectError> {
     if !is_sse_content_type(response.headers()) {
         return Ok(PreOutputInspection::Ready(response));
@@ -317,21 +205,11 @@ pub(crate) async fn inspect_pre_output_overload(
     let (parts, mut body) = response.into_parts();
     let mut held = Vec::new();
     let mut decoder = SseDecoder::new(usize::MAX);
-    loop {
-        let (frame, frame_ready_at) = next_body_frame_timed(&mut body, timing.as_deref_mut()).await;
-        let Some(frame) = frame else {
-            break;
-        };
+    while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| CollectError::BodyRead)?;
         let Ok(data) = frame.into_data() else {
-            if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-                stats.record_process_since(ready_at);
-            }
             continue;
         };
-        if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-            stats.record_data_chunk(ready_at);
-        }
         let remaining_cap = cap.saturating_sub(held.len());
         let inspect_len = data.len().min(remaining_cap);
         held.extend_from_slice(&data);
@@ -342,9 +220,6 @@ pub(crate) async fn inspect_pre_output_overload(
             };
             let parsed = ParsedSseFrame::parse(frame);
             if parsed.is_done() {
-                if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-                    stats.record_process_since(ready_at);
-                }
                 return Ok(PreOutputInspection::Ready(reattach_prefix_body(
                     parts, held, body,
                 )));
@@ -368,9 +243,6 @@ pub(crate) async fn inspect_pre_output_overload(
                         retry_after,
                     ));
                     let retry_after = parsed_retry_after.or(retry_after);
-                    if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-                        stats.record_process_since(ready_at);
-                    }
                     return Ok(PreOutputInspection::Overloaded {
                         response: json_response_with_retry_after(status, err_body, retry_after),
                         retry_after,
@@ -379,18 +251,12 @@ pub(crate) async fn inspect_pre_output_overload(
                 openai_compat::response::EarlyEvent::Output
                 | openai_compat::response::EarlyEvent::ContextOverflow
                 | openai_compat::response::EarlyEvent::OtherTerminal => {
-                    if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-                        stats.record_process_since(ready_at);
-                    }
                     return Ok(PreOutputInspection::Ready(reattach_prefix_body(
                         parts, held, body,
                     )));
                 }
                 openai_compat::response::EarlyEvent::Pending => {}
             }
-        }
-        if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-            stats.record_process_since(ready_at);
         }
         if held.len() > cap {
             return Err(CollectError::BodyTooLarge);
@@ -1186,15 +1052,9 @@ mod tests {
         let AggregatedResponse {
             response: aggregated,
             observed_usage,
-        } = aggregate_response(
-            response,
-            None,
-            65_536,
-            None,
-            ServiceTierMergePolicy::OpenaiOauth,
-        )
-        .await
-        .expect("aggregates");
+        } = aggregate_response(response, None, 65_536, ServiceTierMergePolicy::OpenaiOauth)
+            .await
+            .expect("aggregates");
         let usage = observed_usage.expect("observed usage");
         assert_eq!(usage.service_tier.as_deref(), Some("priority"));
         assert_eq!(usage.input_tokens, 10);
@@ -1230,15 +1090,9 @@ mod tests {
         let AggregatedResponse {
             response: aggregated,
             observed_usage,
-        } = aggregate_response(
-            response,
-            None,
-            65_536,
-            None,
-            ServiceTierMergePolicy::OpenaiOauth,
-        )
-        .await
-        .expect("aggregates");
+        } = aggregate_response(response, None, 65_536, ServiceTierMergePolicy::OpenaiOauth)
+            .await
+            .expect("aggregates");
         let usage = observed_usage.expect("observed usage");
         assert_eq!(usage.input_tokens, 10);
         assert_eq!(usage.output_tokens, 8);
@@ -1266,15 +1120,10 @@ mod tests {
             .header(CONTENT_TYPE, "text/event-stream")
             .body(Body::from(sse))
             .expect("response");
-        let AggregatedResponse { observed_usage, .. } = aggregate_response(
-            response,
-            None,
-            65_536,
-            None,
-            ServiceTierMergePolicy::OpenaiOauth,
-        )
-        .await
-        .expect("aggregates");
+        let AggregatedResponse { observed_usage, .. } =
+            aggregate_response(response, None, 65_536, ServiceTierMergePolicy::OpenaiOauth)
+                .await
+                .expect("aggregates");
         assert!(
             observed_usage.is_none(),
             "malformed scalar usage in terminal response must remain unbillable/unknown"

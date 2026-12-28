@@ -303,6 +303,7 @@ async fn subscription_quota_aggregate_refreshes_observed_at_from_latest_when_che
     let initial_aggregate = cc_lb_control::subscription_quotas::build_cc_lb_aggregate_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Some(vec![upstream_id]),
         vec![
             SubscriptionQuotaWindow::FiveHour,
@@ -340,6 +341,7 @@ async fn subscription_quota_aggregate_refreshes_observed_at_from_latest_when_che
     let second_aggregate = cc_lb_control::subscription_quotas::build_cc_lb_aggregate_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Some(vec![upstream_id]),
         vec![
             SubscriptionQuotaWindow::FiveHour,
@@ -818,6 +820,7 @@ async fn subscription_quota_anthropic_absent_five_hour_is_excluded_from_pool_agg
     let aggregate = cc_lb_control::subscription_quotas::build_cc_lb_aggregate_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         None,
         vec![SubscriptionQuotaWindow::FiveHour],
         cc_lb_storage_api::SubscriptionQuotaSourceMerge::Merged,
@@ -893,6 +896,7 @@ async fn subscription_quota_anthropic_all_absent_five_hour_drops_from_pool_outpu
     let oauth = cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
     .await
@@ -1108,6 +1112,7 @@ async fn subscription_quota_openai_pool_uses_equal_mean_and_provider_isolation()
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Openai,
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
@@ -1240,6 +1245,7 @@ async fn subscription_quota_gemini_pool_uses_equal_mean() {
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Gemini,
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
@@ -1295,20 +1301,22 @@ async fn create_kind_oauth_upstream(
         "openai_oauth" => UpstreamKind::OpenaiOauth,
         "gemini_oauth" => UpstreamKind::GeminiOauth,
         "xai_oauth" => UpstreamKind::XaiOauth,
+        "muse_oauth" => UpstreamKind::MuseOauth,
         other => panic!("unexpected provider fixture kind: {other}"),
     };
+    let id = Uuid::new_v4();
     UpstreamStore::create(
         server.storage.as_ref(),
         UpstreamCreate {
             vertex: None,
             vertex_credential_type: None,
             vertex_quota_project_id: None,
-            id: Uuid::new_v4(),
+            id,
             name: name.to_owned(),
             kind,
             base_url: None,
             api_key_ciphertext: None,
-            oauth_tokens: None,
+            oauth_tokens: Some(admin_test_common::sealed_oauth_tokens(id)),
             warmup_enabled: false,
             warmup_dialect_plugin: None,
             workspace_id: None,
@@ -1321,19 +1329,7 @@ async fn create_kind_oauth_upstream(
 }
 
 async fn create_oauth_upstream(server: &admin_test_common::SpawnedAdminServer, name: &str) -> Uuid {
-    let (status, _, body) = server
-        .client
-        .post_json(
-            "/admin/v1/upstreams",
-            json!({ "name": name, "kind": "anthropic_oauth" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    body["id"]
-        .as_str()
-        .expect("created upstream has id")
-        .parse()
-        .expect("created upstream id is uuid")
+    admin_test_common::create_connected_oauth_upstream(server, name).await
 }
 
 fn quota_absent_observation(
@@ -1633,6 +1629,7 @@ async fn provider_pool_history_freshness_boundary_recovery_and_projection() {
         cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
             server.storage.as_ref(),
             &server.dynamic_view,
+            &admin_test_common::test_aead(),
             provider,
             clock.as_ref(),
         )
@@ -1654,6 +1651,7 @@ async fn provider_pool_history_freshness_boundary_recovery_and_projection() {
         cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
             server.storage.as_ref(),
             &server.dynamic_view,
+            &admin_test_common::test_aead(),
             provider,
             clock.as_ref(),
         )
@@ -1696,6 +1694,7 @@ async fn provider_pool_history_freshness_boundary_recovery_and_projection() {
         cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
             server.storage.as_ref(),
             &server.dynamic_view,
+            &admin_test_common::test_aead(),
             provider,
             clock.as_ref(),
         )
@@ -2223,6 +2222,7 @@ async fn pool_history_overview_separates_anthropic_live_and_recorded() {
     record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )
@@ -2249,6 +2249,7 @@ async fn pool_history_overview_separates_anthropic_live_and_recorded() {
     record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )
@@ -2268,7 +2269,7 @@ async fn pool_history_overview_separates_anthropic_live_and_recorded() {
 }
 
 #[tokio::test]
-async fn pool_history_overview_preserves_gemini_and_xai_live_shape() {
+async fn pool_history_overview_preserves_gemini_xai_and_muse_live_shape() {
     let server = admin_test_common::spawn_admin_server_with_clock(test_clock()).await;
     let now = CHECKPOINT_TEST_NOW_UNIX_SECS;
     for (seed, provider, name, kind, window, period_secs) in [
@@ -2287,6 +2288,14 @@ async fn pool_history_overview_preserves_gemini_and_xai_live_shape() {
             "xai_oauth",
             SubscriptionQuotaWindow::XaiWeekly,
             7 * 24 * 60 * 60,
+        ),
+        (
+            105_002,
+            Provider::Muse,
+            "muse",
+            "muse_oauth",
+            SubscriptionQuotaWindow::MuseFiveHour,
+            5 * 60 * 60,
         ),
     ] {
         let upstream = create_kind_oauth_upstream(&server, name, kind).await;
@@ -2666,6 +2675,7 @@ async fn absence_eligibility_matrix() {
     let oauth = cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
         empty.storage.as_ref(),
         &empty.dynamic_view,
+        &admin_test_common::test_aead(),
         &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
     )
     .await
@@ -2952,6 +2962,7 @@ async fn absence_tombstone_and_recovery() {
             let oauth = cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
                 server.storage.as_ref(),
                 &server.dynamic_view,
+                &admin_test_common::test_aead(),
                 &TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS),
             )
             .await
@@ -3159,6 +3170,7 @@ async fn absence_anthropic_pool_history_and_snapshots() {
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )
@@ -3210,6 +3222,7 @@ async fn absence_anthropic_pool_history_and_snapshots() {
     cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         Provider::Anthropic,
         clock.as_ref(),
     )
@@ -3242,10 +3255,13 @@ async fn subscription_quotas_period_unknown_suite() {
     latest_meters_survive_credential_rotation().await;
 }
 
+/// Bound to the first sign-in of a fixture upstream.
 fn period_unknown_record(observed_at_unix_millis: u64) -> serde_json::Value {
+    use cc_lb_control::gemini_period_unknown_quota::GeminiRawQuotaBinding;
+
     json!({
         "version": 1,
-        "binding": {},
+        "binding": GeminiRawQuotaBinding::from_credential(None, Some("test-project"), 1),
         "gemini": {
             "observed_at_unix_millis": observed_at_unix_millis,
             "meters": [{
@@ -3578,6 +3594,7 @@ async fn replace_gemini_credential_with_profile(
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     let tokens = EncryptedOAuthTokens::encrypt(
         &AeadService::from_master_key([0; 32]),
@@ -4013,6 +4030,78 @@ async fn latest_same_poll_canonical_and_unlabeled_meters_remain_visible() {
     let (status, _, series_after) = server.client.get(&series_url).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(series_after, series_before);
+}
+
+#[tokio::test]
+async fn muse_quota_reaches_latest_series_and_aggregate_by_provider() {
+    let clock = Arc::new(TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS));
+    let server = admin_test_common::spawn_admin_server_with_clock(clock).await;
+    let muse = create_kind_oauth_upstream(&server, "muse-quota", "muse_oauth").await;
+    let samples = [
+        (SubscriptionQuotaWindow::MuseFiveHour, 0.24, 3_600, 0x7781),
+        (SubscriptionQuotaWindow::MuseWeekly, 0.5, 86_400, 0x7782),
+    ]
+    .map(|(window, utilization, reset_in, seed)| {
+        let mut sample = quota_observation_with_reset(
+            muse,
+            CHECKPOINT_TEST_NOW_UNIX_SECS - 20,
+            seed,
+            SubscriptionQuotaSource::Api,
+            utilization,
+            CHECKPOINT_TEST_NOW_UNIX_SECS + reset_in,
+        );
+        sample.window = window;
+        sample
+    });
+    server
+        .storage
+        .record_subscription_quota_samples(&samples)
+        .await
+        .unwrap();
+
+    let (status, _, latest) = server
+        .client
+        .get("/admin/v1/subscription-quotas/latest")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    for window in ["muse_5h", "muse_7d"] {
+        assert!(latest.to_string().contains(window), "{latest}");
+    }
+
+    let (status, _, series) = server
+        .client
+        .get(&format!(
+            "/admin/v1/subscription-quotas/series?since_unix_secs={}&until_unix_secs={}",
+            CHECKPOINT_TEST_NOW_UNIX_SECS - 3_600,
+            CHECKPOINT_TEST_NOW_UNIX_SECS,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{series}");
+    let mut windows = series["series"]
+        .as_array()
+        .expect("series array")
+        .iter()
+        .filter(|entry| entry["upstream_id"] == muse.to_string())
+        .map(|entry| entry["window"].as_str().expect("window").to_owned())
+        .collect::<Vec<_>>();
+    windows.sort_unstable();
+    assert_eq!(windows, ["muse_5h", "muse_7d"]);
+
+    let (status, _, aggregate) = server
+        .client
+        .get("/admin/v1/subscription-quotas/aggregate?provider=muse")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{aggregate}");
+    assert_eq!(aggregate["weighting"], "equal");
+    for (window, utilization) in [("muse_5h", 0.24), ("muse_7d", 0.5)] {
+        let entry = aggregate["windows"]
+            .as_array()
+            .expect("aggregate windows")
+            .iter()
+            .find(|entry| entry["window"] == window)
+            .unwrap_or_else(|| panic!("missing {window}: {aggregate}"));
+        assert_close(entry["utilization"].as_f64(), utilization);
+    }
 }
 
 #[tokio::test]

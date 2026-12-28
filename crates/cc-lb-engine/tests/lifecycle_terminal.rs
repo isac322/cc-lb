@@ -626,7 +626,7 @@ fn assert_request_setup_timings(event: &cc_lb_storage_api::RequestEvent) {
     }
 }
 
-async fn sqlite_storage(
+pub(crate) async fn sqlite_storage(
     dir: &tempfile::TempDir,
     file_name: &str,
 ) -> Result<SqliteStorage, Box<dyn std::error::Error>> {
@@ -637,7 +637,7 @@ async fn sqlite_storage(
     .await?)
 }
 
-async fn wait_for_events(
+pub(crate) async fn wait_for_events(
     storage: &dyn RequestEventStore,
     expected: usize,
 ) -> Result<Vec<cc_lb_storage_api::RequestEvent>, Box<dyn std::error::Error>> {
@@ -751,7 +751,7 @@ fn lifecycle_with_terminal_and_signer_failure(
     )
 }
 
-fn lifecycle_with_terminal_and_upstream_dispatch(
+pub(crate) fn lifecycle_with_terminal_and_upstream_dispatch(
     terminal: TerminalStrategy,
     filters: Vec<Arc<dyn FilterPlugin>>,
     records: Vec<UpstreamRecord>,
@@ -873,7 +873,7 @@ fn active_record() -> StoredApiKeyRecord {
     }
 }
 
-fn upstream_record(id: Uuid, name: &str) -> UpstreamRecord {
+pub(crate) fn upstream_record(id: Uuid, name: &str) -> UpstreamRecord {
     UpstreamRecord {
         owner_epoch: 0,
         vertex: None,
@@ -906,7 +906,7 @@ fn upstream_record(id: Uuid, name: &str) -> UpstreamRecord {
     }
 }
 
-fn upstream_id(index: u128) -> Uuid {
+pub(crate) fn upstream_id(index: u128) -> Uuid {
     Uuid::from_u128(index)
 }
 

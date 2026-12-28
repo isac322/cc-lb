@@ -24,8 +24,8 @@ use uuid::Uuid;
 
 use crate::dynamic_view_builder::Stores;
 
-// Only routing and warm-up windows belong here. xAI windows are partitioned
-// into `XAI_CACHE_WINDOWS` so non-xAI candidates never allocate unused slots.
+// Only routing and warm-up windows belong here. xAI and Muse windows are partitioned
+// into their own lists so other candidates never allocate unused slots.
 const CACHE_WINDOWS: &[SubscriptionQuotaWindow] = &[
     SubscriptionQuotaWindow::FiveHour,
     SubscriptionQuotaWindow::SevenDay,
@@ -45,12 +45,16 @@ const XAI_CACHE_WINDOWS: &[SubscriptionQuotaWindow] = &[
     SubscriptionQuotaWindow::XaiMonthly,
 ];
 
+const MUSE_CACHE_WINDOWS: &[SubscriptionQuotaWindow] =
+    cc_lb_control::muse_subscription::MUSE_QUOTA_WINDOWS;
+
 fn cache_windows_for_kind(
     kind: Option<cc_lb_domain::UpstreamKind>,
 ) -> &'static [SubscriptionQuotaWindow] {
     match kind {
         Some(cc_lb_domain::UpstreamKind::XaiOauth) => XAI_CACHE_WINDOWS,
-        Some(cc_lb_domain::UpstreamKind::XaiApiKey) => &[],
+        Some(cc_lb_domain::UpstreamKind::MuseOauth) => MUSE_CACHE_WINDOWS,
+        Some(cc_lb_domain::UpstreamKind::XaiApiKey | cc_lb_domain::UpstreamKind::MuseApiKey) => &[],
         Some(
             cc_lb_domain::UpstreamKind::AnthropicApiKey
             | cc_lb_domain::UpstreamKind::AnthropicOauth
@@ -220,7 +224,7 @@ impl SubscriptionQuotaCache {
             upstreams.iter().filter_map(|upstream| {
                 matches!(
                     upstream.kind,
-                    UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+                    UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth
                 )
                 .then_some((upstream.id, upstream.oauth_token_generation))
             }),

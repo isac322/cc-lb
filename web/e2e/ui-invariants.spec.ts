@@ -69,98 +69,99 @@ function loadDeclaredFrames(): Record<string, FrameKind> {
   return frames;
 }
 
+/** `pad`: the frame's side padding; `top`: the space above the content. */
 const VIEWPORTS = [
-  { width: 390, height: 844, docTop: 20, docGutter: 16, consoleTop: 16, tabHeight: 40 },
-  { width: 768, height: 900, docTop: 32, docGutter: 32, consoleTop: 24, tabHeight: 36 },
-  { width: 1024, height: 900, docTop: 40, docGutter: 40, consoleTop: 24, tabHeight: 36 },
-  { width: 1440, height: 900, docTop: 40, docGutter: 40, consoleTop: 24, tabHeight: 36 },
+  { width: 390, height: 844, pad: 16, top: 16 },
+  { width: 768, height: 900, pad: 24, top: 24 },
+  { width: 1024, height: 900, pad: 28, top: 28 },
+  { width: 1440, height: 900, pad: 28, top: 28 },
 ] as const;
 
 interface RouteScenario {
   routeKey: string;
   url: string;
-  expectedPath: string;
+  /** The heading in the top bar. */
+  title: string;
   readySelector: string;
-  expectedScrollPolicy: 'page' | 'panes-from-md' | 'panes-from-lg' | 'panes-always';
+  expectedScrollPolicy: 'page' | 'panes-when-roomy' | 'panes-always';
 }
 
 const ROUTE_SCENARIOS: readonly RouteScenario[] = [
   {
     routeKey: '/',
     url: '/',
-    expectedPath: '/',
-    readySelector: '[data-testid="multi-provider-overview"]',
+    title: 'Overview',
+    readySelector: '[data-testid="overview"]',
     expectedScrollPolicy: 'page',
   },
   {
     routeKey: '/providers/$provider',
     url: '/providers/anthropic',
-    expectedPath: '/providers/anthropic',
-    readySelector:
-      '[data-frame="document"]:has(h1:text-is("Anthropic")) [data-testid="overview-top-cluster"]',
+    title: 'Anthropic',
+    readySelector: '[data-testid="provider-overview"]',
     expectedScrollPolicy: 'page',
   },
   {
     routeKey: '/upstreams',
     url: '/upstreams',
-    expectedPath: '/upstreams',
-    readySelector: '#btn-new-upstream, [data-frame="split"]',
+    title: 'Upstreams',
+    readySelector: '[data-frame="split"]',
     expectedScrollPolicy: 'panes-always',
   },
   {
     routeKey: '/principals',
     url: '/principals',
-    expectedPath: '/principals',
-    readySelector: '#btn-new-principal',
+    title: 'Principals',
+    readySelector: '[data-frame="split"]',
     expectedScrollPolicy: 'panes-always',
   },
   {
     routeKey: '/connect',
     url: '/connect',
-    expectedPath: '/connect',
-    readySelector: '[data-frame="document"] .glass',
+    title: 'Connect',
+    readySelector: '[data-frame="document"] [role="radiogroup"]',
     expectedScrollPolicy: 'page',
   },
   {
     routeKey: '/federation',
-    url: '/federation?range=7d',
-    expectedPath: '/federation',
-    readySelector: '[data-testid="federation-split"]',
-    expectedScrollPolicy: 'panes-from-lg',
+    url: '/federation',
+    title: 'Federation',
+    readySelector: '[data-frame="split"]',
+    expectedScrollPolicy: 'panes-always',
   },
   {
     routeKey: '/logs',
     url: '/logs',
-    expectedPath: '/logs',
+    title: 'Logs',
     readySelector: '[data-frame="console"]',
-    expectedScrollPolicy: 'panes-from-md',
+    expectedScrollPolicy: 'panes-when-roomy',
   },
   {
     routeKey: '/audit',
     url: '/audit',
-    expectedPath: '/audit',
+    title: 'Audit',
     readySelector: '[data-frame="console"]',
-    expectedScrollPolicy: 'panes-from-md',
+    expectedScrollPolicy: 'panes-when-roomy',
   },
   {
     routeKey: '/plugins',
     url: '/plugins',
-    expectedPath: '/plugins',
+    title: 'Plugins',
     readySelector: '[data-slot="page-tabs"]',
     expectedScrollPolicy: 'page',
   },
   {
     routeKey: '/access',
     url: '/access',
-    expectedPath: '/access',
-    readySelector: '[data-frame="document"] section',
+    title: 'Console access',
+    readySelector: '[data-frame="document"]',
     expectedScrollPolicy: 'page',
   },
   {
     routeKey: '/settings',
     url: '/settings',
-    expectedPath: '/settings',
-    readySelector: '[data-frame="document"] section',
+    title: 'Settings',
+    readySelector: '[data-frame="document"]',
     expectedScrollPolicy: 'page',
   },
 ];
@@ -523,7 +524,21 @@ async function installMockAdminApi(page: Page) {
     if (/^\/admin\/v1\/principals\/[^/]+\/router-terminal$/.test(p)) {
       return json({ mode: 'default', plugin_id: null });
     }
+    if (p === '/admin/v1/connect') {
+      return json({
+        public_proxy_url: 'https://cc-lb.runbear.io',
+        proxy_keys_disabled: false,
+        has_principals: true,
+        federation_enabled: true,
+        default_issuer_id: null,
+        issuers,
+        rules,
+      });
+    }
     if (p === '/admin/v1/federation/issuers') return json({ issuers });
+    if (p === '/admin/v1/federation/connect') {
+      return json({ default_issuer_id: null, hidden_issuer_ids: [], revision: 0 });
+    }
     if (p === '/admin/v1/federation/rules') return json({ rules });
     if (p === '/admin/v1/federation/identities') return json({ identities });
     if (p === '/admin/v1/federation/signing-keys') return json({ signing_keys: signingKeys });
@@ -672,8 +687,48 @@ test('FR2: every route file under web/src/routes/ matches DESIGN.md frames front
   expect(scenarioKeys, 'Playwright ROUTE_SCENARIOS must cover every discovered route').toEqual(discovered);
 });
 
+/** Everything the frame rules talk about, read once from the settled page. */
+function measureFrame(page: Page) {
+  return page.evaluate(() => {
+    const frames = [...document.querySelectorAll<HTMLElement>('#main-content [data-frame]')];
+    const frame = frames[0];
+    if (!frame) throw new Error('No page frame');
+    const headings = [...document.querySelectorAll<HTMLElement>('h1')];
+    const heading = headings[0];
+    const box = frame.getBoundingClientRect();
+    const style = getComputedStyle(frame);
+    const first = [...frame.children].find((el) => el.getBoundingClientRect().height > 0);
+    return {
+      frameCount: frames.length,
+      frameKind: frame.dataset.frame,
+      scrollPolicy: frame.dataset.scrollPolicy,
+      headings: headings.map((el) => el.textContent),
+      headingInPage: heading?.closest('#main-content') != null,
+      headingBox: heading?.getBoundingClientRect().toJSON() as DOMRect | undefined,
+      frameLeft: box.left,
+      frameWidth: box.width,
+      // The room on both sides of the frame inside the sheet.
+      marginLeft: box.left - (frame.parentElement?.getBoundingClientRect().left ?? 0),
+      marginRight: (frame.parentElement?.getBoundingClientRect().right ?? 0) - box.right,
+      paddingLeft: Number.parseFloat(style.paddingLeft),
+      paddingRight: Number.parseFloat(style.paddingRight),
+      contentTop: first ? first.getBoundingClientRect().top - box.top : null,
+      scrollWidth: document.documentElement.scrollWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+    };
+  });
+}
+
+async function openScenario(page: Page, scenario: RouteScenario) {
+  await page.goto(scenario.url, { waitUntil: 'domcontentloaded' });
+  await expect(page.locator(scenario.readySelector).first()).toBeVisible({ timeout: 15_000 });
+  await expect(page).toHaveURL((url) => url.pathname === scenario.url);
+}
+
 for (const vp of VIEWPORTS) {
-  test(`FR1/FR3/FR4/H1/H2/N1: every route satisfies frame geometry at ${vp.width}x${vp.height}`, async ({
+  test(`FR1/FR3/FR4/H1/H2/S1/N1: every route satisfies frame geometry at ${vp.width}x${vp.height}`, async ({
     page,
   }) => {
     const declared = loadDeclaredFrames();
@@ -681,454 +736,443 @@ for (const vp of VIEWPORTS) {
     await installMockAdminApi(page);
 
     for (const scenario of ROUTE_SCENARIOS) {
-      await page.goto(scenario.url, { waitUntil: 'domcontentloaded' });
-      await expect(page.locator(scenario.readySelector).first()).toBeVisible({
-        timeout: 15_000,
-      });
+      await openScenario(page, scenario);
+      const at = `${scenario.routeKey} @ ${vp.width}`;
+      const kind = declared[scenario.routeKey];
+      const m = await measureFrame(page);
 
-      // The fallback Overview also renders the top cluster while the provider
-      // inventory loads. Measure the provider frame only after it takes over.
-      if (scenario.routeKey === '/providers/$provider') {
-        await expect(page.locator('#main-content h1')).toHaveText('Anthropic');
+      expect(m.frameCount, `FR1 ${at}`).toBe(1);
+      expect(m.frameKind, `FR2 ${at}`).toBe(kind);
+      expect(m.scrollPolicy, `S1 ${at}`).toBe(scenario.expectedScrollPolicy);
+
+      // One heading, in the shell and not in the page, on the content's edge.
+      expect(m.headings, `H1 ${at}`).toEqual([scenario.title]);
+      expect(m.headingInPage, `H1 in the shell ${at}`).toBe(false);
+      await expect(page.locator('h1'), `H1 visible ${at}`).toBeInViewport({ ratio: 1 });
+      expect(
+        Math.abs((m.headingBox?.left ?? 0) - (m.frameLeft + vp.pad)),
+        `H1 on the frame's left edge ${at}`,
+      ).toBeLessThanOrEqual(1);
+
+      expect(m.scrollWidth, `N1 overflow ${at}`).toBeLessThanOrEqual(m.innerWidth + 1);
+
+      if (kind === 'split') {
+        // The panes bring their own padding.
+        expect(m.contentTop, `FR4 ${at}`).toBe(0);
+      } else {
+        expect(m.paddingLeft, `FR3 ${at}`).toBe(vp.pad);
+        expect(m.paddingRight, `FR3 ${at}`).toBe(vp.pad);
+        // H2: a page without a description has nothing above its content.
+        expect(Math.abs((m.contentTop ?? 0) - vp.top), `FR4/H2 ${at}`).toBeLessThanOrEqual(1);
       }
 
-      const expectedFrame = declared[scenario.routeKey];
-      const metrics = await page.evaluate(() => {
-        const main = document.querySelector('#main-content');
-        const frames = main ? Array.from(main.querySelectorAll('[data-frame]')) : [];
-        const frame = frames[0] as HTMLElement | undefined;
-        const cs = frame ? getComputedStyle(frame) : null;
-        const h1s = main ? Array.from(main.querySelectorAll('h1')) : [];
-        const header = frame?.querySelector(':scope > header');
-        const headerIsSrOnly = header?.classList.contains('sr-only') ?? false;
-        const firstVisible = frame
-          ? Array.from(frame.children).find((el) => {
-              const s = getComputedStyle(el);
-              return s.position !== 'absolute' && s.display !== 'none';
-            })
-          : null;
-        return {
-          pathname: window.location.pathname,
-          frameCount: frames.length,
-          frameKind: frame?.getAttribute('data-frame') ?? null,
-          scrollPolicy: frame?.getAttribute('data-scroll-policy') ?? null,
-          paddingTop: cs ? parseFloat(cs.paddingTop) : null,
-          paddingLeft: cs ? parseFloat(cs.paddingLeft) : null,
-          paddingRight: cs ? parseFloat(cs.paddingRight) : null,
-          maxWidth: cs ? parseFloat(cs.maxWidth) : null,
-          frameTop: frame ? frame.getBoundingClientRect().top : null,
-          firstVisibleTop: firstVisible ? firstVisible.getBoundingClientRect().top : null,
-          headerIsSrOnly,
-          h1Count: h1s.length,
-          scrollWidth: document.documentElement.scrollWidth,
-          innerWidth: window.innerWidth,
-          scrollHeight: document.documentElement.scrollHeight,
-          innerHeight: window.innerHeight,
-        };
-      });
-
-      expect(metrics.pathname, `${scenario.routeKey} should not redirect`).toBe(
-        scenario.expectedPath,
-      );
-      expect(metrics.frameCount, `FR1 ${scenario.routeKey} @ ${vp.width}`).toBe(1);
-      expect(metrics.frameKind, `FR2 ${scenario.routeKey} @ ${vp.width}`).toBe(
-        expectedFrame,
-      );
-      expect(metrics.scrollPolicy, `S1 ${scenario.routeKey} @ ${vp.width}`).toBe(
-        scenario.expectedScrollPolicy,
-      );
-      expect(metrics.h1Count, `H1 ${scenario.routeKey} @ ${vp.width}`).toBe(1);
-      expect(metrics.maxWidth, `FR3 max-w ${scenario.routeKey} @ ${vp.width}`).toBe(1440);
-      expect(
-        metrics.scrollWidth,
-        `N1 overflow ${scenario.routeKey} @ ${vp.width}`,
-      ).toBeLessThanOrEqual(metrics.innerWidth + 1);
-
-      if (expectedFrame === 'document') {
-        expect(metrics.paddingTop, `FR4 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docTop);
-        expect(metrics.paddingLeft, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
-        expect(metrics.paddingRight, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
-        // H2: shell-matching document routes must render `<header class="sr-only">` as direct child with 0px layout offset.
-        expect(metrics.headerIsSrOnly, `H2 direct sr-only header ${scenario.routeKey} @ ${vp.width}`).toBe(true);
-        expect(metrics.frameTop).not.toBeNull();
-        expect(metrics.firstVisibleTop).not.toBeNull();
-        expect(
-          Math.abs((metrics.firstVisibleTop ?? 0) - ((metrics.frameTop ?? 0) + vp.docTop)),
-          `H2 sr-only 0px ${scenario.routeKey} @ ${vp.width}`,
-        ).toBeLessThanOrEqual(1);
-        if (scenario.expectedScrollPolicy === 'panes-from-lg' && vp.width >= 1024) {
-          expect(
-            metrics.scrollHeight,
-            `S1 fitted document no outer scroll ${scenario.routeKey} @ ${vp.width}`,
-          ).toBeLessThanOrEqual(metrics.innerHeight + 1);
-        }
-      } else if (expectedFrame === 'console') {
-        expect(metrics.paddingTop, `FR4 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.consoleTop);
-        expect(metrics.paddingLeft, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
-        expect(metrics.paddingRight, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
-        expect(metrics.headerIsSrOnly, `H2 direct sr-only header ${scenario.routeKey} @ ${vp.width}`).toBe(true);
-        if (vp.width >= 768) {
-          expect(
-            metrics.scrollHeight,
-            `S1 console no outer scroll ${scenario.routeKey} @ ${vp.width}`,
-          ).toBeLessThanOrEqual(metrics.innerHeight + 1);
-        }
-      } else if (expectedFrame === 'split') {
-        expect(metrics.paddingTop, `FR4 ${scenario.routeKey} @ ${vp.width}`).toBe(0);
-        expect(
-          metrics.scrollHeight,
-          `S1 split no outer scroll ${scenario.routeKey} @ ${vp.width}`,
-        ).toBeLessThanOrEqual(metrics.innerHeight + 1);
+      const panes =
+        scenario.expectedScrollPolicy === 'panes-always' ||
+        (scenario.expectedScrollPolicy === 'panes-when-roomy');
+      if (panes) {
+        expect(m.scrollHeight, `S1 no outer scroll ${at}`).toBeLessThanOrEqual(m.innerHeight + 1);
       }
     }
   });
 }
 
-for (const vp of VIEWPORTS) {
-  test(`T1-T5/L1-L2: /plugins and /federation page tab bars match identically at ${vp.width}x${vp.height}`, async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: vp.width, height: vp.height });
-    await installMockAdminApi(page);
-
-    const measureTabBar = async (url: string) => {
-      await page.goto(url, { waitUntil: 'domcontentloaded' });
-      const slot = page.locator('[data-slot="page-tabs"]');
-      await expect(slot).toBeVisible({ timeout: 15_000 });
-      return page.evaluate(() => {
-        const slotEl = document.querySelector('[data-slot="page-tabs"]') as HTMLElement;
-        const barEl = slotEl.firstElementChild as HTMLElement;
-        const tablist = slotEl.querySelector('[role="tablist"]') as HTMLElement;
-        const link = slotEl.querySelector('a') as HTMLElement;
-        const panel = document.querySelector('[role="tabpanel"]') as HTMLElement;
-        const barCs = getComputedStyle(barEl);
-        const linkCs = getComputedStyle(link);
-        return {
-          barTop: Math.round(barEl.getBoundingClientRect().top),
-          barHeight: Math.round(barEl.getBoundingClientRect().height),
-          barFlexWrap: barCs.flexWrap,
-          tablistTop: Math.round(tablist.getBoundingClientRect().top),
-          tablistHeight: Math.round(tablist.getBoundingClientRect().height),
-          linkHeight: Math.round(link.getBoundingClientRect().height),
-          linkFontSize: parseFloat(linkCs.fontSize),
-          linkFontWeight: linkCs.fontWeight,
-          linkWhiteSpace: linkCs.whiteSpace,
-          panelGap: Math.round(
-            panel.getBoundingClientRect().top - barEl.getBoundingClientRect().bottom,
-          ),
-        };
-      });
-    };
-
-    const pluginsBar = await measureTabBar('/plugins');
-    const fedBar = await measureTabBar('/federation?range=7d');
-
-    expect(Math.abs(pluginsBar.barTop - fedBar.barTop), `T4 barTop @ ${vp.width}`).toBeLessThanOrEqual(1);
-    expect(pluginsBar.barHeight, `T2/T4 plugins barHeight @ ${vp.width}`).toBe(vp.tabHeight + 1);
-    expect(fedBar.barHeight, `T2/T4 federation barHeight @ ${vp.width}`).toBe(vp.tabHeight + 1);
-    expect(pluginsBar.tablistHeight, `T2 plugins tablist @ ${vp.width}`).toBe(vp.tabHeight);
-    expect(fedBar.tablistHeight, `T2 federation tablist @ ${vp.width}`).toBe(vp.tabHeight);
-    expect(pluginsBar.barFlexWrap, `T2 plugins nowrap @ ${vp.width}`).toBe('nowrap');
-    expect(fedBar.barFlexWrap, `T2 federation nowrap @ ${vp.width}`).toBe('nowrap');
-    expect(pluginsBar.linkHeight, `L2 plugins linkHeight @ ${vp.width}`).toBe(vp.tabHeight);
-    expect(fedBar.linkHeight, `L2 federation linkHeight @ ${vp.width}`).toBe(vp.tabHeight);
-    expect(pluginsBar.linkFontSize, `L2 fontSize @ ${vp.width}`).toBe(13);
-    expect(fedBar.linkFontSize, `L2 fontSize @ ${vp.width}`).toBe(13);
-    expect(pluginsBar.linkWhiteSpace, `L2 nowrap @ ${vp.width}`).toBe('nowrap');
-    expect(fedBar.linkWhiteSpace, `L2 nowrap @ ${vp.width}`).toBe('nowrap');
-    expect(pluginsBar.panelGap, `T3 plugins gap @ ${vp.width}`).toBe(32);
-    expect(fedBar.panelGap, `T3 federation gap @ ${vp.width}`).toBe(32);
-
-    // T5: switching Federation tab to Automated setup must not shift the tab bar.
-    const sdk = uiSdkFor(page);
-    const federationTabs = { component: 'document-tabs', label: 'Federation sections' };
-    await expect.poll(() => sdk.read({ ...federationTabs, state: { value: 'config' } })).toHaveLength(1);
-    await page.getByRole('tab', { name: 'Automated setup' }).click();
-    await expect.poll(() => sdk.read({ ...federationTabs, state: { value: 'setup' } })).toHaveLength(1);
-    const afterSwitchTop = await page
-      .locator('[data-slot="page-tabs"] > div')
-      .first()
-      .evaluate((el) => Math.round(el.getBoundingClientRect().top));
-    expect(Math.abs(afterSwitchTop - fedBar.barTop), `T5 tab switch @ ${vp.width}`).toBeLessThanOrEqual(1);
-    expect(await sdk.act({ target: federationTabs, action: 'setValue', args: ['config'] })).toEqual({ ok: true });
-    await expect(page.getByRole('tab', { name: /^Configuration/ })).toHaveAttribute('aria-selected', 'true');
-    const selections = (await sdk.changes()).filter(change =>
-      change.component === federationTabs.component && change.key === 'value',
-    );
-    expect(selections.slice(-2).map(change => change.source)).toEqual(['mouse', 'agent']);
-  });
+/** Requests enough for two pages, so the paging bar stands below the rows. */
+async function installRequestRows(page: Page) {
+  await installMockAdminApi(page);
+  const newest = 1_800_000_000_000;
+  const events = Array.from({ length: 50 }, (_, index) => ({
+    event_id: `event-${index}`,
+    request_id: `request-${index}`,
+    event_kind: 'messages',
+    model: 'claude-sonnet-5-5',
+    ts: Math.floor(newest / 1000) - index,
+    ts_ms: newest - index * 1000,
+    status: 200,
+    error_code: null,
+    duration_ms: 1200,
+    input_tokens: 1000,
+    output_tokens: 100,
+  }));
+  await page.route('**/admin/v1/events/recent**', (route) =>
+    route.fulfill({
+      json: { events, observed: true, count: events.length, limit: 50 },
+    }),
+  );
+  await page.route('**/admin/v1/audit?**', (route) =>
+    route.fulfill({
+      json: {
+        entries: events.map((event) => ({
+          request_id: event.request_id,
+          ts: event.ts,
+          status: 200,
+          category: 'write',
+          actor: 'ops',
+          admin_action: 'config_draft_put',
+        })),
+        next_cursor: null,
+      },
+    }),
+  );
 }
 
-test('H3/L1/S1/S2/FR3: plugin detail gap (+32px), router trailing link, federation independent scroll & pinned footer, and 90rem centering', async ({
+const consoleScroll = (page: Page) =>
+  page.evaluate(() => {
+    const frame = document.querySelector<HTMLElement>('[data-frame="console"]')!;
+    const pane = frame.querySelector<HTMLElement>('[data-console-pane]')!;
+    const scrolling = document.scrollingElement!;
+    const bar = document.querySelector('.shell-tabs')?.getBoundingClientRect();
+    const clear =
+      bar && bar.top > innerHeight / 2 ? bar.top : innerHeight;
+    return {
+      pageRoom: scrolling.scrollHeight - scrolling.clientHeight,
+      paneRoom:
+        getComputedStyle(pane).overflowY === 'auto'
+          ? pane.scrollHeight - pane.clientHeight
+          : 0,
+      paneHeight: pane.clientHeight,
+      sideways: scrolling.scrollWidth - scrolling.clientWidth,
+      end: Math.round(frame.getBoundingClientRect().bottom - clear),
+      rem: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+    };
+  });
+
+/**
+ * Rows are loaded, and the layout and scroll position stood still for three
+ * frames: a new size, then the rows' answer to it, each take one.
+ */
+const consoleSettled = (page: Page) =>
+  page.waitForFunction(
+    ({ width, height }) =>
+      new Promise<boolean>((resolve) => {
+        let last = '';
+        let still = 0;
+        const look = () => {
+          const pane = document.querySelector('[data-console-pane]');
+          if (!pane || document.querySelector('[data-frame="console"] [aria-busy="true"]')) {
+            resolve(false);
+            return;
+          }
+          const box = pane.getBoundingClientRect();
+          const root = document.scrollingElement!;
+          const now = [
+            innerWidth === width && innerHeight === height,
+            root.scrollHeight, root.scrollTop, pane.scrollHeight, pane.scrollTop,
+            box.top, box.width, box.height,
+          ].join();
+          still = now === last && now.startsWith('true') ? still + 1 : 0;
+          last = now;
+          if (still === 3) resolve(true);
+          else requestAnimationFrame(look);
+        };
+        look();
+      }),
+    page.viewportSize()!,
+  );
+
+const CONSOLE_SCREENS: readonly [number, number, 'rows' | 'page'][] = [
+  [1920, 1080, 'rows'],
+  [1440, 900, 'rows'],
+  [1440, 600, 'rows'],
+  [1280, 720, 'rows'],
+  [1024, 768, 'rows'],
+  [768, 1024, 'rows'],
+  [390, 844, 'rows'],
+  [390, 664, 'page'],
+  [844, 390, 'page'],
+  // Below 500px the bars scroll away with the page, however little it holds.
+  [1920, 490, 'page'],
+  [1440, 480, 'page'],
+  [932, 430, 'page'],
+];
+
+test('S1: Logs and Audit scroll the rows, or on a low screen the page, never both', async ({
   page,
 }) => {
+  test.slow();
+  await installRequestRows(page);
+  const chips =
+    '&status=2xx&harness=claude_code&model=claude&event_kind=messages&session=thread-with-a-long-id-1234567890';
+  for (const url of ['/logs?range=7d', `/logs?range=7d${chips}`, '/audit']) {
+    for (const scale of [1, 2]) {
+      await page.goto(url);
+      await expect(page.locator('[data-console-pane]')).toBeVisible();
+      await page.evaluate((factor) => {
+        document.documentElement.style.fontSize = `${factor * 100}%`;
+      }, scale);
+      for (const [width, height, scrolls] of CONSOLE_SCREENS) {
+        await page.setViewportSize({ width, height });
+        const at = `${url} @ ${width}x${height}, text ${scale * 100}%`;
+        await consoleSettled(page);
+        const now = await consoleScroll(page);
+        expect(Math.min(now.pageRoom, now.paneRoom), `S1 one thing scrolls ${at}`).toBeLessThanOrEqual(1);
+        expect(now.sideways, `N1 ${at}`).toBeLessThanOrEqual(1);
+        if (now.pageRoom <= 1) {
+          expect(now.end, `S1 inside the sheet ${at}`).toBeLessThanOrEqual(1);
+        }
+        if (now.paneRoom > 0) {
+          // About five rows, or the page would scroll.
+          expect(now.paneHeight, `S1 room for rows ${at}`).toBeGreaterThanOrEqual(
+            Math.floor(15 * now.rem),
+          );
+        }
+        if (url === '/logs?range=7d' && scale === 1) {
+          expect(now.paneRoom > 0 ? 'rows' : 'page', at).toBe(scrolls);
+        }
+        // The end of the page stands clear of the phone bar.
+        await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
+        await consoleSettled(page);
+        expect((await consoleScroll(page)).end, `S1 end ${at}`).toBeLessThanOrEqual(1);
+        await page.evaluate(() => scrollTo(0, 0));
+        await consoleSettled(page);
+      }
+    }
+  }
+});
+
+test('S1: the switch between rows and page happens once and keeps the reading place', async ({
+  page,
+}) => {
+  await installRequestRows(page);
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/logs?range=7d');
+  await expect(page.locator('[data-request-id]')).toHaveCount(50);
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    const frame = document.querySelector('[data-frame="console"]')!;
+    const flips = { count: 0 };
+    Object.assign(window, { flips });
+    new MutationObserver((changes) => {
+      flips.count += changes.length;
+    }).observe(frame, { attributeFilter: ['data-panes'] });
+    document.querySelector('[data-console-pane]')!.scrollTop = 900;
+  });
+  const firstShown = () =>
+    page.evaluate(() => {
+      const pane = document.querySelector('[data-console-pane]')!;
+      const top = Math.max(
+        pane.getBoundingClientRect().top,
+        document.querySelector('h1')!.closest('header')?.getBoundingClientRect()
+          .bottom ?? 0,
+      );
+      return [...pane.querySelectorAll('[data-request-id]')].findIndex(
+        (row) => row.getBoundingClientRect().bottom > top + 32,
+      );
+    });
+  const before = await firstShown();
+  expect(before).toBeGreaterThan(10);
+  for (let height = 900; height >= 520; height -= 20) {
+    await page.setViewportSize({ width: 1440, height });
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  }
+  await expect.poll(async () => (await consoleScroll(page)).pageRoom).toBeGreaterThan(0);
+  expect(await page.evaluate(() => (window as unknown as { flips: { count: number } }).flips.count)).toBe(1);
+  expect(Math.abs((await firstShown()) - before)).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(async () => (await consoleScroll(page)).pageRoom).toBe(0);
+  expect(Math.abs((await firstShown()) - before)).toBeLessThanOrEqual(1);
+
+  // Another width gives the rows another height, up to cards on a phone.
+  for (const width of [1000, 760, 390, 760, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect
+      .poll(async () => Math.abs((await firstShown()) - before), { message: `${width}px` })
+      .toBeLessThanOrEqual(1);
+  }
+
+  // A scroll right after that, by find in page or a screen reader, holds too.
+  await consoleSettled(page);
+  await page.evaluate(() => {
+    document.querySelector('[data-console-pane]')!.scrollTop = 0;
+  });
+  await consoleSettled(page);
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await consoleSettled(page);
+  expect(await firstShown()).toBe(0);
+});
+
+test('FR3/H1: on a wide window pages share one left edge, with 1440px of content or 860px for a single task', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 2200, height: 1000 });
   await installMockAdminApi(page);
 
-  // H3: Plugin detail sub-route header-to-body gap must be +32px (never negative overlap).
-  await page.goto('/plugins?plugin=builtin-subscription-preference-fixture', {
-    waitUntil: 'domcontentloaded',
-  });
-  await expect(
-    page.getByRole('heading', { name: /subscription-preference/i }),
-  ).toBeVisible();
-  const detailGap = await page.evaluate(() => {
-    const h1 = document.querySelector('#main-content h1') as HTMLElement;
-    const headerWrap = h1.closest('div.space-y-1') as HTMLElement;
-    const bodyWrap = headerWrap.nextElementSibling as HTMLElement;
-    return Math.round(
-      bodyWrap.getBoundingClientRect().top - headerWrap.getBoundingClientRect().bottom,
-    );
-  });
-  expect(detailGap, 'H3 plugin detail header-to-body gap').toBe(32);
-
-  // L1: /plugins trailing link navigates via client router (no full reload).
-  await page.goto('/plugins', { waitUntil: 'domcontentloaded' });
-  await page.evaluate(() => {
-    (window as unknown as Record<string, boolean>).__spaMarker = true;
-  });
-  await page.locator('[data-slot="page-tabs"] a').click();
-  await expect(page).toHaveURL(/\/principals/);
-  const stayedSpa = await page.evaluate(
-    () => (window as unknown as Record<string, boolean>).__spaMarker === true,
-  );
-  expect(stayedSpa, 'L1 router navigation without full page reload').toBe(true);
-
-  // S1 / S2: Federation Configuration locks viewport height, pins Signing keys footer,
-  // and scrolls issuer list and detail pane independently.
-  await page.goto('/federation?range=7d', { waitUntil: 'domcontentloaded' });
-  await expect(page.getByTestId('federation-split')).toBeVisible();
-  await expect(page.getByRole('button', { name: /issuer-14/i })).toBeAttached();
-  await expect(page.getByText('mapping-rule-08')).toBeAttached();
-
-  const scrollProof = await page.evaluate(() => {
-    const issuerScroll = document.querySelector(
-      '[data-testid="federation-issuer-list-scroll"]',
-    ) as HTMLElement;
-    const detailScroll = document.querySelector(
-      '[data-testid="federation-detail-scroll"]',
-    ) as HTMLElement;
-    const footer = document.querySelector(
-      '[data-testid="federation-rail-footer"]',
-    ) as HTMLElement;
-
-    const initialFooterBottom = Math.round(footer.getBoundingClientRect().bottom);
-    const docScrollHeight = document.documentElement.scrollHeight;
-
-    issuerScroll.scrollTop = 200;
-    const issuerTopAfter = issuerScroll.scrollTop;
-    const detailTopWhileIssuerScrolled = detailScroll.scrollTop;
-    const footerAfterIssuerScroll = Math.round(footer.getBoundingClientRect().bottom);
-
-    detailScroll.scrollTop = 220;
-    const detailTopAfter = detailScroll.scrollTop;
-    const issuerTopWhileDetailScrolled = issuerScroll.scrollTop;
-    const footerAfterDetailScroll = Math.round(footer.getBoundingClientRect().bottom);
-
-    return {
-      innerHeight: window.innerHeight,
-      docScrollHeight,
-      initialFooterBottom,
-      issuerTopAfter,
-      detailTopWhileIssuerScrolled,
-      footerAfterIssuerScroll,
-      detailTopAfter,
-      issuerTopWhileDetailScrolled,
-      footerAfterDetailScroll,
-    };
-  });
-
-  expect(scrollProof.docScrollHeight, 'S1 no outer document scroll').toBeLessThanOrEqual(
-    scrollProof.innerHeight + 1,
-  );
-  expect(scrollProof.issuerTopAfter, 'S1 issuer list scrolls').toBeGreaterThan(0);
-  expect(scrollProof.detailTopWhileIssuerScrolled, 'S1 detail stays independent').toBe(0);
-  expect(scrollProof.detailTopAfter, 'S1 detail pane scrolls').toBeGreaterThan(0);
-  expect(scrollProof.issuerTopWhileDetailScrolled, 'S1 issuer list stays independent').toBe(
-    scrollProof.issuerTopAfter,
-  );
-  expect(scrollProof.footerAfterIssuerScroll, 'S2 footer pinned on rail scroll').toBe(
-    scrollProof.initialFooterBottom,
-  );
-  expect(scrollProof.footerAfterDetailScroll, 'S2 footer pinned on detail scroll').toBe(
-    scrollProof.initialFooterBottom,
-  );
-
-  // FR3 wide probe: at 1920px, DocumentFrame caps width at 1440px (90rem) and centers cleanly.
-  await page.setViewportSize({ width: 1920, height: 900 });
-  const wideRect = await page.evaluate(() => {
-    const main = document.querySelector('#main-content') as HTMLElement;
-    const frame = main.querySelector('[data-frame="document"]') as HTMLElement;
-    const mRect = main.getBoundingClientRect();
-    const fRect = frame.getBoundingClientRect();
-    return {
-      frameWidth: Math.round(fRect.width),
-      leftMargin: Math.round(fRect.left - mRect.left),
-      rightMargin: Math.round(mRect.right - fRect.right),
-    };
-  });
-  expect(wideRect.frameWidth, 'FR3 90rem max-width cap').toBe(1440);
-  expect(Math.abs(wideRect.leftMargin - wideRect.rightMargin), 'FR3 centered').toBeLessThanOrEqual(2);
+  const lefts = new Map<string, number>();
+  for (const scenario of ROUTE_SCENARIOS) {
+    await openScenario(page, scenario);
+    const m = await measureFrame(page);
+    expect(
+      Math.abs((m.headingBox?.left ?? 0) - (m.frameLeft + 28)),
+      `H1 on the frame's left edge ${scenario.routeKey}`,
+    ).toBeLessThanOrEqual(1);
+    // Every frame is centred alike; a narrow page only shortens its content.
+    expect(m.frameWidth, `FR3 frame ${scenario.routeKey}`).toBe(1440 + 2 * 28);
+    const document = page.locator('[data-frame="document"]');
+    if (await document.count()) {
+      const narrow = scenario.routeKey === '/connect';
+      await expect(document, `FR3 ${scenario.routeKey}`).toHaveAttribute('data-width', narrow ? 'narrow' : 'wide');
+      const content = await document.locator(':scope > :last-child').boundingBox();
+      expect(content?.width, `FR3 content ${scenario.routeKey}`).toBe(narrow ? 860 : 1440);
+      expect(Math.round(content?.x ?? 0), `FR3 content edge ${scenario.routeKey}`).toBe(Math.round(m.frameLeft + 28));
+    }
+    expect(
+      Math.abs(m.marginLeft - m.marginRight),
+      `FR3 centred ${scenario.routeKey}`,
+    ).toBeLessThanOrEqual(1);
+    lefts.set(scenario.routeKey, Math.round(m.frameLeft));
+  }
+  expect(new Set(lefts.values()).size, `FR3 one left edge ${JSON.stringify([...lefts])}`).toBe(1);
 });
 
 for (const vp of VIEWPORTS) {
-  test(`D2/D3/D4/D6: wizard and auto dialogs stay viewport-centered, contained, and coordinate-stable at ${vp.width}x${vp.height}`, async ({
+  test(`T1-T5/L1-L2: page tabs fit, stay put and share their row at ${vp.width}x${vp.height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await installMockAdminApi(page);
+    await page.goto('/plugins', { waitUntil: 'domcontentloaded' });
+
+    const slot = page.locator('[data-slot="page-tabs"]');
+    await expect(slot).toBeVisible({ timeout: 15_000 });
+    const tabs = slot.getByRole('tab');
+    const measure = async () => ({
+      list: await slot.getByRole('tablist').boundingBox(),
+      slot: await slot.boundingBox(),
+      panel: await page.getByRole('tabpanel').boundingBox(),
+      tabs: await tabs.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON() as DOMRect)),
+    });
+
+    const before = await measure();
+    for (const tab of before.tabs) {
+      expect(tab.left, `T2 tab inside @ ${vp.width}`).toBeGreaterThanOrEqual(0);
+      expect(tab.right, `T2 tab inside @ ${vp.width}`).toBeLessThanOrEqual(vp.width);
+      expect(tab.height, `T2 touch target @ ${vp.width}`).toBeGreaterThanOrEqual(vp.width < 1024 ? 44 : 32);
+    }
+    expect(
+      Math.round((before.panel?.y ?? 0) - ((before.slot?.y ?? 0) + (before.slot?.height ?? 0))),
+      `T3 bar to panel @ ${vp.width}`,
+    ).toBe(20);
+
+    const sdk = uiSdkFor(page);
+    const views = { component: 'document-tabs', label: 'Plugin views' };
+    await tabs.filter({ hasText: 'Defaults for new principals' }).click();
+    await expect(page).toHaveURL(/tab=defaults/);
+    await expect.poll(() => sdk.read({ ...views, state: { value: 'defaults' } })).toHaveLength(1);
+    const after = await measure();
+    expect(Math.abs((after.list?.y ?? 0) - (before.list?.y ?? 0)), `T5 tab switch @ ${vp.width}`).toBeLessThanOrEqual(1);
+    expect(after.tabs.map((tab) => tab.width), `T5 tab widths @ ${vp.width}`).toEqual(before.tabs.map((tab) => tab.width));
+
+    const link = slot.getByRole('link', { name: 'Principals' });
+    expect((await link.boundingBox())?.height, `L2 link as tall as a tab @ ${vp.width}`).toBe(vp.width < 1024 ? 44 : 32);
+    // L1: the router handles the link, so the page is not loaded again.
+    await page.evaluate(() => {
+      (window as unknown as Record<string, boolean>).__spaMarker = true;
+    });
+    await link.click();
+    await expect(page).toHaveURL(/\/principals/);
+    expect(
+      await page.evaluate(() => (window as unknown as Record<string, boolean>).__spaMarker === true),
+      'L1 router navigation without full page reload',
+    ).toBe(true);
+  });
+}
+
+test('S1/S2: list and detail scroll on their own and the page never does', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 500 });
+  await installMockAdminApi(page);
+  await page.goto('/principals', { waitUntil: 'domcontentloaded' });
+  const row = page.getByRole('link', { name: /^principal-14/ });
+  await expect(row).toBeAttached({ timeout: 15_000 });
+  await expect(page.locator('[data-detail-pane]')).toBeVisible();
+
+  const heading = await page.locator('h1').boundingBox();
+  await row.scrollIntoViewIfNeeded();
+  await expect(row).toBeInViewport({ ratio: 1 });
+  const detail = page.locator('[data-detail-pane]');
+  expect(await detail.evaluate((el) => el.scrollTop), 'S1 detail stays').toBe(0);
+
+  await detail.evaluate((el) => el.scrollTo(0, 200));
+  await expect(row, 'S1 list stays').toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => window.scrollY), 'S1 page stays').toBe(0);
+  expect(await page.locator('h1').boundingBox(), 'S2 title pinned').toEqual(heading);
+});
+
+/** A dialog with its fixed parts and scrolling body, once its entry has ended. */
+async function measureDialog(page: Page) {
+  // Until its entry starts it stands small, with no animation to finish.
+  await expect(page.getByRole('dialog')).not.toHaveAttribute('data-starting-style');
+  return page.getByRole('dialog').evaluate((dialog) => {
+    for (const animation of dialog.getAnimations()) animation.finish();
+    const box = (selector: string) => {
+      const el = dialog.querySelector(selector);
+      if (!el) throw new Error(`Dialog has no ${selector}`);
+      return el.getBoundingClientRect().toJSON() as DOMRect;
+    };
+    const body = dialog.querySelector('[data-slot="dialog-body"]') as HTMLElement;
+    return {
+      dialog: dialog.getBoundingClientRect().toJSON() as DOMRect,
+      header: box('[data-slot="dialog-header"]'),
+      footer: box('[data-slot="dialog-footer"]'),
+      close: box('[aria-label="Close dialog"]'),
+      scrollTop: body.scrollTop,
+      scrollRoom: body.scrollHeight - body.clientHeight,
+      overflowX: Math.max(dialog.scrollWidth - dialog.clientWidth, body.scrollWidth - body.clientWidth),
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+    };
+  });
+}
+
+for (const vp of VIEWPORTS) {
+  test(`D2/D3/D4/D6: dialogs stay centred and contained, and only their body scrolls at ${vp.width}x${vp.height}`, async ({
     page,
   }) => {
     await page.setViewportSize({ width: vp.width, height: vp.height });
     await installMockAdminApi(page);
 
+    const expectContained = async (step: string) => {
+      const m = await measureDialog(page);
+      const at = `${step} @ ${vp.width}`;
+      expect(m.dialog.top, `D2 top ${at}`).toBeGreaterThanOrEqual(0);
+      expect(m.dialog.bottom, `D2 bottom ${at}`).toBeLessThanOrEqual(m.innerHeight);
+      expect(m.dialog.left, `D2 left ${at}`).toBeGreaterThanOrEqual(0);
+      expect(m.dialog.right, `D2 right ${at}`).toBeLessThanOrEqual(m.innerWidth);
+      expect(Math.abs(m.dialog.left + m.dialog.right - m.innerWidth), `D2 centred across ${at}`).toBeLessThanOrEqual(2);
+      expect(Math.abs(m.dialog.top + m.dialog.bottom - m.innerHeight), `D2 centred down ${at}`).toBeLessThanOrEqual(2);
+      expect(m.overflowX, `D2 overflow ${at}`).toBeLessThanOrEqual(1);
+      expect(m.scrollTop, `D4 step starts at its top ${at}`).toBe(0);
+      expect(m.close.height, `D6 close target ${at}`).toBeGreaterThanOrEqual(vp.width < 1024 ? 44 : 32);
+      return m;
+    };
+
     await page.goto('/upstreams', { waitUntil: 'domcontentloaded' });
-    const newBtn = page.getByRole('button', { name: 'Add upstream' }).first();
-    await expect(newBtn).toBeVisible({ timeout: 15_000 });
-    await newBtn.click();
+    await page.getByRole('button', { name: 'Add upstream' }).first().click({ timeout: 15_000 });
+    const wizard = page.getByRole('dialog', { name: 'Add upstream' });
+    await expect(wizard).toBeVisible();
+    await expectContained('provider');
+    await wizard.getByRole('button', { name: /^Anthropic/ }).click();
+    await expect(wizard.getByRole('heading', { name: 'Sign in to Anthropic' })).toBeVisible();
+    await expectContained('method');
+    await wizard.getByRole('button', { name: /^API key/ }).click();
+    await expect(wizard.getByRole('heading', { name: 'Sign in to Anthropic' })).toBeHidden();
 
-    const measureWizard = async () => {
-      const popup = page.locator('[role="dialog"]').last();
-      await expect(popup).toBeVisible();
-      return page.evaluate(async () => {
-        const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
-        const dlg = dialogs[dialogs.length - 1] as HTMLElement;
-        for (const anim of dlg.getAnimations()) anim.finish();
-        const header = dlg.querySelector('[data-slot="dialog-header"]') as HTMLElement;
-        const footer = dlg.querySelector('[data-slot="dialog-footer"]') as HTMLElement;
-        const stepBody = dlg.querySelector('[data-slot="wizard-step-body"]') as HTMLElement;
-        const rail = dlg.querySelector('[data-slot="wizard-rail"]') as HTMLElement | null;
-        const closeBtn = dlg.querySelector('[aria-label="Close dialog"]') as HTMLElement;
-        const buttons = Array.from(footer.querySelectorAll('button')) as HTMLElement[];
-        const primaryBtn = buttons[buttons.length - 1];
-        const r = (el: HTMLElement | null) => {
-          if (!el) return null;
-          const b = el.getBoundingClientRect();
-          return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom };
-        };
-        return {
-          innerWidth: window.innerWidth,
-          innerHeight: window.innerHeight,
-          overflowX: dlg.scrollWidth - dlg.clientWidth,
-          scrollTop: stepBody.scrollTop,
-          scrollHeight: stepBody.scrollHeight,
-          clientHeight: stepBody.clientHeight,
-          popup: r(dlg),
-          header: r(header),
-          footer: r(footer),
-          closeBtn: r(closeBtn),
-          primaryBtn: r(primaryBtn),
-          rail: rail ? r(rail) : null,
-        };
-      });
-    };
+    // A short window leaves the step more than it can show.
+    await page.setViewportSize({ width: vp.width, height: 420 });
+    const step = await expectContained('credential');
+    expect(step.scrollRoom, 'D3 the step is taller than the window').toBeGreaterThan(0);
+    await wizard.locator('[data-slot="dialog-body"]').evaluate((el) => el.scrollTo(0, el.scrollHeight));
+    const scrolled = await measureDialog(page);
+    expect(scrolled.scrollTop, 'D3 body scrolls').toBeGreaterThan(0);
+    expect(scrolled.header, 'D3 header pinned').toEqual(step.header);
+    expect(scrolled.footer, 'D3 footer pinned').toEqual(step.footer);
+    await wizard.getByRole('button', { name: 'Back' }).click();
+    await expect(wizard.getByRole('heading', { name: 'Sign in to Anthropic' })).toBeVisible();
+    await expectContained('back to method');
 
-    const assertWithin1px = (a: number, b: number, label: string) => {
-      expect(Math.abs(a - b), `${label} (${a} vs ${b})`).toBeLessThanOrEqual(1);
-    };
-
-    const assertContained = (m: Awaited<ReturnType<typeof measureWizard>>, stepLabel: string) => {
-      expect(m.popup, `${stepLabel} popup`).not.toBeNull();
-      const p = m.popup!;
-      expect(p.y, `D2 top>=0 ${stepLabel}`).toBeGreaterThanOrEqual(-1);
-      expect(p.bottom, `D2 bottom<=vh ${stepLabel}`).toBeLessThanOrEqual(m.innerHeight + 1);
-      expect(p.x, `D2 left>=0 ${stepLabel}`).toBeGreaterThanOrEqual(-1);
-      expect(p.right, `D2 right<=vw ${stepLabel}`).toBeLessThanOrEqual(m.innerWidth + 1);
-      expect(
-        Math.abs(p.x + p.width / 2 - m.innerWidth / 2),
-        `D2 horizontally centered ${stepLabel}`,
-      ).toBeLessThanOrEqual(2);
-      expect(
-        Math.abs(p.y + p.height / 2 - m.innerHeight / 2),
-        `D2 vertically centered ${stepLabel}`,
-      ).toBeLessThanOrEqual(2);
-      expect(m.overflowX, `D2 overflowX ${stepLabel}`).toBeLessThanOrEqual(1);
-    };
-
-    // Step 0: Provider
-    const step0 = await measureWizard();
-    assertContained(step0, 'provider');
-
-    // Single-click Anthropic -> Step 1: Kind
-    const dlg = page.locator('[role="dialog"]').last();
-    await dlg.getByRole('button', { name: /Anthropic/i }).click();
-    await expect(dlg.getByRole('heading', { name: 'How to connect' })).toBeVisible();
-    const step1 = await measureWizard();
-    assertContained(step1, 'kind');
-    expect(step1.scrollTop, 'D4 step scrollTop reset on kind').toBe(0);
-
-    // Single-click Workload identity (WIF) -> Step 2: AI-first WIF view, then Manual setup guide
-    await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
-    await expect(dlg.getByRole('heading', { name: 'Connect Anthropic WIF' })).toBeVisible();
-    const wifAi = await measureWizard();
-    assertContained(wifAi, 'wif-ai');
-    expect(wifAi.scrollTop, 'D4 step scrollTop reset on wif-ai').toBe(0);
-
-    await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
-    await expect(dlg.getByRole('heading', { name: 'Connect Anthropic WIF' })).toBeVisible();
-    await expect(dlg.getByText('Step 1 · Issuer (Custom OIDC · Inline keys)')).toBeVisible();
-    const step2 = await measureWizard();
-    assertContained(step2, 'wif');
-    expect(step2.scrollTop, 'D4 step scrollTop reset on wif').toBe(0);
-
-    for (const [name, s] of [
-      ['kind', step1],
-      ['wif-ai', wifAi],
-      ['wif', step2],
-    ] as const) {
-      assertWithin1px(s.popup!.x, step0.popup!.x, `D4 popup.x (${name})`);
-      assertWithin1px(s.popup!.y, step0.popup!.y, `D4 popup.y (${name})`);
-      assertWithin1px(s.popup!.width, step0.popup!.width, `D4 popup.width (${name})`);
-      assertWithin1px(s.popup!.height, step0.popup!.height, `D4 popup.height (${name})`);
-      assertWithin1px(s.header!.bottom, step0.header!.bottom, `D4 header.bottom (${name})`);
-      assertWithin1px(s.closeBtn!.x, step0.closeBtn!.x, `D4 close.x (${name})`);
-      assertWithin1px(s.closeBtn!.y, step0.closeBtn!.y, `D4 close.y (${name})`);
-      assertWithin1px(s.footer!.y, step0.footer!.y, `D4 footer.y (${name})`);
-      assertWithin1px(s.footer!.bottom, step0.footer!.bottom, `D4 footer.bottom (${name})`);
-      assertWithin1px(s.primaryBtn!.bottom, step0.primaryBtn!.bottom, `D4 primary.bottom (${name})`);
-    }
-
-    // D3: scrolling tall WIF step body keeps header, footer, and desktop StepRail pinned
-    await page.evaluate(() => {
-      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
-      const current = dialogs[dialogs.length - 1] as HTMLElement;
-      const body = current.querySelector('[data-slot="wizard-step-body"]') as HTMLElement;
-      body.scrollTop = 240;
-    });
-    const afterScroll = await measureWizard();
-    assertWithin1px(afterScroll.header!.y, step2.header!.y, 'D3 header pinned on body scroll');
-    assertWithin1px(afterScroll.footer!.y, step2.footer!.y, 'D3 footer pinned on body scroll');
-    if (vp.width >= 768) {
-      assertWithin1px(afterScroll.rail!.y, step2.rail!.y, 'D3 wizard rail pinned on body scroll');
-    }
-
-    // Back from WIF resets scrollTop to 0 and keeps coordinates pinned
-    await dlg.getByRole('button', { name: 'Back' }).click();
-    await expect(dlg.getByRole('heading', { name: 'How to connect' })).toBeVisible();
-    const backToKind = await measureWizard();
-    expect(backToKind.scrollTop, 'D4 scrollTop reset after Back').toBe(0);
-    assertWithin1px(backToKind.footer!.bottom, step0.footer!.bottom, 'D4 footer pinned after Back');
-
-    // Also verify D2 on auto modal with expandable accordion (/principals New principal)
+    await page.setViewportSize({ width: vp.width, height: vp.height });
     await page.goto('/principals', { waitUntil: 'domcontentloaded' });
-    const newPrincipalBtn = page.locator('#btn-new-principal');
-    await expect(newPrincipalBtn).toBeVisible({ timeout: 15_000 });
-    await newPrincipalBtn.click();
-    const pDlg = page.locator('[role="dialog"]').last();
-    await expect(pDlg).toBeVisible();
-    await pDlg.evaluate((el) => {
-      for (const anim of el.getAnimations()) anim.finish();
-    });
-    const limitsToggle = pDlg.getByText(/Default limits/i);
-    if (await limitsToggle.isVisible()) {
-      await limitsToggle.click();
-    }
-    const pBox = await pDlg.boundingBox();
-    expect(pBox).not.toBeNull();
-    expect(pBox!.y, 'D2 auto modal top>=0 after expand').toBeGreaterThanOrEqual(-1);
-    expect(pBox!.y + pBox!.height, 'D2 auto modal bottom<=vh after expand').toBeLessThanOrEqual(
-      vp.height + 1,
-    );
-    expect(
-      Math.abs(pBox!.y + pBox!.height / 2 - vp.height / 2),
-      'D2 auto modal vertically centered after expand',
-    ).toBeLessThanOrEqual(2);
+    await page.locator('#btn-new-principal').click({ timeout: 15_000 });
+    await expect(page.getByRole('dialog', { name: 'Add principal' })).toBeVisible();
+    await expectContained('add principal');
   });
 }
 
@@ -1138,46 +1182,45 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
   await page.setViewportSize({ width: 1440, height: 900 });
   await installMockAdminApi(page);
 
-  await page.goto('/settings', { waitUntil: 'domcontentloaded' });
-  await expect(page.getByText('Workload identities')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText('aws-sts')).toBeVisible();
-  await expect(page.getByText('gemini, vertex', { exact: true })).toBeVisible();
+  await page.goto('/settings#workload-identities', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByRole('heading', { name: 'Workload identities' })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('aws-sts', { exact: true })).toBeVisible();
+  await expect(page.getByText(/^Works with Gemini, Vertex/)).toBeVisible();
 
   // Single compatible provider (aws-sts -> gemini) launches directly into the Google WIF wizard.
   await page.getByTestId('wif-add-upstream-aws-sts').click();
   await expect(page).toHaveURL(/\/upstreams/);
-  const googleDlg = page.locator('[role="dialog"]').last();
-  await expect(
-    googleDlg.getByRole('heading', { name: 'Connect Vertex AI WIF' }),
-  ).toBeVisible();
+  const wifDialog = page.getByRole('dialog', { name: 'Add upstream with workload identity' });
+  await expect(wifDialog.getByRole('heading', { name: 'Set up workload identity for Vertex AI' })).toBeVisible();
+  await expect(wifDialog.getByRole('combobox', { name: 'Workload identity' })).toContainText('aws-sts');
   const sdk = uiSdkFor(page);
-  const openWifWizard = { component: 'dialog', label: 'New WIF upstream', state: { open: true } };
-  const openWizard = { component: 'dialog', label: 'New upstream', state: { open: true } };
-  await expect.poll(() => sdk.read(openWifWizard)).toHaveLength(1);
-  await googleDlg.getByRole('button', { name: 'Cancel' }).click();
-  await expect.poll(() => sdk.read(openWifWizard)).toHaveLength(0);
+  const openDialogs = { component: 'dialog', state: { open: true } };
+  await expect.poll(() => sdk.read(openDialogs)).toHaveLength(1);
+  await wifDialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(wifDialog).toBeHidden();
+  await expect.poll(() => sdk.read(openDialogs)).toHaveLength(0);
 
-  // Anthropic WIF single-screen Manual flow with private K8s inline JWKS + Quick-Paste + verify-on-submit.
+  // Anthropic by hand with a private K8s issuer: inline JWKS, quick paste, verify on submit.
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
-  const dlg = page.locator('[role="dialog"]').last();
-  await dlg.getByRole('button', { name: /Anthropic/i }).click();
-  await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
-  await expect(
-    dlg.getByRole('heading', { name: 'Connect Anthropic WIF' }),
-  ).toBeVisible();
-  await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
+  const dlg = page.getByRole('dialog', { name: 'Add upstream' });
+  await dlg.getByRole('button', { name: /^Anthropic/ }).click();
+  await dlg.getByRole('button', { name: /^Workload identity/ }).click();
+  await dlg.getByRole('radio', { name: 'By hand' }).click();
   await expect(dlg.getByText('kubectl get --raw /openid/v1/jwks')).toBeVisible();
-  await expect(dlg.getByTestId('wif-wizard-next')).toHaveCount(0);
 
-  // Quick-Paste fills all 4 Anthropic IDs at once; submit verifies and creates in one RPC.
-  await dlg.getByLabel('Paste Claude Console Step 4 snippet').fill(
+  // One paste fills all Anthropic IDs; submitting verifies and creates in one request.
+  await dlg.getByLabel(/^Paste/).fill(
     'curl -d \'{"federation_rule_id":"fdrl_01E2E","organization_id":"123e4567-e89b-12d3-a456-426614174000","service_account_id":"svac_01E2E"}\'',
   );
-  await expect(dlg.getByTestId('anthropic-snippet-status')).toContainText('Auto-filled');
-  await expect(dlg.getByTestId('wif-verify-btn')).toHaveCount(0);
   await expect(dlg.getByTestId('wif-connect-submit')).toBeEnabled();
-  await expect.poll(() => sdk.read(openWizard)).toHaveLength(1);
+  const created = page.waitForRequest(
+    (request) => request.method() === 'POST' && new URL(request.url()).pathname === '/admin/v1/upstreams',
+  );
   await dlg.getByTestId('wif-connect-submit').click();
+  const body = JSON.stringify((await created).postDataJSON());
+  for (const id of ['fdrl_01E2E', '123e4567-e89b-12d3-a456-426614174000', 'svac_01E2E']) {
+    expect(body, 'pasted ID is sent').toContain(id);
+  }
   await expect(dlg).toBeHidden();
-  await expect.poll(() => sdk.read(openWizard)).toHaveLength(0);
+  await expect.poll(() => sdk.read(openDialogs)).toHaveLength(0);
 });

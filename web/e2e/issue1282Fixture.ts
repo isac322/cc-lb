@@ -143,7 +143,7 @@ export async function installFixtures(
     if (pathname === '/admin/v1/plugins/default-chains') {
       return json({ entries: [] });
     }
-    if (pathname === '/admin/v1/plugins/registry/plugin-1/references') {
+    if (/^\/admin\/v1\/plugins\/registry\/[^/]+\/references$/.test(pathname)) {
       return state.referencesFail
         ? json({ error: { code: 'unavailable', message: 'Service unavailable' } }, 503)
         : json({
@@ -194,6 +194,30 @@ export async function installFixtures(
     }
     if (/^\/admin\/v1\/principals\/[^/]+\/cache-keepalive(?:\/summary)?$/.test(pathname)) {
       return json({ summary, groups: null, rows: [], next_cursor: null });
+    }
+    if (pathname === '/admin/v1/events/histogram') {
+      return json({ buckets: [], bucket_secs: 60 });
+    }
+    if (pathname === '/admin/v1/config/editor') {
+      return json({
+        schema: { type: 'object', properties: {} },
+        default_config: {},
+        file_config: {},
+        effective_config: {},
+        draft: null,
+        revision: 1,
+        last_validated_revision: null,
+        last_validation: null,
+        saved_at_unix_secs: null,
+        file: {
+          mode: 'read_only',
+          path: '/etc/cc-lb/config.toml',
+          writable: false,
+          fingerprint: null,
+          reason: null,
+        },
+        overrides: [],
+      });
     }
     return json({});
   });

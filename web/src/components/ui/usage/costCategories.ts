@@ -14,7 +14,7 @@ import { USAGE_CATEGORIES, type UsageCategoryKey } from './sliceColors';
  */
 export const UNATTRIBUTED_CATEGORY = {
   key: 'unattributed',
-  label: 'Unsplit / total-only',
+  label: 'Not split',
   color: 'var(--color-neutral)',
 } as const;
 

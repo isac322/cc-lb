@@ -1,128 +1,166 @@
-import { Star } from 'lucide-react';
-import { useId } from 'react';
+import { useState } from 'react';
+import { toast } from 'sonner';
+import type { AdminSession } from '../../lib/authSession';
 import {
+  type ActorAssignment,
   ADMIN,
   mayApply,
   type RbacRole,
-  type RbacUpdate,
   type ReviewedProposal,
+  updateRbac,
 } from '../../lib/rbac';
-import { Button, Notice } from '../ui/primitives';
+import { ImpactDialog } from '../kit/ImpactDialog';
+import { useOverlayHistory } from '../kit/useOverlayHistory';
+import { Button, Modal, Notice } from '../ui/primitives';
+import {
+  accessErrorMessage,
+  useAccessWrite,
+  useAccessWriting,
+} from './accessWrites';
+import { PermissionChange } from './PermissionList';
+import { headcount, heldRoleIds } from './people';
 
+/** A new release wants to change a built-in role: one line and a review. */
 export function AccessRelease({
   role,
   review,
+  actors,
   starred,
-  can,
-  pending,
-  onApply,
+  session,
 }: {
   role: RbacRole;
   review: ReviewedProposal;
+  actors: readonly ActorAssignment[] | undefined;
   starred: ReadonlySet<string>;
-  can: (permission: string) => boolean;
-  pending: boolean;
-  onApply: (change: RbacUpdate) => void;
+  session: AdminSession;
 }) {
-  const prerequisiteId = useId();
+  const [open, setOpen] = useState(false);
+  const write = useAccessWrite(session.refreshSession);
+  const writing = useAccessWriting();
   const proposal = review.proposal;
+  const allowed = mayApply(role, review, session.can);
+  const appliable = allowed && !proposal?.requires_clear_default;
+  const close = () => {
+    write.reset();
+    setOpen(false);
+  };
+  // The question of an update that can be applied brings its own entry.
+  useOverlayHistory(open && proposal !== null && !appliable, close);
   if (!proposal) return null;
-  const isAdmin = role.id === ADMIN;
-  const name = isAdmin ? 'Admin' : 'Viewer';
-  return (
-    <Notice
-      tone="warning"
-      className="[&>div:first-child>div]:min-w-0 [&>div:first-child>div]:flex-1"
-      title={`${name} update · ${proposal.release}`}
-      action={
-        mayApply(role, review, can) ? (
-          <Button
-            size="sm"
-            aria-label={`Apply ${name} update`}
-            aria-describedby={
-              proposal.requires_clear_default ? prerequisiteId : undefined
-            }
-            disabled={pending || proposal.requires_clear_default}
-            onClick={() =>
-              onApply({
-                kind: 'apply',
-                roleId: review.role_id,
-                etag: review.etag,
-                epoch: proposal.epoch,
-                release: proposal.release,
-              })
-            }
-          >
-            Apply
-          </Button>
-        ) : null
-      }
-    >
-      <p>Applies to everyone with this role.</p>
-      {isAdmin && proposal.additions.length ? (
-        <p>
-          In enforce mode, the adopted Admin role may lack a new action until
-          you apply the update.
-        </p>
-      ) : null}
-      <div className="my-2 grid gap-x-6 gap-y-2 sm:grid-cols-2">
-        <PermissionDelta
-          label="Adds"
-          permissions={proposal.additions}
-          starred={starred}
-        />
-        <PermissionDelta
-          label="Removes"
-          permissions={proposal.removals}
-          starred={starred}
-        />
-      </div>
-      {proposal.release_notes ? (
-        <p className="whitespace-pre-wrap wrap-anywhere">
-          {proposal.release_notes}
-        </p>
-      ) : null}
-      {proposal.requires_clear_default ? (
-        <p id={prerequisiteId} className="font-medium text-warn-text">
-          Set Default role to None before applying this update.
-        </p>
-      ) : null}
-    </Notice>
-  );
-}
 
-function PermissionDelta({
-  label,
-  permissions,
-  starred,
-}: {
-  label: string;
-  permissions: readonly string[];
-  starred: ReadonlySet<string>;
-}) {
-  return (
-    <div className="min-w-0">
-      <p className="text-label text-text">{label}</p>
-      {permissions.length ? (
-        <ul className="space-y-0.5">
-          {permissions.map((name) => (
-            <li key={name} className="flex items-center gap-1.5">
-              <code className="font-mono text-data wrap-anywhere">{name}</code>
-              {starred.has(name) ? (
-                <>
-                  <Star
-                    className="size-3 shrink-0 fill-current text-warn-text"
-                    aria-hidden="true"
-                  />
-                  <span className="sr-only">Higher-risk permission</span>
-                </>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="text-caption text-text-faint">None</p>
-      )}
+  const { release, additions, removals } = proposal;
+  const name = role.id === ADMIN ? 'Admin' : 'Viewer';
+  const holders = actors?.filter((record) =>
+    heldRoleIds(record).includes(role.id),
+  );
+  const title = `Update the ${name} role to ${release}?`;
+  const unused =
+    holders?.length === 0 ? 'Nobody has this role now.' : undefined;
+  const missesOut =
+    role.id === ADMIN && additions.length > 0 && session.mode === 'enforce'
+      ? 'Until you apply it, people with the Admin role cannot use what this release added.'
+      : null;
+  const details = (
+    <div className="flex flex-col gap-5">
+      {additions.length > 0 ? (
+        <PermissionChange
+          title="Adds"
+          permissions={additions}
+          starred={starred}
+          code
+        />
+      ) : null}
+      {removals.length > 0 ? (
+        <PermissionChange
+          title="Removes"
+          permissions={removals}
+          starred={starred}
+          code
+        />
+      ) : null}
+      {proposal.release_notes ? (
+        <section>
+          <h3 className="text-label text-text">Release notes</h3>
+          <p className="mt-1.5 text-body text-text-muted whitespace-pre-wrap wrap-anywhere">
+            {proposal.release_notes}
+          </p>
+        </section>
+      ) : null}
     </div>
+  );
+
+  return (
+    <>
+      <Notice
+        title={`Update to ${release} is waiting`}
+        action={
+          <Button
+            aria-label={`Review update of the ${name} role`}
+            onClick={() => setOpen(true)}
+          >
+            Review update
+          </Button>
+        }
+      >
+        {additions.length + removals.length === 0
+          ? 'It changes no permissions.'
+          : missesOut}
+      </Notice>
+      {appliable ? (
+        <ImpactDialog
+          open={open}
+          title={title}
+          stops={unused ? [unused] : []}
+          lost={[`cc-lb cannot go back to the current ${name} permissions.`]}
+          confirmLabel={
+            holders && holders.length > 0
+              ? `Apply to ${headcount(holders)}`
+              : `Update the ${name} role`
+          }
+          pending={write.isPending}
+          error={write.error ? accessErrorMessage(write.error) : undefined}
+          onCancel={close}
+          onConfirm={() => {
+            if (writing) return;
+            write.mutate({
+              run: async () => {
+                await updateRbac({
+                  kind: 'apply',
+                  roleId: review.role_id,
+                  etag: review.etag,
+                  epoch: proposal.epoch,
+                  release,
+                });
+              },
+              done: () => {
+                toast.success(`The ${name} role is updated to ${release}`);
+                setOpen(false);
+              },
+            });
+          }}
+        >
+          {details}
+        </ImpactDialog>
+      ) : (
+        <Modal
+          open={open}
+          onOpenChange={(next) => {
+            if (!next) close();
+          }}
+          title={`${name} role update ${release}`}
+          description={unused}
+          footer={<Button onClick={close}>Close</Button>}
+        >
+          <div className="flex flex-col gap-5">
+            <Notice tone="warning">
+              {allowed
+                ? 'Set the role for new people to No role before you apply this update.'
+                : 'To apply it you need permission to change roles, and every permission it adds.'}
+            </Notice>
+            {details}
+          </div>
+        </Modal>
+      )}
+    </>
   );
 }

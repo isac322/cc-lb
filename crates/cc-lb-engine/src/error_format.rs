@@ -38,15 +38,22 @@ pub(crate) fn provider_error_body(
     message: &str,
     limit_kind: Option<&str>,
 ) -> Bytes {
+    let request = cc_lb_provider_spi::ErrorFormatRequest {
+        status,
+        error_type,
+        message,
+        limit_kind,
+    };
+    if matches!(
+        capability,
+        ProviderCapability::MuseMessages | ProviderCapability::MuseCountTokens
+    ) {
+        return cc_lb_provider_muse::format_messages_error_body(request);
+    }
     cc_lb_providers::builtin_provider_registry()
         .for_wire_provider(capability.provider())
         .expect("wire provider registered")
-        .format_error_body(cc_lb_provider_spi::ErrorFormatRequest {
-            status,
-            error_type,
-            message,
-            limit_kind,
-        })
+        .format_error_body(request)
 }
 
 pub(crate) fn compat_reject_body(reject: &crate::openai_compat::CompatReject) -> Bytes {
@@ -102,8 +109,30 @@ pub fn provider_scope_error_response(
         cc_lb_domain::Provider::Openai => ProviderCapability::OpenaiResponses,
         cc_lb_domain::Provider::Gemini => ProviderCapability::GeminiGenerateContent,
         cc_lb_domain::Provider::Xai => ProviderCapability::XaiResponses,
+        cc_lb_domain::Provider::Muse => ProviderCapability::MuseResponses,
     };
     provider_error_response(capability, status, error_type, message, None)
+}
+
+/// Like [`provider_scope_error_response`], for a provider whose envelope also
+/// depends on the scope-relative path.
+pub fn provider_route_error_response(
+    provider: cc_lb_domain::Provider,
+    path: &str,
+    status: StatusCode,
+    error_type: &str,
+    message: &str,
+) -> Response<Body> {
+    if provider == cc_lb_domain::Provider::Muse && crate::muse::is_messages_path(path) {
+        return provider_error_response(
+            ProviderCapability::MuseMessages,
+            status,
+            error_type,
+            message,
+            None,
+        );
+    }
+    provider_scope_error_response(provider, status, error_type, message)
 }
 
 pub(crate) fn provider_error_response_with_retry_after(

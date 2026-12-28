@@ -107,8 +107,17 @@ pub fn managed_key_id() -> &'static str {
 }
 
 pub fn managed_authn(principal_id: &str) -> Arc<BuiltinAuthn> {
+    managed_authn_with_delay(principal_id, std::time::Duration::ZERO)
+}
+
+/// Authenticates only after `lookup_delay`.
+pub fn managed_authn_with_delay(
+    principal_id: &str,
+    lookup_delay: std::time::Duration,
+) -> Arc<BuiltinAuthn> {
     let storage: Arc<dyn ManagedKeyStore> = Arc::new(InMemoryManagedKeyStore {
         principal_id: principal_id.to_owned(),
+        lookup_delay,
     });
     Arc::new(BuiltinAuthn::new(
         Arc::new(KeyStore::new(storage)),
@@ -118,6 +127,7 @@ pub fn managed_authn(principal_id: &str) -> Arc<BuiltinAuthn> {
 
 struct InMemoryManagedKeyStore {
     principal_id: String,
+    lookup_delay: std::time::Duration,
 }
 
 #[async_trait]
@@ -146,6 +156,9 @@ impl ManagedKeyStore for InMemoryManagedKeyStore {
         &self,
         index_hash: &[u8; 32],
     ) -> StorageResult<Option<(String, String, StoredApiKeyRecord)>> {
+        if !self.lookup_delay.is_zero() {
+            tokio::time::sleep(self.lookup_delay).await;
+        }
         Ok(
             (index_hash == &MANAGED_KEY_FIXTURE.record.index_hash).then(|| {
                 (

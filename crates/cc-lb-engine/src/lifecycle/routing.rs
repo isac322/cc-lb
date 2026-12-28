@@ -1,5 +1,6 @@
 use super::types::duration_to_us;
 use super::*;
+use crate::upstream_health::{ModelCooldownKey, UpstreamAvailability};
 
 pub fn observe_rate_limits(
     headers: &HeaderMap,
@@ -124,11 +125,12 @@ pub(crate) fn resolved_candidate_urgency(
 
 pub(super) fn execute_filter_pipeline(
     filters: &[Arc<dyn FilterPlugin>],
+    now_unix_millis: u64,
     ctx: &RequestContext,
     principal: &Principal,
     candidates: Vec<UpstreamCandidate>,
 ) -> FilterPipelineResult {
-    let routing_context = ctx.routing_context();
+    let routing_context = ctx.routing_context(now_unix_millis);
     let mut current = candidates;
     let mut stages = Vec::with_capacity(filters.len());
     let mut internal_errors = Vec::new();
@@ -373,6 +375,9 @@ pub(super) fn upstream_for_record(record: &UpstreamRecord) -> Result<Upstream, S
         StorageUpstreamKind::XaiApiKey | StorageUpstreamKind::XaiOauth => {
             Ok(Upstream::XaiDirect { base_url })
         }
+        StorageUpstreamKind::MuseApiKey | StorageUpstreamKind::MuseOauth => {
+            Ok(Upstream::MuseDirect { base_url })
+        }
         StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential => {
             let Some(config) = record.vertex.as_ref() else {
                 return Err("Vertex upstream is missing its configuration".to_owned());
@@ -417,6 +422,8 @@ pub(crate) fn upstream_kind_for_candidate(kind: StorageUpstreamKind) -> Candidat
         StorageUpstreamKind::VertexCredential => CandidateUpstreamKind::VertexCredential,
         StorageUpstreamKind::XaiApiKey => CandidateUpstreamKind::XaiApiKey,
         StorageUpstreamKind::XaiOauth => CandidateUpstreamKind::XaiOauth,
+        StorageUpstreamKind::MuseApiKey => CandidateUpstreamKind::MuseApiKey,
+        StorageUpstreamKind::MuseOauth => CandidateUpstreamKind::MuseOauth,
     }
 }
 
@@ -524,6 +531,22 @@ impl<'v> RoutedUpstream<'v> {
         }
     }
 
+    /// Retargets the same upstream to another location. Cache predictions
+    /// described the previous location.
+    pub(super) fn move_to_location(
+        &mut self,
+        record: &'v UpstreamRecord,
+        route: RouteDecision,
+        raw_passthrough_base_url: Option<Url>,
+    ) {
+        self.record = record;
+        self.route = route;
+        self.raw_passthrough_base_url = raw_passthrough_base_url;
+        self.selected_cache_score = None;
+        self.gemini_prediction = None;
+        self.selected_cache_match = None;
+    }
+
     pub(super) fn with_cache_bundle(mut self, cache_bundle: PromptCacheBundle) -> Self {
         self.cache_bundle = cache_bundle;
         self
@@ -537,7 +560,9 @@ pub(super) fn route_for_record(
     let raw_passthrough_base_url = record.base_url.clone().or_else(|| {
         matches!(
             record.kind,
-            StorageUpstreamKind::GeminiOauth | StorageUpstreamKind::XaiOauth
+            StorageUpstreamKind::GeminiOauth
+                | StorageUpstreamKind::XaiOauth
+                | StorageUpstreamKind::MuseOauth
         )
         .then(|| default_base_url(record.kind))
     });
@@ -818,12 +843,105 @@ pub(super) fn vertex_scope(record: &UpstreamRecord) -> Option<(String, String)> 
         cc_lb_domain::VertexTarget::Express => None,
     }
 }
+/// The quota a Gemini 429 speaks for: one kind of operation on one model and service tier,
+/// on one upstream or on every credential of the same Vertex project and location.
+pub(super) fn gemini_cooldown_key(
+    record: &UpstreamRecord,
+    request_kind: RequestKind,
+    ctx: &RequestContext,
+) -> Option<ModelCooldownKey> {
+    if record.kind.provider() != Provider::Gemini || ctx.canonical_model_id.is_empty() {
+        return None;
+    }
+    let tier = ctx.requested_service_tier.as_deref().unwrap_or_default();
+    let tier = ["priority", "flex"]
+        .into_iter()
+        .find(|known| {
+            record.kind != StorageUpstreamKind::GeminiOauth
+                && tier.trim().eq_ignore_ascii_case(known)
+        })
+        .unwrap_or("standard");
+    // Token counting and cache creation have request limits of their own.
+    let operation = match request_kind {
+        RequestKind::GeminiCountTokens => "count",
+        RequestKind::GeminiCachedContentsCreate => "cache",
+        _ => "generate",
+    };
+    let vertex = matches!(
+        record.kind,
+        StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
+    )
+    .then(|| vertex_scope(record))
+    .flatten()
+    // A custom endpoint is not Google's quota, whatever project it is labelled with.
+    .filter(|_| record.base_url.is_none());
+    let mut digest = Sha256::new();
+    digest.update(b"gemini-cooldown-v1\0");
+    let mut field = |value: &[u8]| {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value);
+    };
+    field(ctx.canonical_model_id.as_bytes());
+    field(tier.as_bytes());
+    field(operation.as_bytes());
+    match &vertex {
+        Some((project, location)) => {
+            field(project.as_bytes());
+            field(location.as_bytes());
+        }
+        None => field(record.id.as_bytes()),
+    }
+    let digest: [u8; 32] = digest.finalize().into();
+    let mut key = [0; 16];
+    key.copy_from_slice(&digest[..16]);
+    Some(ModelCooldownKey(Uuid::from_bytes(key)))
+}
+
+/// Milliseconds left on the requested model's cooldown for each cooling candidate,
+/// at the Vertex location that would serve it.
+/// Empty for other providers and whenever no model is cooling down.
+pub(super) fn gemini_cooldowns<'v>(
+    availability: &UpstreamAvailability,
+    view: &'v DynamicView,
+    locations: &mut vertex_location::VertexLocations<'v>,
+    now_unix_secs: u64,
+    request_kind: RequestKind,
+    ctx: &RequestContext,
+    candidates: &[UpstreamCandidate],
+) -> HashMap<Uuid, u64> {
+    if request_kind.provider() != Provider::Gemini || !availability.has_model_cooldowns() {
+        return HashMap::new();
+    }
+    view.upstreams_snapshot()
+        .iter()
+        .filter(|record| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.upstream_id == record.id)
+        })
+        .filter_map(|record| {
+            let record = locations.effective(record, now_unix_secs).unwrap_or(record);
+            let left = |kind| {
+                gemini_cooldown_key(record, kind, ctx)
+                    .map_or(0, |key| availability.model_cooldown_remaining_ms(key))
+            };
+            let mut remaining = left(request_kind);
+            // A cache pins later generation to its upstream.
+            if request_kind == RequestKind::GeminiCachedContentsCreate {
+                remaining = remaining.max(left(RequestKind::GeminiGenerateContent));
+            }
+            (remaining > 0).then_some((record.id, remaining))
+        })
+        .collect()
+}
+
 /// Re-routes a request after a failover-eligible failure. Re-runs the
 /// principal's filter pipeline over fresh candidates minus every upstream
 /// already tried, so one routing convention covers the first pick and each
 /// fallback.
 pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) eligibility: model_support::Eligibility,
+    pub(super) locations: vertex_location::VertexLocations<'v>,
     pub(super) view: &'v DynamicView,
     pub(super) cached: &'a PrincipalSpecCached,
     pub(super) router_pipeline: &'a RouterPipelineCache,
@@ -831,6 +949,8 @@ pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) warm_entries: &'a HashMap<Uuid, Vec<WarmCacheEntry>>,
     pub(super) cache_bundles: &'a PromptCacheBundles,
     pub(super) gemini_prefixes: &'a [provider_cache::GeminiPrefix],
+    /// Scores from the first pick. Gemini generation looks its own up again.
+    pub(super) native_cache_scores: &'a HashMap<Uuid, CacheScore>,
     pub(super) has_session_key: bool,
     pub(super) request_kind: RequestKind,
     pub(super) feature_pinned_api_key: bool,
@@ -844,8 +964,6 @@ pub(super) struct FailoverRouter<'v, 'a> {
     /// encrypted-reasoning owner failover is enabled).
     pub(super) enabled: bool,
     pub(super) excluded: Vec<Uuid>,
-    /// Vertex scope keys excluded after Vertex rate-limit observations.
-    pub(super) vertex_rate_limited_scopes: HashSet<(String, String)>,
     pub(super) upstream_attempts: u8,
 }
 
@@ -871,10 +989,20 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             self.excluded.push(failed_id);
         }
         let route_start = Instant::now();
+        if matches!(reason, FailoverReason::RateLimited)
+            && matches!(
+                failed.record.kind,
+                StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
+            )
+        {
+            self.locations.cool_down(failed.record);
+        }
         // A slow failed attempt can outlive a placement or receive a peer miss.
         // Refresh the bounded local index before rebuilding the filter inputs.
+        let now_unix_secs = unix_secs(lifecycle.clock.now());
         let gemini_matches = gemini_cache::lookup(
             self.view,
+            &mut self.locations,
             &self.principal.id,
             &ctx.canonical_model_id,
             self.gemini_prefixes,
@@ -889,7 +1017,11 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 &ctx.cache_breakpoints,
                 self.warm_entries,
                 Some(self.cache_bundles),
-                &gemini_matches.scores,
+                if self.request_kind == RequestKind::GeminiGenerateContent {
+                    &gemini_matches.scores
+                } else {
+                    self.native_cache_scores
+                },
                 &*lifecycle.clock,
             );
         candidates.retain(|candidate| {
@@ -901,32 +1033,24 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             candidates
                 .retain(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth);
         }
-        if matches!(reason, FailoverReason::RateLimited)
-            && matches!(
-                failed.record.kind,
-                StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
-            )
-            && let Some(scope) = vertex_scope(failed.record)
-        {
-            self.vertex_rate_limited_scopes.insert(scope);
-        }
-        if !self.vertex_rate_limited_scopes.is_empty() {
-            candidates.retain(|candidate| {
-                self.view
-                    .upstreams_snapshot()
-                    .iter()
-                    .find(|record| record.id == candidate.upstream_id)
-                    .and_then(vertex_scope)
-                    .is_none_or(|candidate_scope| {
-                        !self.vertex_rate_limited_scopes.contains(&candidate_scope)
-                    })
-            });
-        }
+        candidates.retain(|candidate| {
+            self.view
+                .upstream_by_id(candidate.upstream_id)
+                .is_none_or(|record| self.locations.effective(record, now_unix_secs).is_some())
+        });
         if let Some(team) = self.grok_replay_team {
             candidates.retain(|candidate| {
                 self.view.xai_replay_teams.get(&candidate.upstream_id) == Some(&team)
                     && crate::xai::request::is_grok_subscription(candidate)
             });
+        }
+        if self.request_kind.provider() == cc_lb_domain::Provider::Muse {
+            crate::muse::retain_client_eligible(&mut candidates, &ctx.downstream_headers);
+            crate::muse::retain_quota_available(
+                &mut candidates,
+                &ctx.canonical_model_id,
+                unix_now_ms(&*lifecycle.clock),
+            );
         }
         if self.xai_require_api_host {
             candidates.retain(crate::xai::request::xai_candidate_api_host_eligible);
@@ -941,14 +1065,29 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             candidates
                 .retain(|candidate| candidate.kind != cc_lb_domain::UpstreamKind::OpenaiOauth);
         }
-        if !lifecycle.availability.is_fast_all_healthy() {
-            let partitioned = lifecycle
-                .availability
-                .partition_candidates_with_probe_policy(
-                    candidates,
-                    |candidate| candidate.upstream_id,
-                    self.counts_for_health_recovery,
-                );
+        let model_cooldowns = gemini_cooldowns(
+            &lifecycle.availability,
+            self.view,
+            &mut self.locations,
+            now_unix_secs,
+            self.request_kind,
+            ctx,
+            &candidates,
+        );
+        if !candidates.is_empty()
+            && (!lifecycle.availability.is_fast_all_healthy() || !model_cooldowns.is_empty())
+        {
+            let partitioned = lifecycle.availability.partition_candidates_with_cooldowns(
+                candidates,
+                |candidate| candidate.upstream_id,
+                self.counts_for_health_recovery,
+                |candidate| {
+                    model_cooldowns
+                        .get(&candidate.upstream_id)
+                        .copied()
+                        .unwrap_or(0)
+                },
+            );
             if partitioned.panic_mode
                 && matches!(
                     reason,
@@ -982,11 +1121,13 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             .filters_for(self.request_kind.provider());
         let now_ms = unix_now_ms(&*lifecycle.clock);
         let fallback = self.eligibility.prefer(&mut candidates, |candidate| {
-            !lifecycle.is_upstream_degraded_or_rate_limited(
-                candidate.upstream_id,
-                now_ms / 1000,
-                now_ms,
-            ) && !subscription_hard_blocked(&ctx.canonical_model_id, candidate, now_ms)
+            !model_cooldowns.contains_key(&candidate.upstream_id)
+                && !lifecycle.is_upstream_degraded_or_rate_limited(
+                    candidate.upstream_id,
+                    now_ms / 1000,
+                    now_ms,
+                )
+                && !subscription_hard_blocked(&ctx.canonical_model_id, candidate, now_ms)
         });
         let mut soft_prefer_fallback = fallback.or(prefer_gemini_service_tier(
             self.request_kind,
@@ -1022,12 +1163,14 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 soft_prefer_fallback.get_or_insert(pre_narrow);
             }
         }
-        let mut pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, candidates);
+        let mut pipeline_result =
+            execute_filter_pipeline(filters, now_ms, ctx, self.principal, candidates);
         if pipeline_result.failure.is_none()
             && pipeline_result.candidates.is_empty()
             && let Some(full_pool) = soft_prefer_fallback
         {
-            pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, full_pool);
+            pipeline_result =
+                execute_filter_pipeline(filters, now_ms, ctx, self.principal, full_pool);
         }
         if let Some(o) = self.observer {
             for error in pipeline_result.internal_errors.drain(..) {
@@ -1035,11 +1178,13 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             }
         }
         let terminal_decision = lifecycle.select_http_terminal(
+            filters,
             self.router_pipeline.terminal.clone(),
             &mut pipeline_result.candidates,
             &gemini_matches,
             self.has_session_key,
             now_ms,
+            &model_cooldowns,
         );
         let selected = terminal_decision.upstream_id.and_then(|upstream_id| {
             pipeline_result
@@ -1067,6 +1212,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             .upstreams_snapshot()
             .iter()
             .find(|record| record.id == upstream_id)?;
+        let record = self.locations.effective(record, now_unix_secs)?;
         let (route, raw_passthrough_base_url) = match route_for_record(record, self.cached) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -1079,6 +1225,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             }
         };
         self.upstream_attempts += 1;
+        self.locations.begin(record);
         let mut routed = RoutedUpstream::new(
             record,
             route,
@@ -1128,10 +1275,7 @@ pub(super) fn announce_attempt(
         if let Some(o) = observer {
             o.reset_attempt_timings();
             if let Some(dispatch_started) = first_dispatch_started {
-                o.set_io_timings(cc_lb_lifecycle::RequestIoTimings {
-                    retry_overhead_ms: Some(dispatch_started.elapsed().as_secs_f64() * 1_000.0),
-                    ..Default::default()
-                });
+                o.begin_retry(dispatch_started);
             }
         }
     }

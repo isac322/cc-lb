@@ -118,5 +118,5 @@ Rules:
 - Read `web/PRODUCT.md` and the relevant sections of `web/DESIGN.md` before changing anything under `web/`, and update them in the same change whenever routes, navigation, tokens, or UI contracts change.
 - Keep UIs exception-first and quiet: omit redundant subtitles, default-state repetition (`Active`, `Any model`), and `rev N` tokens in lists; move explanations to `<HelpIcon>` / `<Hint>`; prefer inline edits over modals.
 - Recomposition follows subtraction: never leave orphan controls or blank voids after deleting headings or banners; check `1440px` and `390px`.
-- Enforce structural and token primitives: use `Section.titleAddon` / `DetailSection.headerAction` (never buttons inside headings), semantic theme tokens (no raw Tailwind palette colors or hex literals), `<Select>`, `ToggleSwitch`, `control-disabled`, `focus-visible:outline`, and `PageHeader` for `<h1>`.
+- Enforce structural and token primitives: use `Section.titleAddon` / `DetailSection.headerAction` (never buttons inside headings), semantic theme tokens (no raw Tailwind palette colors or hex literals), `<Select>`, `ToggleSwitch`, `control-disabled`, `focus-visible:outline`, and `PageHeading` for `<h1>`.
 - Verify every `web/` edit with `cd web && bun run --shell=bun check:ui && bun run --shell=bun lint && bun run --shell=bun typecheck`.

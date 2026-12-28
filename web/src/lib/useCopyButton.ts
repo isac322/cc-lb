@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { copyText } from './copyText';
 
 /**
  * Shared clipboard-copy hook for dashboard "Copy ..." buttons. Centralises:
- * - The `navigator.clipboard` availability guard (undefined in non-secure
- *   contexts such as `http://<lan-ip>` or sandboxed iframes — the cause of
- *   the previous silent failures).
- * - The promise/try-catch so a rejection surfaces as a sonner error toast
- *   instead of an unhandled rejection or a silently-aborted click handler.
+ * - The copy itself, which also works over plain http (`copyText`).
+ * - A sonner error toast when the browser refuses.
  * - The success toast and a `copied` flag that auto-resets after `resetMs`
  *   for buttons whose label flips to "Copied".
  *
@@ -28,9 +26,10 @@ export function useCopyButton(resetMs = 1500) {
 
   const copy = useCallback(
     async (value: string, noun?: string): Promise<boolean> => {
-      const ok = await writeToClipboard(value);
+      const ok = await copyText(value);
       if (ok) {
-        toast.success(noun ? `${noun} copied` : 'Copied');
+        // One message, however often the button is pressed.
+        toast.success(noun ? `${noun} copied` : 'Copied', { id: 'copied' });
         setCopied(true);
         if (timeoutRef.current) clearTimeout(timeoutRef.current);
         timeoutRef.current = setTimeout(() => setCopied(false), resetMs);
@@ -45,20 +44,4 @@ export function useCopyButton(resetMs = 1500) {
   );
 
   return { copied, copy };
-}
-
-/**
- * Low-level helper for the rare non-React caller. Returns `true` on success,
- * `false` on any failure (missing API, rejected promise). Never throws.
- */
-export async function writeToClipboard(value: string): Promise<boolean> {
-  if (typeof navigator === 'undefined' || !navigator.clipboard) {
-    return false;
-  }
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    return false;
-  }
 }

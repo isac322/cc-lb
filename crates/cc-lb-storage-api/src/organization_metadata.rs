@@ -28,6 +28,10 @@ pub struct OrganizationMetadataRecord {
 
 #[async_trait]
 pub trait OrganizationMetadataStore: Send + Sync {
+    /// Atomically store an observation. One without `raw_profile` did not read
+    /// the profile: over an existing row it sets only the overage grant,
+    /// `last_error` and the time. An observation older than the stored one
+    /// changes nothing.
     async fn put_organization_metadata(
         &self,
         record: &OrganizationMetadataRecord,

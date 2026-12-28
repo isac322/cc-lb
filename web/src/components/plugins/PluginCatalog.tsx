@@ -1,61 +1,197 @@
-import { Button as SdkButton } from '@ui-sdk/react/button';
-import { Copy, Trash2, Upload } from 'lucide-react';
+import { Copy, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
-import { useGcPlugins, usePluginRegistry } from '../../lib/queries';
+import {
+  type PluginEntry,
+  usePluginReferences,
+  usePluginRegistry,
+} from '../../lib/queries';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { OverflowMenu, type OverflowMenuItem } from '../kit/OverflowMenu';
+import { PAGE_TITLE_ID } from '../layout/pageTitle';
+import { LoadFailure } from '../ui/LoadFailure';
 import { PermissionState } from '../ui/PermissionState';
+import { Button, EmptyState, Section, Skeleton } from '../ui/primitives';
 import {
-  Badge,
-  Button,
-  Card,
-  ConfirmDialog,
-  cx,
-  Hint,
-  IconButton,
-  Notice,
-  Section,
-  Skeleton,
-  SkeletonRow,
-} from '../ui/primitives';
-import { RelativeTime } from '../ui/RelativeTime';
-import {
-  EmptyValue,
   Table,
   TableCell,
-  TableEmptyRow,
   TableHead,
   TableHeadCell,
+  TableRow,
+  TableRowLink,
 } from '../ui/Table';
 import { PluginDeleteDialog } from './PluginDeleteDialog';
-import { SLOTS } from './slots/model';
+import {
+  isShipped,
+  pluginSummary,
+  SLOTS,
+  supportsSlot,
+  usesSummary,
+} from './slots/model';
 
-const PLUGIN_COLUMN_WIDTHS = [
-  'w-[30%]',
-  'w-[18%]',
-  'w-[18%]',
-  'w-[9%]',
-  'w-[9%]',
-  'w-[12%]',
-  'w-12',
-] as const;
+/** Who uses a plugin, or only how many uses when the list cannot be read. */
+function UsedBy({ plugin }: { plugin: PluginEntry }) {
+  const refs = usePluginReferences(plugin.refcount > 0 ? plugin.id : null);
+  if (plugin.refcount === 0) {
+    return <span className="text-text-faint">Nothing</span>;
+  }
+  if (refs.data) return usesSummary(refs.data.references);
+  if (refs.isLoading) return <Skeleton as="span" className="block h-4 w-24" />;
+  return `${plugin.refcount} ${plugin.refcount === 1 ? 'use' : 'uses'}`;
+}
 
-const PLUGIN_LOADING_ROWS = [0, 1, 2] as const;
-/** Two text lines (name, then version · description) at a 56px row. */
-const PLUGIN_ROW_GEOMETRY_CLASS = 'h-14';
+/** Whether this session may delete the plugin, and why not when it cannot. */
+export function usePluginDeletePermission() {
+  const can = useOrdinaryPermission();
+  return (plugin: PluginEntry): { shown: boolean; reason?: string } => {
+    if (plugin.is_builtin) {
+      return { shown: true, reason: 'Built-in plugins cannot be deleted.' };
+    }
+    return {
+      shown: can(
+        plugin.refcount > 0 ? 'plugin_chains:update' : 'plugins:delete',
+      ),
+    };
+  };
+}
 
-const PLUGIN_SKELETON_CLASSES = [
-  'h-9 w-4/5',
-  'h-5 w-16',
-  'h-4 w-28',
-  'ml-auto h-4 w-16',
-  'ml-auto h-4 w-6',
-  'h-4 w-16',
-  'ml-auto size-4',
-] as const;
+function PluginTable({
+  label,
+  plugins,
+  onSelect,
+  onDelete,
+}: {
+  label: string;
+  plugins: readonly PluginEntry[];
+  onSelect: (id: string) => void;
+  onDelete: (plugin: PluginEntry) => void;
+}) {
+  const { copy } = useCopyButton();
+  const deletePermission = usePluginDeletePermission();
+  return (
+    <Table aria-label={label} className="table-fixed">
+      <colgroup>
+        <col />
+        <col className="w-[15rem] max-lg:w-[11rem] max-sm:w-0" />
+        <col className="w-14 lg:w-11" />
+      </colgroup>
+      <TableHead sticky={false}>
+        <tr>
+          <TableHeadCell>Plugin</TableHeadCell>
+          <TableHeadCell className="max-sm:hidden">Used by</TableHeadCell>
+          <TableHeadCell>
+            <span className="sr-only">Actions</span>
+          </TableHeadCell>
+        </tr>
+      </TableHead>
+      <tbody>
+        {plugins.map((plugin) => {
+          const permission = deletePermission(plugin);
+          const items: OverflowMenuItem[] = [
+            ...(isShipped(plugin)
+              ? []
+              : [
+                  {
+                    id: 'copy-sha',
+                    label: 'Copy SHA-256',
+                    icon: <Copy aria-hidden="true" />,
+                    onSelect: () => void copy(plugin.sha256_hex, 'SHA-256'),
+                  },
+                ]),
+            ...(permission.shown
+              ? [
+                  {
+                    id: 'delete',
+                    label: 'Delete',
+                    tone: 'danger' as const,
+                    icon: <Trash2 aria-hidden="true" />,
+                    disabledReason: permission.reason,
+                    onSelect: () => onDelete(plugin),
+                  },
+                ]
+              : []),
+          ];
+          return (
+            <TableRow
+              key={plugin.id}
+              data-plugin-id={plugin.id}
+              link={{
+                to: '/plugins',
+                search: { plugin: plugin.id, action: undefined },
+              }}
+              onOpen={() => onSelect(plugin.id)}
+            >
+              <TableCell className="py-3">
+                <div className="flex flex-wrap items-baseline gap-x-2">
+                  <TableRowLink className="font-medium wrap-anywhere">
+                    {plugin.name}
+                  </TableRowLink>
+                  {plugin.is_builtin ? (
+                    <span className="text-body-sm text-text-faint">
+                      Built-in
+                    </span>
+                  ) : null}
+                  {plugin.label && !plugin.is_builtin ? (
+                    <span className="text-body-sm text-text-faint wrap-anywhere">
+                      {plugin.label}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-0.5 max-w-[65ch] text-text-muted">
+                  {pluginSummary(plugin)}
+                </div>
+                <div className="mt-1 text-body-sm text-text-faint sm:hidden">
+                  Used by <UsedBy plugin={plugin} />
+                </div>
+              </TableCell>
+              <TableCell className="max-sm:hidden">
+                <UsedBy plugin={plugin} />
+              </TableCell>
+              <TableCell className="text-right">
+                <OverflowMenu
+                  label={`More actions for ${plugin.name}`}
+                  items={items}
+                  className="!bg-transparent hover:!bg-raise"
+                />
+              </TableCell>
+            </TableRow>
+          );
+        })}
+      </tbody>
+    </Table>
+  );
+}
 
+function CatalogSkeleton() {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading the plugin library"
+      className="flex flex-col gap-10"
+    >
+      {[3, 1].map((rows) => (
+        <div key={rows}>
+          <Skeleton className="h-5 w-44" />
+          <div className="mt-4 border-t border-row">
+            {Array.from({ length: rows }).map((_, index) => (
+              <div
+                key={index}
+                className="flex flex-col gap-2 border-b border-row py-3.5"
+              >
+                <Skeleton className="h-4 w-48" />
+                <Skeleton className="h-4 w-full max-w-lg" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The library, grouped by what a plugin does to a request. */
 export function PluginCatalog({
   onSelectPlugin,
   onUpload,
@@ -63,412 +199,114 @@ export function PluginCatalog({
   onSelectPlugin: (id: string) => void;
   onUpload?: () => void;
 }) {
-  const can = useOrdinaryPermission();
-  const canClean = can('plugins:delete');
-  const reg = usePluginRegistry();
-  const hasRegistryData = reg.data !== undefined;
-  const pendingWithoutData =
-    Boolean(reg.isLoading) || (Boolean(reg.isPending) && !hasRegistryData);
-  const initialError = Boolean(reg.isError) && !hasRegistryData;
-  const staleError = Boolean(reg.isError) && hasRegistryData;
-  const gc = useGcPlugins();
-  const { copy } = useCopyButton();
-  const entries = reg.data?.entries ?? [];
-  const unusedRegisteredCount = entries.filter(
-    (p) => !p.is_builtin && p.refcount === 0,
-  ).length;
-  const [pendingDelete, setPendingDelete] = useState<{
-    id: string;
-    revision: number;
-    name: string;
-    refcount: number;
-  } | null>(null);
-  const gcPending = gc.isPending;
-  // React Query publishes `isPending` on the next render, which lands after a
-  // synchronous burst of clicks. This ref latches the sweep until it settles so
-  // one click can never queue a second destructive server call.
-  const gcInFlight = useRef(false);
-  const [gcConfirmOpen, setGcConfirmOpen] = useState(false);
+  const registry = usePluginRegistry();
+  const [pendingDelete, setPendingDelete] = useState<PluginEntry | null>(null);
+  /** Whose deletion was asked last, and its row; kept while the dialog closes. */
+  const asked = useRef({ id: '', row: 0 });
+  const rows = () => [
+    ...document.querySelectorAll<HTMLElement>('tr[data-plugin-id]'),
+  ];
+  if (isPermissionDenied(registry.error)) return <PermissionState />;
 
-  const runGc = () => {
-    if (gcInFlight.current || gcPending) return;
-    gcInFlight.current = true;
-    gc.mutate(undefined, {
-      onSuccess: (r) =>
-        toast.success(
-          r.count === 0
-            ? 'No orphaned upload blobs found'
-            : `Removed ${r.count} orphaned upload blob${r.count === 1 ? '' : 's'}`,
-        ),
-      // No local onError: the global MutationCache toast stays the single
-      // failure surface, so the latch only releases the click here.
-      onSettled: () => {
-        gcInFlight.current = false;
-      },
-    });
-  };
+  const entries = registry.data?.entries;
+  if (!entries) {
+    return registry.isError ? (
+      <LoadFailure
+        what="the plugin library"
+        error={registry.error}
+        onRetry={registry.refetch}
+        retrying={registry.isFetching}
+      />
+    ) : (
+      <CatalogSkeleton />
+    );
+  }
 
-  if (isPermissionDenied(reg.error)) return <PermissionState />;
+  const unknown = entries.filter(
+    (plugin) => !SLOTS.some((slot) => supportsSlot(plugin, slot.id)),
+  );
+  const groups = [
+    ...SLOTS.map((slot) => ({
+      id: slot.id as string,
+      title: slot.purpose,
+      context: undefined,
+      plugins: entries.filter((plugin) => supportsSlot(plugin, slot.id)),
+    })),
+    {
+      id: 'unknown',
+      title: 'Purpose unknown',
+      context: 'cc-lb could not read what these files do.',
+      plugins: unknown,
+    },
+  ].filter((group) => group.plugins.length > 0);
+
+  const unused = entries.filter((plugin) => plugin.refcount === 0).length;
 
   return (
     <>
-      <Section
-        title="Plugin library"
-        subtitle={
-          // The fixed width keeps the action from shifting as the count
-          // loads; phones let the count wrap beside the action instead of
-          // running under it.
-          <span
-            className="flex min-h-5 items-center sm:min-w-56"
-            data-testid="plugin-count-slot"
-          >
-            {pendingWithoutData ? (
-              <Skeleton as="span" className="block h-4 w-48" />
-            ) : initialError ? (
-              <span>Unavailable</span>
-            ) : (
-              <span className="tabular-nums">
-                {entries.length} available · {unusedRegisteredCount} not used
-                anywhere
-              </span>
-            )}
-          </span>
-        }
-        action={
-          <div className="flex flex-wrap items-center gap-2 max-sm:w-full max-sm:flex-row-reverse max-sm:justify-end">
-            {canClean ? (
-              <Button
-                size="md"
-                variant="secondary"
-                disabled={gcPending}
-                loading={gcPending}
-                title="Remove uploaded WASM blobs no longer referenced by any registered plugin. Registered plugins remain available, even when Used by is 0."
-                onClick={() => setGcConfirmOpen(true)}
-                className="max-sm:order-2"
-              >
-                {gcPending ? 'Cleaning...' : 'Clean orphaned uploads'}
-              </Button>
-            ) : null}
-            {onUpload ? (
-              <Button
-                size="md"
-                variant="primary"
-                iconLeft={<Upload />}
-                onClick={onUpload}
-                className="max-sm:order-1"
-              >
+      {unused > 0 ? (
+        <p
+          data-testid="plugin-count-slot"
+          className="mb-4 text-body tabular-nums text-text-faint"
+        >
+          {unused} unused
+        </p>
+      ) : null}
+      {registry.isError ? (
+        <LoadFailure
+          stale
+          what="the plugin library"
+          error={registry.error}
+          onRetry={registry.refetch}
+          retrying={registry.isFetching}
+        />
+      ) : null}
+      {entries.length === 0 ? (
+        <EmptyState
+          headingLevel={2}
+          title="No plugins yet"
+          action={
+            onUpload ? (
+              <Button variant="primary" onClick={onUpload}>
                 Upload plugin
               </Button>
-            ) : null}
-          </div>
-        }
-      >
-        {initialError ? (
-          <Notice
-            tone="danger"
-            title="Could not load plugin library"
-            action={
-              <Button size="sm" onClick={() => void reg.refetch()}>
-                Retry
-              </Button>
-            }
-          >
-            Check the admin connection and try again.
-          </Notice>
-        ) : (
-          <>
-            {staleError && (
-              <Notice
-                tone="warning"
-                className="mb-4"
-                title="Could not refresh plugin library"
-                action={
-                  <Button
-                    size="sm"
-                    loading={Boolean(reg.isFetching)}
-                    onClick={() => void reg.refetch()}
-                  >
-                    Retry
-                  </Button>
-                }
-              >
-                Showing the last loaded plugin list.
-              </Notice>
-            )}
-            {/* Phones: one two-line row per plugin, edge to edge. Line 1 is the
-            name and how many places use it; line 2 where it runs and what it
-            is. The hash, size, upload time and delete live in its detail. */}
-            <ul className="-mx-4 divide-y divide-row border-y border-row md:hidden">
-              {pendingWithoutData ? (
-                PLUGIN_LOADING_ROWS.map((row) => (
-                  <li key={row} className="px-4 py-3" aria-hidden="true">
-                    <Skeleton className="h-4 w-40" />
-                    <Skeleton className="mt-2 h-3 w-56 max-w-full" />
-                  </li>
-                ))
-              ) : entries.length ? (
-                entries.map((p) => {
-                  const caption = [
-                    (p.supported_slots ?? [])
-                      .map(
-                        (slot) =>
-                          SLOTS.find((s) => s.id === slot)?.label ?? slot,
-                      )
-                      .join(', ') || 'Unknown slot',
-                    p.version ? `v${p.version}` : null,
-                    p.description ?? p.label,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ');
-                  return (
-                    <li key={p.id}>
-                      <SdkButton
-                        type="button"
-                        className="flex w-full flex-col gap-1 px-4 py-3 text-left hover:bg-overlay-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
-                        onClick={() => onSelectPlugin(p.id)}
-                      >
-                        <span className="flex w-full items-center justify-between gap-3">
-                          <span className="flex min-w-0 items-center gap-2">
-                            <span className="truncate text-body font-medium text-text">
-                              {p.name}
-                            </span>
-                            {p.is_builtin && (
-                              <Badge className="shrink-0" tone="neutral">
-                                Built-in
-                              </Badge>
-                            )}
-                          </span>
-                          <span
-                            className={cx(
-                              'shrink-0 text-body-sm tabular-nums',
-                              p.refcount > 0
-                                ? 'text-text-muted'
-                                : 'text-text-faint',
-                            )}
-                          >
-                            Used by {p.refcount}
-                          </span>
-                        </span>
-                        <span className="line-clamp-2 text-caption text-text-faint">
-                          {caption}
-                        </span>
-                      </SdkButton>
-                    </li>
-                  );
-                })
-              ) : (
-                <li className="px-4 py-8 text-center text-body-sm text-text-muted">
-                  No plugins uploaded.
-                </li>
-              )}
-            </ul>
-            <Card className="hidden overflow-x-auto md:block">
-              <Table className="min-w-[960px] table-fixed">
-                <colgroup>
-                  {PLUGIN_COLUMN_WIDTHS.map((className, index) => (
-                    <col key={index} className={className} />
-                  ))}
-                </colgroup>
-                <TableHead>
-                  <tr>
-                    <TableHeadCell>Name</TableHeadCell>
-                    <TableHeadCell>Works in</TableHeadCell>
-                    <TableHeadCell>File hash</TableHeadCell>
-                    <TableHeadCell numeric>Size</TableHeadCell>
-                    <TableHeadCell numeric>Used by</TableHeadCell>
-                    <TableHeadCell>Added</TableHeadCell>
-                    <TableHeadCell className="text-right">
-                      <span className="sr-only">Actions</span>
-                    </TableHeadCell>
-                  </tr>
-                </TableHead>
-                <tbody>
-                  {pendingWithoutData ? (
-                    PLUGIN_LOADING_ROWS.map((row) => (
-                      <SkeletonRow
-                        key={row}
-                        className={PLUGIN_ROW_GEOMETRY_CLASS}
-                        cols={7}
-                        skeletonClassNames={PLUGIN_SKELETON_CLASSES}
-                      />
-                    ))
-                  ) : entries.length ? (
-                    entries.map((p) => {
-                      // One secondary line under the name: "v0.5.1 · label · description".
-                      const subline = [
-                        p.version ? `v${p.version}` : null,
-                        p.label,
-                        p.description,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ');
-                      return (
-                        <tr
-                          key={p.id}
-                          tabIndex={0}
-                          className={`${PLUGIN_ROW_GEOMETRY_CLASS} border-b border-row last:border-b-0 transition-colors cursor-pointer hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2`}
-                          onClick={() => onSelectPlugin(p.id)}
-                          onKeyDown={(e) => {
-                            if (e.target !== e.currentTarget) return;
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              onSelectPlugin(p.id);
-                            }
-                          }}
-                        >
-                          <TableCell>
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span
-                                className="truncate font-medium text-text"
-                                title={p.name}
-                              >
-                                {p.name}
-                              </span>
-                              {p.is_builtin && (
-                                <Badge className="shrink-0" tone="neutral">
-                                  Built-in
-                                </Badge>
-                              )}
-                            </div>
-                            {subline ? (
-                              <div
-                                className="mt-0.5 truncate text-caption text-text-faint"
-                                title={subline}
-                              >
-                                {subline}
-                              </div>
-                            ) : null}
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex flex-wrap gap-1">
-                              {p.supported_slots &&
-                              p.supported_slots.length > 0 ? (
-                                p.supported_slots.map((slot) => (
-                                  <Badge key={slot} tone="neutral">
-                                    {SLOTS.find((s) => s.id === slot)?.label ??
-                                      slot}
-                                  </Badge>
-                                ))
-                              ) : (
-                                <Badge tone="warn">Unknown</Badge>
-                              )}
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex items-center gap-1">
-                              <Hint label={p.sha256_hex}>
-                                <code className="cursor-help font-mono text-data text-text-muted">
-                                  {p.sha256_hex.slice(0, 12)}…
-                                </code>
-                              </Hint>
-                              <IconButton
-                                label="Copy SHA256"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  copy(p.sha256_hex, 'SHA256');
-                                }}
-                              >
-                                <Copy
-                                  className="w-3.5 h-3.5"
-                                  strokeWidth={1.75}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            </div>
-                          </TableCell>
-                          <TableCell numeric>
-                            {p.is_builtin && p.size_bytes === 0 ? (
-                              <EmptyValue label="Built-in" />
-                            ) : (
-                              <>
-                                {(p.size_bytes / 1024).toFixed(1)}{' '}
-                                <span className="text-text-muted">KB</span>
-                              </>
-                            )}
-                          </TableCell>
-                          {/* Plain count: the row and its Inspect action already
-                          open the detail view that lists every use. */}
-                          <TableCell
-                            numeric
-                            className={
-                              p.refcount > 0 ? 'text-text' : 'text-text-faint'
-                            }
-                          >
-                            {p.refcount}
-                          </TableCell>
-                          <TableCell className="text-text-muted">
-                            {p.is_builtin && p.uploaded_at_unix_secs === 0 ? (
-                              <EmptyValue label="Built-in" />
-                            ) : (
-                              <RelativeTime
-                                compact
-                                ts={new Date(p.uploaded_at_unix_secs * 1000)}
-                              />
-                            )}
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <div className="flex items-center justify-end gap-1">
-                              {p.is_builtin ||
-                              !can(
-                                p.refcount > 0
-                                  ? 'plugin_chains:update'
-                                  : 'plugins:delete',
-                              ) ? null : (
-                                <IconButton
-                                  label="Delete plugin"
-                                  title={
-                                    p.refcount > 0
-                                      ? `In use by ${p.refcount} reference(s)`
-                                      : 'Delete plugin'
-                                  }
-                                  className="hover:text-danger-text"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setPendingDelete({
-                                      id: p.id,
-                                      revision: p.revision,
-                                      name: p.name,
-                                      refcount: p.refcount,
-                                    });
-                                  }}
-                                >
-                                  <Trash2
-                                    className="w-3.5 h-3.5"
-                                    strokeWidth={1.75}
-                                    aria-hidden="true"
-                                  />
-                                </IconButton>
-                              )}
-                            </div>
-                          </TableCell>
-                        </tr>
-                      );
-                    })
-                  ) : (
-                    <TableEmptyRow colSpan={7}>
-                      No plugins uploaded.
-                    </TableEmptyRow>
-                  )}
-                </tbody>
-              </Table>
-            </Card>
-          </>
-        )}
-      </Section>
-
+            ) : undefined
+          }
+        />
+      ) : (
+        groups.map((group) => (
+          <Section key={group.id} title={group.title} subtitle={group.context}>
+            <PluginTable
+              label={group.title}
+              plugins={group.plugins}
+              onSelect={onSelectPlugin}
+              onDelete={(plugin) => {
+                asked.current = {
+                  id: plugin.id,
+                  row: rows().findIndex(
+                    (row) => row.dataset.pluginId === plugin.id,
+                  ),
+                };
+                setPendingDelete(plugin);
+              }}
+            />
+          </Section>
+        ))
+      )}
       <PluginDeleteDialog
-        pendingDelete={pendingDelete}
+        plugin={
+          pendingDelete &&
+          (entries.find(({ id }) => id === pendingDelete.id) ?? pendingDelete)
+        }
         onClose={() => setPendingDelete(null)}
-      />
-
-      <ConfirmDialog
-        open={canClean && gcConfirmOpen}
-        onOpenChange={setGcConfirmOpen}
-        destructive
-        title="Clean orphaned uploads?"
-        description="This permanently deletes uploaded WASM files that no registered plugin points to — typically older versions left behind after a plugin was replaced. Registered plugins, including ones not used anywhere, are kept. A deleted file can only come back by uploading it again."
-        confirmLabel="Delete orphaned uploads"
-        onConfirm={runGc}
+        // Back to the menu; without it, to the row that took its place.
+        finalFocus={() => {
+          const left = rows();
+          return left.some((row) => row.dataset.pluginId === asked.current.id)
+            ? true
+            : (left[Math.min(asked.current.row, left.length - 1)] ??
+                document.getElementById(PAGE_TITLE_ID));
+        }}
       />
     </>
   );

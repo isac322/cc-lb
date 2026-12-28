@@ -25,9 +25,11 @@ Each operation is described with one of three classes, or with a hybrid that nam
 | OAuth token refresh | Lazy refresh on the proxy path | Strict sync for the token; best-effort audit | New token ciphertext and bumped token generation | Peers rebuild through `NOTIFY` or reconcile |
 | Price catalog | Catalog fetch and install | Async guaranteed fetch; async best-effort install | Snapshot in storage and the disk cache (fetch job only) | Each replica's 60 s local installer |
 | Request events | Proxy request rows | Async best-effort | Nothing at proxy response time | Lifecycle assembler insert with bounded retries |
+| Asynchronous Muse jobs | Cost of videos and background Responses | Async best-effort, recorded at most once | Nothing at proxy response time | A later request that observes the job's final usage |
 | Dashboards | Summary and usage reads | Read of a materialized rollup | Not applicable | Usage rollup job every 30 s (3 s jitter); 2 s response cache |
 | Subscription quotas | Observations from upstream headers | Async best-effort for the serving replica's cache and for persistence | Nothing at proxy response time | Lifecycle subscriber updates the cache; batched writer (256 rows or 100 ms); Postgres peers hydrate on a single best-effort `NOTIFY`; every reconcile pass also attempts a hydrate from storage, independent of the view hash |
 | Upstream availability | Overload isolation (503/529, connect, bulkhead, in-band overload) & cooldowns | Serving replica memory-first (zero DB I/O on proxy path); async best-effort persistence & cluster fanout | In-memory state on the handling replica | `UpstreamHealthSync` coalesced store write + compact `cclb_upstream_health_changed` `pg_notify`; Postgres `try_acquire_upstream_probe_lease` coordinates single-probe Half-Open recovery across replicas |
+| Gemini model cooldowns | A Gemini `429` cools down that model, service tier, and kind of operation (generation, token counting, or cache creation) on one upstream, or on every credential of the same Vertex project and location. Cache creation also avoids an upstream whose generation is cooling down, because the cache pins later requests there. A `429` that names a project-wide limit or spending cap also cools down the whole upstream. The cooldown lasts as long as `Retry-After` or the error body asks, or 60 seconds when neither gives a delay. A daily quota cools down for at least 60 seconds even when its body asks for less | Serving replica memory (up to 1,024 entries) | In-memory state on the handling replica | Best-effort Postgres `NOTIFY` on `cc_lb_gemini_cooldowns_v1`. Without `Retry-After`, peers are told after the error body has been read. Nothing is stored: a restarted replica, or one that missed the message, learns from its own `429`. A success clears the cooldown only on the replica that served it; other replicas wait for it to expire |
 
 ### API-key routing exclusions
 
@@ -35,7 +37,7 @@ The serving replica excludes an invalid or unfunded API key in memory before sel
 
 A recovery check claims a database lease for a billing stop. The result applies only to the same stop, lease and upstream revision. A late client success cannot clear the stop. Replacing the key clears its stored stop in the credential transaction. A successful manual authentication check can clear an invalid key or schedule an earlier billing check. Routing observes these changes through the shared cache after publication.
 
-A billing stop follows the billing target across renames, enablement changes and token renewal. A delayed rejection can still take effect after those edits. Changing the billing target discards evidence from its predecessor. WIF usage reads reflect the committed stop even when disabled. A successful metered probe clears it. A definitive exchange configuration rejection releases the billing lease and suspends automatic checks until credential repair. A verified repair can bring the next billing check forward. Workers cannot apply results from a superseded configuration or lease.
+A billing stop follows the billing target across renames, enablement changes and token renewal. A delayed rejection can still take effect after those edits. Changing the billing target discards evidence from its predecessor. WIF usage reads reflect the committed stop even when disabled. A successful metered probe clears it. For Muse API keys, a valid model list clears the stop instead, because cc-lb sends no Muse inference of its own; the next client `402` restores it. A definitive exchange configuration rejection releases the billing lease and suspends automatic checks until credential repair. A verified repair can bring the next billing check forward. Workers cannot apply results from a superseded configuration or lease.
 
 ## Admin mutations and audit records
 
@@ -86,6 +88,7 @@ Rejected authentication is rate-limited by `AuthRejectionGuard` (`crates/cc-lb-a
 Optimistic concurrency: principal, upstream, federation issuer, federation rule, plugin registry, and plugin chain resources return `ETag: W/"<revision>"`. Most of their update and delete routes require `If-Match`, and return `428 if_match_required` when it is missing. A stale revision returns `409 stale_revision` with `current_revision` for principals, upstreams, federation issuers, federation rules, and OAuth completion, and `412 stale_revision` with `current` for plugin registry and chain entries. For principals, a revision mismatch on a live principal returns the same `stale_revision` body with `current_revision` on SQLite and Postgres. Conflicts on a soft-deleted principal still depend on the operation and backend: repeating a soft delete returns `409 storage_conflict` without a revision on both, while enabling or disabling a deleted principal with an older revision returns `storage_conflict` on SQLite and `stale_revision` on Postgres. Some routes take the revision another way:
 
 - `PUT /admin/v1/principals/{id}/allowed_models` reads `expected_revision` from the JSON body, not `If-Match`.
+- `PUT /admin/v1/federation/connect` accepts `If-Match` or `expected_revision` in the JSON body. The setting has its own revision, which `GET` returns in `ETag`; changing it leaves issuer revisions alone.
 - `POST /admin/v1/principals/{principal_id}/plugin-chain/reorder` takes an `expected_revision` for each entry in the body.
 - `POST /admin/v1/plugins/wasm` never reads `If-Match`. An upload that replaces an existing registry entry of the same name with different bytes is handled in one of two ways. An explicitly confirmed replacement sends the multipart part `confirm_replacement=true` and must also send `replace_registry_id` and `expected_revision`. An automatic replacement, allowed without confirmation when the incoming version is a higher semver than the current one, may omit both parts. When `expected_revision` is omitted, the server uses the revision it just read from storage, so no client-supplied revision is checked and a concurrent change between the client's read and the upload is not detected.
 - `POST /admin/v1/upstreams/{id}/oauth/complete` checks the upstream revision captured when the flow was started with `/oauth/start`, stored in the PKCE flow row.
@@ -114,6 +117,7 @@ Optimistic concurrency: principal, upstream, federation issuer, federation rule,
 | `POST /admin/v1/upstreams/{id}/warmup/fire-now` | Provider call done inline (on DB-only split `cc-lb-admin`, enqueued as `AdaptiveJob::ManualWarmup` and awaited from a proxy scheduler worker, returning `503 warmup_unavailable` if enqueue fails, `503 warmup_expired_before_start` if unstarted at expiry, or `504 warmup_outcome_unknown` if a worker may have started); the warmup attempt row is written best-effort; on success for a warmup-enabled upstream, stale unstarted pending warmup jobs for that lane are replaced using the combined response and fresh target-window schedule | After state | Not rebuilt |
 | `POST /admin/v1/upstreams/{id}/limit-resets/claim` | Provider claim done inline; epoch advanced after any outcome; successful `reset` or `already_used` followed by awaited single-upstream usage refresh (bridged via `AdaptiveJob::OAuthUsageRefresh` to a proxy scheduler worker on DB-only split `cc-lb-admin`, reporting `failed` if no worker settles in time) | Success and failure of the claim, after the upstream lookup | Quota cache published before `usage_refresh: "refreshed"`; reset outcome retained if refresh fails |
 | `POST /admin/v1/federation/issuers`; `PATCH`, `DELETE /admin/v1/federation/issuers/{id}`; `POST /admin/v1/federation/rules`; `PATCH`, `DELETE /admin/v1/federation/rules/{id}`; `DELETE /admin/v1/federation/identities/{id}`; `POST /admin/v1/federation/signing-keys/rotate`; `POST /admin/v1/federation/signing-keys/{kid}/retire` | Committed | After state | Rebuilt |
+| `PUT /admin/v1/federation/connect` | Committed | Before and after state | Not rebuilt |
 
 ## Admin RBAC policy
 
@@ -176,7 +180,7 @@ discards entries when the upstream disappears or changes identity.
 Code: `crates/cc-lb-admin/src/settings.rs`, `crates/cc-lb-admin/src/routes.rs`, `crates/cc-lb-server/src/signal.rs`.
 
 - `GET /admin/v1/config/editor` hides invalid drafts more than 24 hours old without changing the draft row or its revision. The editor read is still audited.
-- `GET /admin/v1/config/history` returns only revision numbers and timestamps. The editor and history both require `config:read`; downloading restored TOML requires `config:export`.
+- `GET /admin/v1/config/history` returns revision numbers, timestamps, and whether the contents were stored; `GET /admin/v1/config/history/{revision}` returns the redacted contents. The editor and history both require `config:read`; downloading restored TOML requires `config:export`.
 - `PUT /admin/v1/config/draft` checks `expected_revision`, stores the draft in the database, and returns the new revision. It replaces an expired draft in the same write. A stale revision returns 409. The running configuration does not change.
 - `POST /admin/v1/config/draft/validate` stores the validation report for that revision. An invalid draft still returns 200, with the report marked invalid. Validate and save discard a matching expired draft and return 409 with the new revision.
 - `POST /admin/v1/config/save` requires the revision to be validated and the on-disk fingerprint to match, then rewrites the file with `atomic_replace`. It then clears the draft and appends a history entry. If clearing the draft or writing history fails, it logs the error and still reports success, because the file is the source of truth.
@@ -201,6 +205,8 @@ Code: `crates/cc-lb-scheduler/src/worker/backend_api.rs`, `crates/cc-lb-schedule
 - `POST /admin/v1/upstreams/from-oauth-draft`, which enqueues the refresh bootstrap job (skipped for `never_refresh` credentials) and, when warmup is on, the warmup bootstrap jobs.
 
 A duplicate idempotency key returns `Conflict`, which handlers treat as already queued. Any other enqueue error returns an error response, but the domain write is already committed. `from-oauth-draft` is the exception: it attempts to delete the new upstream. After a 2xx, the job row exists (or an earlier row with the same idempotency key does). The row is not guaranteed to still be `Pending` when the client sees the response. Bootstrap jobs are enqueued with a run time of now, and the workers run concurrently with the request, so a worker can claim or even finish the job first.
+
+Cache keep-alive renewals that follow a proxied response are **async best-effort** instead. The session row commits first, while the encrypted snapshot and its job stay in the serving replica's memory for up to `scheduler.keepalive_snapshot_hold_secs`. Graceful shutdown stores them within a 10 s deadline. A crash or a missed deadline loses them, and those sessions stop renewing until their next request.
 
 Execution happens later on whichever replica's worker claims the row:
 
@@ -261,10 +267,10 @@ Code: `crates/cc-lb-control/src/event_bus.rs`, `crates/cc-lb-event-pipeline/src/
 **Request rows: async best-effort.** The proxy response does not wait for the request event row:
 
 - Lifecycle events go to the assembler over a bounded channel (capacity 4096). When the channel is full, events that carry row data are queued into a per-attachment bounded FIFO overflow buffer (`MAX_ASSEMBLER_OVERFLOW_TASKS = 1024`, counting every overflowed event including one awaiting delivery) drained in order by a single drainer task (`in_flight == 0` check preserves causal ordering). Beyond that capacity, and for other non-activity events, the event is dropped and counted as `lifecycle_assembler_full`; advisory `RequestActivity` heartbeats are dropped immediately without entering the overflow queue and counted as `lifecycle_assembler_activity_dropped`.
-- In-flight partials use a 300 s sliding idle TTL (refreshed at most once every 60 s by `RequestActivity` across active frames, pings, and silent-wait timers, while also touching the `LimitEngine` reservation directly and renewing live Postgres concurrency holds every 30 s within the 90 s crash-leftover bound) capped by a hard max TTL (default 3600 s, or `max(3600 s, upstream_total_secs, limit_reservation_ttl.ttl_secs)`).
+- In-flight partials use a 300 s sliding idle TTL (refreshed at most once every 60 s by `RequestActivity` across active frames, pings, and silent-wait timers, while also touching the `LimitEngine` reservation directly and renewing live Postgres concurrency holds every 30 s within the 90 s crash-leftover bound) capped by a hard max TTL (default 4200 s, or `max(4200 s, upstream_total_secs, limit_reservation_ttl.ttl_secs)`).
 - After `RequestTerminated`, the assembler holds the row for up to 200 ms (`FINALIZATION_GRACE`) for late pricing and cache events, then inserts it.
 - A failed insert is retried twice, after 50 ms and 200 ms. After three consecutive failures a circuit breaker opens and later rows get one attempt each. Rows still failing are dropped, logged, and counted as `lifecycle_assembler_storage_error`.
-- On shutdown, the assembler drains the bounded overflow queue and channel for up to 2 s (rechecking `rx.try_recv()` once the overflow queue empties), then flushes held rows. The serve process waits for `hooks_started` across the configured proxy/WebSocket drain and force-close window before applying the 25 s `SHUTDOWN_HOOKS_TIMEOUT` for every shutdown hook (scheduler intake stop & join, pricing flush before assembler/logger, diagnostics drain, and usage flush) to finish; past `SHUTDOWN_HOOKS_TIMEOUT` it logs a warning and exits, and anything still unwritten is lost.
+- On shutdown, the assembler drains the bounded overflow queue and channel for up to 2 s (rechecking `rx.try_recv()` once the overflow queue empties), then flushes held rows. The serve process waits for `hooks_started` across the configured proxy/WebSocket drain and force-close window before applying the 25 s `SHUTDOWN_HOOKS_TIMEOUT` for every shutdown hook (scheduler intake stop & join together with held keep-alive snapshot writes, pricing flush before assembler/logger, diagnostics drain, and usage flush) to finish; past `SHUTDOWN_HOOKS_TIMEOUT` it logs a warning and exits, and anything still unwritten is lost.
 
 Once the insert commits, the assembler publishes `RequestEventUpdate::Final` on the bus.
 
@@ -277,9 +283,9 @@ Once the insert commits, the assembler publishes `RequestEventUpdate::Final` on 
 - The first line per `event_id` matches the stored row. A late terminal event for an already persisted orphan row can produce a second line that the database ignored; consumers keep the first.
 - Cache-keepalive renewal rows are inserted by the renewal finalizer, and the assembler emits their line when their lifecycle events arrive. A renewal row whose lifecycle events were dropped (`lifecycle_assembler_full`) or finalized after the assembler has stopped has a stored row but no line. Its diagnostic fields are always empty.
 
-**Event reads.** `GET /admin/v1/events/recent` and `GET /admin/v1/events/delta` read committed rows only. They never include rows still held by the assembler. `GET /admin/v1/events/stream` first backfills committed rows after the client's `Last-Event-ID`. Storage applies the event filters before the 500-row limit, so each page contains up to 500 matching rows; a shorter page means that cursor range is exhausted. For a delta page that is exhausted, `next_cursor` advances to `max(since_cursor, cursor_hi)`; a full page keeps the cursor of its last matching row. If the stream backfill returns exactly 500 matching rows, it preserves the existing `reset` behavior and ends. The client can resume safely without losing rows in a filtered cursor gap. Committed-row visibility is unchanged, including PostgreSQL's `xmin` safety boundary. After the backfill it streams live bus updates and, on Postgres, updates from `StorageTailPoller`, which polls storage every `event_bus.storage_tail_poll_interval_ms`. A lagging subscriber receives `reset` and the stream closes.
+**Event reads.** `GET /admin/v1/events/recent` and `GET /admin/v1/events/delta` read committed rows only. They never include rows still held by the assembler. `GET /admin/v1/events/stream` first backfills committed rows after the client's `Last-Event-ID`. Storage applies the event filters before the 500-row limit, so each page contains up to 500 matching rows. A shorter page means that cursor range is exhausted, unless a recent-events response sets `searched_to_ts_ms`: that search ran out of time, and older rows are not searched yet. For a delta page that is exhausted, `next_cursor` advances to `max(since_cursor, cursor_hi)`; a full page keeps the cursor of its last matching row. If the stream backfill returns exactly 500 matching rows, it preserves the existing `reset` behavior and ends. The client can resume safely without losing rows in a filtered cursor gap. On PostgreSQL the backfill stops at the live cursor described under request-event cursor visibility below. After the backfill it streams live bus updates and, on Postgres, updates from `StorageTailPoller`, which polls storage every `event_bus.storage_tail_poll_interval_ms`. A lagging subscriber receives `reset` and the stream closes.
 
-**Dashboards: materialized.** `GET /admin/v1/dashboard/summary` reads only usage rollups. These are updated by the `usage_rollup` job, which runs every 30 s with 3 s jitter by default. On Postgres the rollup only takes events whose transactions are below the current snapshot `xmin`, so a long-open transaction elsewhere delays it.
+**Dashboards: materialized.** `GET /admin/v1/dashboard/summary` reads only usage rollups. These are updated by the `usage_rollup` job, which runs every 30 s with 3 s jitter by default. On Postgres the rollup only takes events older than every running transaction that could still write one, so a long-open transaction in the cc-lb database delays it. Transactions that PostgreSQL shows belong to another database are ignored.
 
 `GET /admin/v1/dashboard/usage` reads the same rollups. Per-principal category costs come directly from `usage_rollups_v2`; principal totals use a 2 s in-process coalescing cache (`PRINCIPAL_TOTALS_CACHE_TTL`).
 
@@ -301,6 +307,37 @@ comma-separated `providers` filter. The `providers` object contains either
 `data` or an error and status for each provider. A failed provider must not
 appear as a zero-cost result. Summary error counts still exclude the
 configured overview error categories.
+
+### Asynchronous Muse jobs
+
+**Async best-effort, at most once.** Muse videos and background Responses finish
+after the request that creates them. The create request records the job, not a
+cost. The first `GET`, resumed stream or cancellation that observes final usage
+claims the settlement and records the cost. A creating stream that stays open
+until the final usage claims it the same way. The cost belongs to the principal
+that created the job, even when a later request carries it.
+
+- The claim is atomic in the shared database. Concurrent polls on several
+  replicas settle a job once, and later polls add no cost.
+- Storage work does not delay the proxied response. A successful create or poll
+  response does not prove that the job or its cost has been stored.
+- A job that nobody polls keeps its cost unrecorded. cc-lb does not poll Meta
+  for it.
+- The creating key's limits keep the admission estimate, whether or not anyone
+  polls. A poll records usage without charging the polling key's limits. If the
+  creating request itself reports the final usage, that usage replaces the
+  estimate, even when a poll logged the cost first. If it reports that the job
+  failed or was cancelled, the estimate is refunded.
+- A background Response that the key's token or cost limits cannot bound is
+  rejected before dispatch. Inline text counts one token per byte; input whose
+  bytes do not bound its tokens counts as a full context window. [ADR 0020](adr/0020-muse-provider.md#consequences) lists the rules.
+- `UsagePruneJob` deletes job records 37 days after creation, settled or not and
+  regardless of request-log retention. A poll after that records no cost.
+- Losing the create record, or stopping cc-lb after the claim and before the
+  request event is stored, loses the cost. cc-lb never compensates by recording
+  it twice.
+- Final usage without the values needed for a price leaves the cost unknown,
+  not zero. Reading a synchronous Response later records no cost.
 
 ### Rollup pricing completeness
 
@@ -384,6 +421,10 @@ Gemini usage polls persist period-unknown meters and successful provider respons
 
 `/aggregate`, Anthropic pool snapshots, Anthropic `/pool-history`, and `/api/oauth/usage` compare observation timestamps across the cache, durable `latest`, and raw checkpoints for each `(upstream_id, window)`. They select one newest whole observation (and `/api/oauth/usage` `extra_usage` falls back to committed durable `Overage` `latest` rows whenever the cache has no observed `Overage` entry). An explicitly `Absent` winner tombstones older numeric checkpoints for current reads without deleting historical checkpoint rows. All providers exclude absent windows from eligible and missing-observation counts; `Unobserved` windows remain eligible with a missing observation.
 
+A subscription upstream is a pool member only while the server would route to it: it is turned on, has a stored sign-in, and that sign-in has not failed terminally (`last_apply_error` is not `status_400`, `status_401`, or `refresh_token_expired`). Pool utilization, pace, next reset, and every upstream count leave out the others. Upstreams with stale readings, a full window, or a temporary refresh error remain members. This applies to every provider in `/aggregate`, current and newly recorded `/pool-history` values, and the usage windows in `/api/oauth/usage`. With no member left, utilization, pace, and next reset are `null` and `eligible_upstreams` is `0`.
+
+Recorded pool history keeps the membership of the time it was recorded. When an upstream leaves or rejoins, the series changes from the next one-minute snapshot onward; when the last member leaves, one `null` point ends the step.
+
 `/aggregate`, `/api/oauth/usage`, and Anthropic `/pool-history` omit a window when every member is explicitly absent. This includes Anthropic secondary windows exposed by `/api/oauth/usage` as `seven_day_sonnet`, `seven_day_opus`, and `limits`. Equal-weighted OpenAI and Gemini `/pool-history` retains all-absent windows with `eligible_upstreams = 0`.
 
 Codex credit observations use these same delivery boundaries. Usage polls store
@@ -456,8 +497,8 @@ before checking persisted display metadata, as the test-scoped
 ### Pool quota history
 
 Pool utilization comes from provider observations. Anthropic weights readings
-by plan, using the Pro ratio when plan metadata is missing. OpenAI, Gemini
-and xAI use the mean of available readings. The aggregate API no longer
+by plan, using the Pro ratio when plan metadata is missing. OpenAI, Gemini,
+xAI and Muse use the mean of available readings. The aggregate API no longer
 returns local token totals or token-based capacity estimates. Use dashboard
 usage for recorded tokens. The client OAuth usage response keeps its
 provider-specific fields.
@@ -470,8 +511,9 @@ heartbeat distinguishes steady usage from interrupted collection.
 
 `GET /admin/v1/subscription-quotas/pool-history` keeps the existing quota
 snapshot contract and, for OpenAI, may include a `credits` object. Credit
-history uses persisted balance state for the enabled OpenAI OAuth accounts in
-the same membership set as `pool_quota_upstreams`. Historical points
+history is computed from the persisted balance state of the OpenAI
+subscriptions that are pool members now, so a membership change applies to its
+whole range. Historical points
 step-hold recorded state through the requested range; checkpoint age is not
 historical polling freshness.
 
@@ -506,9 +548,9 @@ Do not assert right after a response. Wait on the named seam instead:
 - **Lazy OAuth refresh.** Use `read_oauth_token_generation` and the controllable fixtures in the test module of `crates/cc-lb-server/src/refresh.rs` (`TestOAuthRefreshClaims::wait_for_contention`, `LazyRefreshFixture::hold_refresh_response`, `wait_for_refresh_start`).
 - **Price catalog.** Seed it with the test helper and wait with `wait_for_price_catalog` in `tests/integration/managed_api_key_full_flow.rs`.
 - **Request event rows.** Subscribe to the bus and wait for `RequestEventUpdate::Final` for the specific request (`crates/cc-lb-engine/tests/lifecycle_request_events.rs`), or install a test-scoped observer. In server-level tests where the exact number of expected rows is known, `wait_for_row_count` in `crates/cc-lb-server/tests/rfc_0002_fix_live_qa.rs` polls storage until the count equals that number and panics after a 10 s deadline. Do not use `settled_row_count` from the same file as a completion signal: it returns once the count stops changing for a few 300 ms reads, or after 15 s, which is a timing heuristic, not proof that a row was written.
-- **Postgres request-event cursor visibility.** A committed row or `RequestEventUpdate::Final` does not guarantee that the row is below the cluster-wide snapshot `xmin` horizon. After known writes, call `request_event_stable_seq_ceiling(max_wait)` and use its returned ceiling for cursor/delta assertions. This existing storage barrier waits for the relevant in-flight transactions; `get_request_event` point reads can verify committed identities independently. Do not treat an immediate `current_request_event_cursor()` as a commit-completion barrier.
+- **Postgres request-event cursor visibility.** A committed row or `RequestEventUpdate::Final` does not guarantee that the live cursor covers the row yet. The cursor stays below any `seq` that a transaction still writing request events could commit, so a new row can appear one poll after those writers finish. A process waits at most 5 s for its first cursor; a live log opened before a slower writer commits misses its events until it is reloaded, because `GET /admin/v1/events/recent` reads the cursor before the rows. After known writes, call `request_event_stable_seq_ceiling(max_wait)` and use its returned ceiling for cursor/delta assertions. This existing storage barrier waits for the relevant in-flight transactions; `get_request_event` point reads can verify committed identities independently. Do not treat an immediate `current_request_event_cursor()` as a commit-completion barrier.
 - **Dashboards.** Call `rollup_usage_once()` on the storage directly after seeding events (`crates/cc-lb-admin/tests/dashboard_summary.rs`, `crates/cc-lb-admin/tests/dashboard_usage.rs`). On Postgres, call `wait_for_events_visible_for_rollup` first (`crates/cc-lb-storage-conformance/tests/storage_roundtrips_postgres.rs`).
 - **Stream tailing on Postgres.** Wait on the `StorageTailPoller` broadcast receiver, as in `crates/cc-lb-event-pipeline/tests/storage_tail_poller.rs`.
-- **Upstream availability convergence.** Inspect the handling replica immediately via `UpstreamAvailability::slot_snapshot` or install a test `HealthTransitionSink` (`UpstreamAvailability::set_transition_sink`); for peer convergence on Postgres, wait for `cclb_upstream_health_changed` delivery or invoke `UpstreamHealthSync` hydration directly (`crates/cc-lb-server/tests/upstream_health_multi_replica.rs`).
+- **Upstream availability convergence.** Inspect the handling replica immediately via `UpstreamAvailability::slot_snapshot` or install a test `HealthTransitionSink` (`UpstreamAvailability::set_transition_sink`); for peer convergence on Postgres, wait for `cclb_upstream_health_changed` delivery or invoke `UpstreamHealthSync` hydration directly (`crates/cc-lb-server/tests/upstream_health_multi_replica.rs`). For Gemini model cooldowns, read `UpstreamAvailability::model_cooldown_remaining_ms` locally; on a peer, wait with a deadline for it to become nonzero after `cc_lb_gemini_cooldowns_v1` delivers the notice.
 
 The `AGENTS.md` CI flake rules apply. Never add `sleep` or retry loops to hide timing, and never add a public `flush`, completion, or notification method to a production type just so a test can wait. If none of the seams above fits, write a test-scoped observer or wrapper.

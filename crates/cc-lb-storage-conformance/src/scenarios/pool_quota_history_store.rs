@@ -303,6 +303,7 @@ where
                 cc_lb_storage_api::Provider::Openai => 18,
                 cc_lb_storage_api::Provider::Gemini => 19,
                 cc_lb_storage_api::Provider::Xai => 21,
+                cc_lb_storage_api::Provider::Muse => 22,
             };
             for window in windows {
                 series_count += 1;
@@ -491,10 +492,10 @@ where
     .await
 }
 
-fn provider_windows() -> [(cc_lb_storage_api::Provider, Vec<SubscriptionQuotaWindow>); 4] {
+fn provider_windows() -> [(cc_lb_storage_api::Provider, Vec<SubscriptionQuotaWindow>); 5] {
     use SubscriptionQuotaWindow::{
-        FiveHour, GeminiFiveHour, GeminiSevenDay, SevenDay, ThirdPartyFiveHour, ThirdPartySevenDay,
-        XaiMonthly, XaiWeekly,
+        FiveHour, GeminiFiveHour, GeminiSevenDay, MuseFiveHour, MuseWeekly, SevenDay,
+        ThirdPartyFiveHour, ThirdPartySevenDay, XaiMonthly, XaiWeekly,
     };
     use cc_lb_storage_api::Provider;
     [
@@ -510,6 +511,7 @@ fn provider_windows() -> [(cc_lb_storage_api::Provider, Vec<SubscriptionQuotaWin
             ],
         ),
         (Provider::Xai, vec![XaiWeekly, XaiMonthly]),
+        (Provider::Muse, vec![MuseFiveHour, MuseWeekly]),
     ]
 }
 

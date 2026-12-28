@@ -69,6 +69,11 @@ where
                 SubscriptionQuotaWindow::GeminiFiveHour,
                 SubscriptionQuotaSource::Api,
             ),
+            (
+                UpstreamKind::MuseOauth,
+                SubscriptionQuotaWindow::MuseFiveHour,
+                SubscriptionQuotaSource::Api,
+            ),
         ] {
             let result = oauth_import_case(storage.as_ref(), kind, window, source).await;
             if let Err(error) = result {
@@ -202,8 +207,30 @@ async fn oauth_import_case(
         storage
             .list_latest_subscription_quota_for_upstreams(&[id])
             .await?
-            == [fresh],
+            == [fresh.clone()],
         "only the replacement account's observation should be current"
+    );
+    let renewed = storage
+        .update(
+            id,
+            replaced.revision,
+            UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: tokens(4),
+                    never_refresh: false,
+                }),
+                same_account: true,
+                ..UpstreamUpdate::default()
+            },
+        )
+        .await?;
+    ensure!(renewed.oauth_token_generation > replaced.oauth_token_generation);
+    ensure!(
+        storage
+            .list_latest_subscription_quota_for_upstreams(&[id])
+            .await?
+            == [fresh],
+        "a verified same-account import must retain the current observation"
     );
     Ok(())
 }

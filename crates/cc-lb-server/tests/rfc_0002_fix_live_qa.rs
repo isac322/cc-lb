@@ -630,10 +630,11 @@ async fn lqa_2b_lifecycle_metrics_increment_for_happy_non_stream() {
 
     assert_eq!(response.status, 200);
     wait_for_row_count(&pool, "event_id IS NOT NULL", baseline + 1).await;
+    // Pricing publishes `priced` after it receives `request_terminated`.
     let post = wait_metric_delta(
         server.metrics_addr,
         &pre,
-        r#"cc_lb_lifecycle_events_total{kind="request_terminated"}"#,
+        r#"cc_lb_lifecycle_events_total{kind="priced"}"#,
         1,
     )
     .await;

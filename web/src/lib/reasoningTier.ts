@@ -1,4 +1,4 @@
-import { splitNum } from './format';
+import { compact, type LocaleContext } from './numbers';
 
 /**
  * Reasoning tier classification based on thinking budget (in tokens).
@@ -62,6 +62,7 @@ export function reasoningBadgeText(
   budget: number | null | undefined,
   thinkingTokens: number | null | undefined,
   thinkingLevel?: string | null,
+  context?: LocaleContext,
 ): string | null {
   const explicitTier = effort?.trim() || thinkingLevel?.trim();
   const tier = explicitTier ? explicitTier.toLowerCase() : budgetToTier(budget);
@@ -72,8 +73,7 @@ export function reasoningBadgeText(
     Number.isFinite(thinkingTokens) &&
     thinkingTokens > 0
   ) {
-    const s = splitNum(thinkingTokens);
-    actual = `${s.value}${s.unit}`;
+    actual = compact(thinkingTokens, context);
   }
   if (requested == null && actual == null) return null;
   if (requested != null && actual != null) return `${requested} · ${actual}`;

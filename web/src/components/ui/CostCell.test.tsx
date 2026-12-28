@@ -51,11 +51,11 @@ describe('CostCell breakdown', () => {
       cost_cache_read_micros: 3_000,
     });
 
-    expect(screen.getByText('Input')).toBeDefined();
+    expect(screen.getByText('Uncached input')).toBeDefined();
     expect(screen.getByText('Output')).toBeDefined();
     expect(screen.getByText('Cache read')).toBeDefined();
-    expect(screen.queryByText('Cache create 5m')).toBeNull();
-    expect(screen.queryByText('Cache create 1h')).toBeNull();
+    expect(screen.queryByText('Cache write 5m')).toBeNull();
+    expect(screen.queryByText('Cache write 1h')).toBeNull();
   });
 
   it('hides zero-cost cache write rows for OpenAI when only input/output/read are nonzero', () => {
@@ -71,7 +71,7 @@ describe('CostCell breakdown', () => {
     });
 
     expect(screen.getByText('Cache read')).toBeDefined();
-    expect(screen.getByText('Input')).toBeDefined();
+    expect(screen.getByText('Uncached input')).toBeDefined();
     expect(screen.getByText('Output')).toBeDefined();
     expect(screen.queryByText('Cache write')).toBeNull();
     expect(screen.queryByText('Cache write 30m')).toBeNull();
@@ -87,7 +87,7 @@ describe('CostCell breakdown', () => {
     });
 
     expect(screen.getByText('No billable cost')).toBeDefined();
-    expect(screen.queryByText('Input')).toBeNull();
+    expect(screen.queryByText('Uncached input')).toBeNull();
     expect(screen.getByText('Total')).toBeDefined();
   });
 
@@ -134,7 +134,7 @@ describe('CostCell breakdown', () => {
     });
 
     expect(screen.getByText('Cache read')).toBeDefined();
-    expect(screen.queryByText('Cache create 5m')).toBeNull();
+    expect(screen.queryByText('Cache write 5m')).toBeNull();
     expect(screen.queryByText('Cache write 30m')).toBeNull();
   });
 
@@ -146,9 +146,9 @@ describe('CostCell breakdown', () => {
       cost_cache_creation_1h_micros: 3_000,
     });
 
-    expect(screen.getByText('Cache create 1h')).toBeDefined();
+    expect(screen.getByText('Cache write 1h')).toBeDefined();
     expect(screen.getByText('$0.0030')).toBeDefined();
-    expect(screen.queryByText('Cache create 5m')).toBeNull();
+    expect(screen.queryByText('Cache write 5m')).toBeNull();
   });
 
   it('distinguishes provider_total from unrecorded legacy costs in the popover', () => {
@@ -173,18 +173,58 @@ describe('CostCell breakdown', () => {
   });
 });
 
-describe('CostCell alignment', () => {
-  it('forwards caller padding classes without forcing *:pr-0!', () => {
+describe('CostCell without a recorded total', () => {
+  function renderPartial(event: Partial<RequestEventWithPhase> = {}) {
+    render(
+      <table>
+        <tbody>
+          <tr>
+            <CostCell
+              event={{ ...baseEvent, ...event } as RequestEventWithPhase}
+              isPartial
+            />
+          </tr>
+        </tbody>
+      </table>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /show breakdown/ }));
+  }
+
+  it('does not call a pending cost free', () => {
+    renderPartial();
+    expect(screen.getByText('Cost not known yet')).toBeDefined();
+    expect(screen.queryByText('No billable cost')).toBeNull();
+  });
+
+  it('does not show unpriced usage as a zero cost', () => {
+    const { container } = renderCostCell({
+      ...baseEvent,
+      cost_usd_micros: null,
+      cost_input_micros: 0,
+      cost_output_micros: 0,
+    });
+    const text = container.querySelector('td')?.textContent;
+    expect(text).toContain('No cost recorded');
+    expect(text).not.toContain('$');
+  });
+
+  it('marks a known component as a lower bound', () => {
+    renderCost({ ...baseEvent, cost_input_micros: 4_000 });
+    expect(
+      screen.getByRole('button', { name: 'Cost +$0.0040, show breakdown' }),
+    ).toBeDefined();
+    expect(screen.getByText('Partly priced')).toBeDefined();
+  });
+});
+
+describe('CostCell trigger', () => {
+  it('is one button that names the amount', () => {
     const { container } = renderCostCell({
       ...baseEvent,
       cost_usd_micros: 4_000,
     });
 
     const cell = container.querySelector('td');
-    const classes = cell?.className.split(/\s+/) ?? [];
-    expect(classes).toContain('text-right');
-    expect(classes).not.toContain('*:pr-0!');
-
     const trigger = within(cell as HTMLElement).getByRole('button', {
       name: 'Cost $0.0040, show breakdown',
     });
@@ -192,12 +232,12 @@ describe('CostCell alignment', () => {
     expect(trigger.getAttribute('type')).toBe('button');
   });
 
-  it('keeps the empty placeholder without forcing *:pr-0!', () => {
+  it('names a missing cost and opens nothing', () => {
     const { container } = renderCostCell(baseEvent);
 
-    const cell = container.querySelector('td');
-    expect(cell?.className.split(/\s+/)).not.toContain('*:pr-0!');
-    expect(cell?.textContent).toBe('—');
+    expect(container.querySelector('td')?.textContent).toContain(
+      'No cost recorded',
+    );
     expect(screen.queryByRole('button')).toBeNull();
   });
 });

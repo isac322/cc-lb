@@ -52,7 +52,9 @@ impl WarmupLane {
     /// Lanes that exist for an upstream kind, before credential/quota eligibility.
     pub fn lanes_for_kind(kind: UpstreamKind) -> &'static [Self] {
         match kind {
-            UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth => &[Self::Primary],
+            UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::MuseOauth => {
+                &[Self::Primary]
+            }
             UpstreamKind::GeminiOauth => &[Self::Primary, Self::ThirdParty],
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
@@ -60,8 +62,21 @@ impl WarmupLane {
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
             | UpstreamKind::XaiApiKey
-            | UpstreamKind::XaiOauth => &[],
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseApiKey => &[],
         }
+    }
+
+    /// Whether a new upstream of this kind starts with warm-up on. Muse is
+    /// opt-in: Meta limits its subscriptions to the Muse Code client.
+    pub fn enabled_by_default(kind: UpstreamKind) -> bool {
+        kind != UpstreamKind::MuseOauth && !Self::lanes_for_kind(kind).is_empty()
+    }
+
+    /// Whether only a usage poll can tell that a warm-up started a window,
+    /// because the provider's response headers carry no quota.
+    pub fn start_needs_usage_poll(kind: UpstreamKind) -> bool {
+        matches!(kind, UpstreamKind::GeminiOauth | UpstreamKind::MuseOauth)
     }
 
     /// Quota windows this lane warms for an upstream kind.
@@ -79,6 +94,9 @@ impl WarmupLane {
                 SubscriptionQuotaWindow::ThirdPartyFiveHour,
                 SubscriptionQuotaWindow::ThirdPartySevenDay,
             ],
+            // Muse's weekly window resets on a fixed date, so only the
+            // five-hour window waits for a request.
+            (UpstreamKind::MuseOauth, Self::Primary) => &[SubscriptionQuotaWindow::MuseFiveHour],
             _ => &[],
         }
     }
@@ -99,6 +117,7 @@ impl WarmupLane {
             (UpstreamKind::GeminiOauth, Self::ThirdParty) => {
                 &[SubscriptionQuotaWindow::ThirdPartySevenDay]
             }
+            (UpstreamKind::MuseOauth, Self::Primary) => &[SubscriptionQuotaWindow::MuseWeekly],
             _ => &[],
         }
     }

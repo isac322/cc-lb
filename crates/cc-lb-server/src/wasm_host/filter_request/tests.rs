@@ -19,6 +19,7 @@ fn context() -> RoutingContext {
     );
     RoutingContext {
         request_id: "req-123".to_owned(),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         requested_service_tier: Some("priority".to_owned()),
         downstream_headers: headers,
@@ -178,6 +179,111 @@ fn v3_encoding_carries_provider_native_pricing_and_explicit_unknown_fallback() {
 }
 
 #[test]
+fn muse_native_pricing_downgrades_to_unknown_on_v3_and_v4_and_is_preserved_on_v5() {
+    let principal = principal();
+    let mut ctx = context();
+    ctx.path = "/v1/responses".to_owned();
+    ctx.canonical_model_id = "muse-spark-1.3".to_owned();
+    ctx.cache_pricing.native = Some(cc_lb_domain::NativeCachePricing {
+        version: 1,
+        provider: cc_lb_domain::NativeCachePricingProvider::Muse,
+        rates: vec![cc_lb_domain::NativeCachePricingRate {
+            component: cc_lb_domain::NativeCachePricingComponent::CachedInputRead,
+            lifetime: None,
+            status: cc_lb_domain::NativeCachePricingStatus::Known,
+            micros_per_million: Some(500_000),
+        }],
+    });
+    let request = || FilterWireRequest {
+        ctx: &ctx,
+        principal: &principal,
+        claims: &[],
+        candidates: &[],
+        cookie_redaction: false,
+    };
+
+    request()
+        .encode(WireVersion::V3, |bytes| {
+            let owned = rkyv::from_bytes::<cc_lb_plugin_wire::v3::FilterRequest, RkyvError>(bytes)
+                .expect("decode V3 Muse");
+            assert_eq!(
+                owned.native_pricing.provider,
+                cc_lb_plugin_wire::v3::NativeCachePricingProvider::Unknown
+            );
+            assert_eq!(
+                owned.native_pricing.rates[0].micros_per_million,
+                Some(500_000)
+            );
+        })
+        .expect("encode V3 Muse");
+    request()
+        .encode(WireVersion::V4, |bytes| {
+            let owned = rkyv::from_bytes::<cc_lb_plugin_wire::v4::FilterRequest, RkyvError>(bytes)
+                .expect("decode V4 Muse");
+            assert_eq!(
+                owned.native_pricing.provider,
+                cc_lb_plugin_wire::v4::NativeCachePricingProvider::Unknown
+            );
+            assert_eq!(
+                owned.native_pricing.rates[0].micros_per_million,
+                Some(500_000)
+            );
+        })
+        .expect("encode V4 Muse");
+    request()
+        .encode(WireVersion::V5, |bytes| {
+            let owned = rkyv::from_bytes::<cc_lb_plugin_wire::v5::FilterRequest, RkyvError>(bytes)
+                .expect("decode V5 Muse");
+            assert_eq!(owned.now_unix_millis, 1_700_000_000_123);
+            assert_eq!(
+                owned.native_pricing.provider,
+                cc_lb_plugin_wire::v5::NativeCachePricingProvider::Muse
+            );
+            assert_eq!(
+                owned.native_pricing.rates[0].micros_per_million,
+                Some(500_000)
+            );
+        })
+        .expect("encode V5 Muse");
+    assert!(request().encode(WireVersion::V2, |_| ()).is_err());
+}
+
+#[test]
+fn v5_preserves_every_earlier_native_pricing_provider() {
+    use cc_lb_domain::NativeCachePricingProvider as Domain;
+    use cc_lb_plugin_wire::v5::NativeCachePricingProvider as Wire;
+
+    let principal = principal();
+    for (domain, wire) in [
+        (Domain::Unknown, Wire::Unknown),
+        (Domain::Anthropic, Wire::Anthropic),
+        (Domain::OpenAi, Wire::OpenAi),
+        (Domain::Gemini, Wire::Gemini),
+        (Domain::Xai, Wire::Xai),
+    ] {
+        let mut ctx = context();
+        ctx.cache_pricing.native = Some(cc_lb_domain::NativeCachePricing {
+            version: 1,
+            provider: domain,
+            rates: Vec::new(),
+        });
+        FilterWireRequest {
+            ctx: &ctx,
+            principal: &principal,
+            claims: &[],
+            candidates: &[],
+            cookie_redaction: false,
+        }
+        .encode(WireVersion::V5, |bytes| {
+            let owned = rkyv::from_bytes::<cc_lb_plugin_wire::v5::FilterRequest, RkyvError>(bytes)
+                .expect("decode V5");
+            assert_eq!(owned.native_pricing.provider, wire);
+        })
+        .expect("encode V5");
+    }
+}
+
+#[test]
 fn xai_native_pricing_downgrades_to_unknown_on_v3_and_preserves_xai_on_v4() {
     let principal = principal();
     let mut xai_ctx = context();
@@ -238,6 +344,7 @@ fn xai_native_pricing_downgrades_to_unknown_on_v3_and_preserves_xai_on_v4() {
         let owned: cc_lb_plugin_wire::v4::FilterRequest =
             rkyv::deserialize::<cc_lb_plugin_wire::v4::FilterRequest, RkyvError>(archived)
                 .expect("deserialize V4 xAI");
+        assert_eq!(owned.now_unix_millis, xai_ctx.now_unix_millis);
         assert_eq!(
             owned.native_pricing.provider,
             cc_lb_plugin_wire::v4::NativeCachePricingProvider::Xai

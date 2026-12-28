@@ -304,11 +304,11 @@ pub fn parse_xai_catalog_overlay_json(
         }
 
         let Some(prompt_ticks) = raw.prompt_text_token_price else {
-            crate::cost::record_missing_price_field(&id, "prompt_text_token_price");
+            crate::cost::record_skipped_catalog_entry("prompt_text_token_price");
             continue;
         };
         let Some(completion_ticks) = raw.completion_text_token_price else {
-            crate::cost::record_missing_price_field(&id, "completion_text_token_price");
+            crate::cost::record_skipped_catalog_entry("completion_text_token_price");
             continue;
         };
 
@@ -507,7 +507,7 @@ pub fn parse_xai_catalog_overlay_json(
             && !has_unbounded_image_pricing
             && (prompt_ticks.is_none() || completion_ticks.is_none())
         {
-            crate::cost::record_missing_price_field(&id, "image_price");
+            crate::cost::record_skipped_catalog_entry("image_price");
             continue;
         }
 

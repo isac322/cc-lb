@@ -1,6 +1,12 @@
 mod common;
+#[path = "gemini_live_limits.rs"]
+mod gemini_live_limits;
 #[path = "gemini_oauth_catalog.rs"]
 mod gemini_oauth_catalog;
+#[path = "gemini_search_limits.rs"]
+mod gemini_search_limits;
+#[path = "lifecycle_vertex_locations.rs"]
+mod lifecycle_vertex_locations;
 #[path = "lifecycle_vertex_qa.rs"]
 mod lifecycle_vertex_qa;
 mod prompt_cache_routing_support;
@@ -90,6 +96,8 @@ mod load_once_bind_dispatch;
 mod loom_principal_view;
 #[path = "model_resolution_provider.rs"]
 mod model_resolution_provider;
+#[path = "muse_proxy.rs"]
+mod muse_proxy;
 #[path = "no_modification_of_success_body.rs"]
 mod no_modification_of_success_body;
 #[path = "open_rejects_immediately.rs"]
@@ -122,6 +130,8 @@ mod request_context;
 mod request_context_proxy_parity;
 #[path = "resolves_anthropic_host.rs"]
 mod resolves_anthropic_host;
+#[path = "response_body_timing.rs"]
+mod response_body_timing;
 #[path = "response_observation_regressions.rs"]
 mod response_observation_regressions;
 #[path = "response_transform_paths.rs"]

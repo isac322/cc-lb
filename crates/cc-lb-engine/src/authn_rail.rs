@@ -32,7 +32,7 @@ use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, StatusCode};
 
 use crate::error_format::{provider_error_response, provider_error_response_with_retry_after};
-use crate::provider_capability::{ProviderCapability, classify};
+use crate::provider_capability::{ProviderCapability, classify_spelling};
 use crate::terminal_observer::{LifecycleContext, error_codes};
 
 fn auth_capability(provider: Option<Provider>) -> ProviderCapability {
@@ -40,6 +40,7 @@ fn auth_capability(provider: Option<Provider>) -> ProviderCapability {
         Some(Provider::Openai) => ProviderCapability::OpenaiResponses,
         Some(Provider::Gemini) => ProviderCapability::GeminiGenerateContent,
         Some(Provider::Xai) => ProviderCapability::XaiResponses,
+        Some(Provider::Muse) => ProviderCapability::MuseResponses,
         Some(Provider::Anthropic) | None => ProviderCapability::AnthropicMessages,
     }
 }
@@ -50,13 +51,19 @@ fn auth_capability_for_route(
     provider: Option<Provider>,
 ) -> Option<ProviderCapability> {
     provider
-        .map(|provider| auth_capability(Some(provider)))
+        .map(|provider| {
+            if provider == Provider::Muse && crate::muse::is_messages_path(path) {
+                ProviderCapability::MuseMessages
+            } else {
+                auth_capability(Some(provider))
+            }
+        })
         .or_else(|| {
             // The shared Responses WebSocket route is GET-only and therefore
             // does not appear in the POST capability classifier.
             (method == Method::GET && path == "/v1/responses")
                 .then_some(ProviderCapability::OpenaiResponses)
-                .or_else(|| classify(method, path, None))
+                .or_else(|| classify_spelling(method, path, None))
         })
 }
 
@@ -202,6 +209,14 @@ impl Authenticated {
         self.auth_ms
     }
 
+    /// Clock origin of a request whose own work began at `began`, right after
+    /// this authentication: the measured duration includes it.
+    pub(crate) fn request_started(&self, began: std::time::Instant) -> std::time::Instant {
+        began
+            .checked_sub(std::time::Duration::from_millis(self.auth_ms))
+            .unwrap_or(began)
+    }
+
     /// The full authentication result.
     pub fn success(&self) -> &AuthnSuccess {
         &self.success
@@ -311,6 +326,7 @@ mod tests {
             cc_lb_domain::Provider::Openai,
             cc_lb_domain::Provider::Gemini,
             cc_lb_domain::Provider::Xai,
+            cc_lb_domain::Provider::Muse,
         ] {
             for error in [
                 BuiltinAuthError::MissingHeader,
@@ -353,7 +369,9 @@ mod tests {
                         assert!(value.get("error").and_then(Value::as_object).is_some());
                         assert_eq!(value.get("type").and_then(Value::as_str), Some("error"));
                     }
-                    cc_lb_domain::Provider::Openai | cc_lb_domain::Provider::Xai => {
+                    cc_lb_domain::Provider::Openai
+                    | cc_lb_domain::Provider::Xai
+                    | cc_lb_domain::Provider::Muse => {
                         assert!(value.get("error").and_then(Value::as_object).is_some());
                         assert!(value.get("type").is_none());
                     }
@@ -377,6 +395,7 @@ mod tests {
             cc_lb_domain::Provider::Openai,
             cc_lb_domain::Provider::Gemini,
             cc_lb_domain::Provider::Xai,
+            cc_lb_domain::Provider::Muse,
         ] {
             let bus = std::sync::Arc::new(cc_lb_control::InMemoryBus::new());
             let mut events = bus.subscribe_lifecycle();

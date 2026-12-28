@@ -21,12 +21,11 @@ export type AuditTypeFilter = AuditCategory | 'all';
 
 export const AUDIT_TYPE_FILTERS = ['write', 'read', 'auth', 'all'] as const;
 
-/** Singular and plural noun for counts, e.g. "3 writes". */
-export const AUDIT_TYPE_NOUN: Record<AuditTypeFilter, [string, string]> = {
-  write: ['write', 'writes'],
-  read: ['read', 'reads'],
-  auth: ['auth event', 'auth events'],
-  all: ['entry', 'entries'],
+export const AUDIT_TYPE_LABEL: Record<AuditTypeFilter, string> = {
+  write: 'Changes',
+  read: 'Reads',
+  auth: 'Sign-ins',
+  all: 'All',
 };
 
 export interface ParsedAction {
@@ -47,12 +46,6 @@ export function parseAuditAction(entry: AuditEntryLike): ParsedAction {
   }
   return { name: match[1] ?? raw, params };
 }
-
-export const AUDIT_CATEGORY_LABEL: Record<AuditCategory, string> = {
-  write: 'Write',
-  read: 'Read',
-  auth: 'Auth',
-};
 
 // Past tense for the verbs the server uses in action names.
 const PAST_TENSE: Record<string, string> = {
@@ -145,13 +138,44 @@ export function humanizeAuditAction(name: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+export type AuditTargetKind =
+  | 'principal'
+  | 'upstream'
+  | 'plugin'
+  | 'actor'
+  | 'role'
+  | 'issuer'
+  | 'rule'
+  | 'settings';
+
+export const AUDIT_TARGET_NOUN: Record<AuditTargetKind, string> = {
+  principal: 'principal',
+  upstream: 'upstream',
+  plugin: 'plugin',
+  actor: 'person',
+  role: 'role',
+  issuer: 'identity provider',
+  rule: 'sign-in rule',
+  settings: 'settings',
+};
+
+type Names = ReadonlyMap<string, string>;
+
+/** Names of the objects this session may list, by ID. */
 export interface NameMaps {
-  principals: ReadonlyMap<string, string>;
-  upstreams: ReadonlyMap<string, string>;
+  principals: Names;
+  /** Holds `id -> name` and an identity `name -> name`. */
+  upstreams: Names;
+  plugins?: Names;
+  /** Uploads record the file hash; this finds the plugin that has it now. */
+  pluginIdsBySha256?: Names;
+  actors?: Names;
+  roles?: Names;
+  issuers?: Names;
 }
 
 export interface AuditTarget {
-  kind: 'upstream' | 'principal';
+  kind: AuditTargetKind;
   /** Resolved display name, or the raw id when the entity is unknown. */
   name: string;
   id: string | null;
@@ -160,12 +184,32 @@ export interface AuditTarget {
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
+function namesOf(kind: AuditTargetKind, maps: NameMaps): Names | undefined {
+  switch (kind) {
+    case 'principal':
+      return maps.principals;
+    case 'upstream':
+      return maps.upstreams;
+    case 'plugin':
+      return maps.plugins;
+    case 'actor':
+      return maps.actors;
+    case 'role':
+      return maps.roles;
+    case 'issuer':
+      return maps.issuers;
+    default:
+      return undefined;
+  }
+}
+
 function lookup(
-  kind: AuditTarget['kind'],
+  kind: AuditTargetKind,
   id: string,
   maps: NameMaps,
+  recordedName?: string,
 ): AuditTarget {
-  const name = (kind === 'upstream' ? maps.upstreams : maps.principals).get(id);
+  const name = namesOf(kind, maps)?.get(id) ?? recordedName;
   return { kind, name: name ?? id, id, resolved: name != null };
 }
 
@@ -193,116 +237,200 @@ function upstreamByRecordedValue(
   return { kind: 'upstream', name: recorded, id, resolved: true };
 }
 
-/** The entity an entry acted on, named where the lists know the id. */
+/** The upstream column, without the placeholders of entries that have none. */
+function recordedUpstream(entry: AuditEntryLike): string | undefined {
+  const { upstream } = entry;
+  return upstream && upstream !== 'admin' && upstream !== 'federation'
+    ? upstream
+    : undefined;
+}
+
+/** What an entry recorded, from its action parameters and its payload. */
+export interface AuditFacts {
+  text: (key: string) => string | undefined;
+  list: (key: string) => string[];
+  value: (key: string) => unknown;
+}
+
+/** `{ "UpstreamUpdate": { ... } }` wraps the payload of typed actions. */
+export function auditPayload(entry: AuditEntryLike): Record<string, unknown> {
+  const payload = entry.payload ?? {};
+  const [only, ...rest] = Object.entries(payload);
+  return only &&
+    rest.length === 0 &&
+    /^[A-Z]/.test(only[0]) &&
+    typeof only[1] === 'object' &&
+    only[1] !== null
+    ? (only[1] as Record<string, unknown>)
+    : payload;
+}
+
+export function auditFacts(
+  entry: AuditEntryLike,
+  parsed: ParsedAction,
+): AuditFacts {
+  const params = new Map(parsed.params);
+  const payload = auditPayload(entry);
+  const value = (key: string) => payload[key] ?? params.get(key);
+  return {
+    value,
+    text: (key) => {
+      const found = value(key);
+      return typeof found === 'string' && found !== ''
+        ? found
+        : typeof found === 'number'
+          ? String(found)
+          : undefined;
+    },
+    list: (key) => {
+      const found = value(key);
+      if (Array.isArray(found)) return found.map(String);
+      return typeof found === 'string' ? found.split(',').filter(Boolean) : [];
+    },
+  };
+}
+
+/**
+ * Every object an entry touched, the one it acted on first. Filters, links
+ * and the inspector's history all match against this list.
+ */
+export function auditTargets(
+  entry: AuditEntryLike,
+  parsed: ParsedAction,
+  maps: NameMaps,
+): AuditTarget[] {
+  const facts = auditFacts(entry, parsed);
+  const { name } = parsed;
+  const targets: AuditTarget[] = [];
+  const add = (kind: AuditTargetKind, id?: string | null, known?: string) => {
+    if (id && !targets.some((item) => item.kind === kind && item.id === id)) {
+      targets.push(lookup(kind, id, maps, known));
+    }
+  };
+
+  if (name.startsWith('upstream_')) {
+    const id = facts.text('id') ?? facts.text('source_upstream_id');
+    if (id) {
+      add('upstream', id, facts.text('name') ?? recordedUpstream(entry));
+    } else {
+      const recorded = recordedUpstream(entry);
+      if (recorded) targets.push(upstreamByRecordedValue(recorded, maps));
+    }
+    add('upstream', facts.text('target_upstream_id'));
+    return targets;
+  }
+  if (name.startsWith('rbac_')) {
+    const after = facts.value('after');
+    const before = facts.value('before');
+    const named = [after, before].find(
+      (item): item is { name: string } =>
+        typeof (item as { name?: unknown } | null)?.name === 'string',
+    )?.name;
+    add('actor', facts.text('actor_id'));
+    add('role', facts.text('role_id'), named);
+    for (const side of [after, before]) {
+      if (Array.isArray(side)) {
+        for (const binding of side as { role_id?: string }[]) {
+          add('role', binding?.role_id);
+        }
+      }
+    }
+    return targets;
+  }
+  if (name.startsWith('config_')) {
+    return [
+      { kind: 'settings', name: 'settings', id: 'config', resolved: true },
+    ];
+  }
+  if (name.startsWith('plugin_registry_')) {
+    const sha256 = facts.text('sha256');
+    const id =
+      facts.text('id') ??
+      facts.text('wasm_registry_id') ??
+      (sha256 ? maps.pluginIdsBySha256?.get(sha256) : undefined);
+    const filename = facts.text('filename')?.replace(/\.wasm$/, '');
+    if (id) add('plugin', id, filename);
+    else if (filename) {
+      targets.push({
+        kind: 'plugin',
+        name: filename,
+        id: null,
+        resolved: true,
+      });
+    }
+    return targets;
+  }
+
+  const principal =
+    (name.startsWith('principal_') ? facts.text('id') : undefined) ??
+    facts.text('principal') ??
+    (entry.principal_id || undefined) ??
+    facts.text('principal_id') ??
+    facts.text('target_principal_id');
+  if (name.startsWith('federation_')) {
+    add('rule', facts.text('rule_id'));
+    add('issuer', facts.text('issuer_id'));
+    add('principal', principal);
+    return targets;
+  }
+  add('principal', principal);
+  add('plugin', facts.text('wasm_registry_id'));
+  const recorded = recordedUpstream(entry);
+  if (recorded && targets.length === 0) {
+    targets.push(upstreamByRecordedValue(recorded, maps));
+  }
+  return targets;
+}
+
+/** The object an entry acted on, named where the lists know the id. */
 export function auditTarget(
   entry: AuditEntryLike,
   parsed: ParsedAction,
   maps: NameMaps,
 ): AuditTarget | null {
-  const param = new Map(parsed.params);
-  const id = param.get('id');
-  if (id && parsed.name.startsWith('upstream_')) {
-    const target = lookup('upstream', id, maps);
-    const recordedName = param.get('name');
-    return !target.resolved && recordedName
-      ? { ...target, name: recordedName, resolved: true }
-      : target;
-  }
-  if (id && parsed.name.startsWith('principal_')) {
-    return lookup('principal', id, maps);
-  }
-  const principalParam = param.get('principal');
-  if (principalParam) return lookup('principal', principalParam, maps);
-  if (entry.principal_id) return lookup('principal', entry.principal_id, maps);
-  // Admin and federation exchange entries without a concrete target store placeholders.
-  if (
-    entry.upstream &&
-    entry.upstream !== 'admin' &&
-    entry.upstream !== 'federation'
-  ) {
-    return upstreamByRecordedValue(entry.upstream, maps);
-  }
-  return null;
+  return auditTargets(entry, parsed, maps)[0] ?? null;
 }
 
-/** Replaces id path segments with entity names the lists know. */
-export function readableRoute(route: string, maps: NameMaps): string {
-  return route.replace(
-    UUID,
-    (id) => maps.upstreams.get(id) ?? maps.principals.get(id) ?? id,
-  );
-}
-
-/** Replaces ids inside a parameter value with known entity names. */
+/** Replaces ids inside a recorded value with known entity names. */
 export function readableValue(value: string, maps: NameMaps): string {
   return value.replace(UUID, (id) => {
-    const name = maps.upstreams.get(id) ?? maps.principals.get(id);
+    const name = [
+      maps.upstreams,
+      maps.principals,
+      maps.plugins,
+      maps.actors,
+      maps.roles,
+      maps.issuers,
+    ]
+      .map((names) => names?.get(id))
+      .find(Boolean);
     return name ? `${name} (${id.slice(0, 8)})` : id;
   });
 }
 
-const CHANGED_NOUN: Record<string, [string, string]> = {
-  fields: ['field', 'fields'],
-  slots: ['slot', 'slots'],
+/** Who made the change, in the words of the console. */
+export function auditActorLabel(entry: AuditEntryLike): string {
+  if (entry.actor_email) return entry.actor_email;
+  if (entry.actor_kind === 'break_glass') return 'The shared admin token';
+  if (entry.actor_kind === 'system' || entry.actor?.startsWith('system:')) {
+    return 'cc-lb';
+  }
+  return entry.actor && entry.actor !== 'unknown'
+    ? entry.actor
+    : 'Someone unknown';
+}
+
+const ACTOR_KIND: Record<string, string> = {
+  human: 'person',
+  service: 'service',
+  break_glass: 'emergency access',
+  system: 'automatic',
+  federated_oidc: 'signed in with an identity provider',
 };
 
-/** One recorded fact for the list's Details column. */
-export interface AuditDetailPart {
-  label: string;
-  value: string;
-}
-
-/**
- * The entry's recorded details in list form: changed field names first
- * ("3 fields: name, enabled, weight"), then the other parameters and payload
- * values. Values that only restate the target (its id or name) are left out;
- * the target has its own column.
- */
-export function auditDetailParts(
-  entry: AuditEntryLike,
-  parsed: ParsedAction,
-  maps: NameMaps,
-  target: AuditTarget | null,
-): AuditDetailPart[] {
-  // The target's own id or name adds nothing next to the Target column.
-  const targetValues = new Set<unknown>(target ? [target.id, target.name] : []);
-  const parts: AuditDetailPart[] = [];
-  for (const [key, value] of parsed.params) {
-    const noun = CHANGED_NOUN[key];
-    if (!noun) continue;
-    const names = value.split(',').filter(Boolean);
-    parts.push({
-      label: `${names.length} ${names.length === 1 ? noun[0] : noun[1]}`,
-      value: names.join(', '),
-    });
-  }
-  for (const [key, value] of parsed.params) {
-    if (CHANGED_NOUN[key] || targetValues.has(value)) continue;
-    parts.push({
-      label: key.replaceAll('_', ' '),
-      value: readableValue(value, maps),
-    });
-  }
-  for (const [key, value] of Object.entries(entry.payload ?? {})) {
-    if (value == null || targetValues.has(value)) continue;
-    // An integer past 2^53 lost its digits in JSON parsing (an unbounded
-    // `until` is u64::MAX); showing the rounded number would misstate it.
-    if (typeof value === 'number' && value > Number.MAX_SAFE_INTEGER) continue;
-    parts.push({
-      label: key.replaceAll('_', ' '),
-      value:
-        typeof value === 'string'
-          ? readableValue(value, maps)
-          : typeof value === 'object'
-            ? JSON.stringify(value)
-            : String(value),
-    });
-  }
-  return parts;
-}
-
-export function auditActorLabel(entry: AuditEntryLike): string {
-  return entry.actor_email || entry.actor || '—';
+export function auditActorKind(entry: AuditEntryLike): string | null {
+  const kind = entry.actor_kind;
+  return kind ? (ACTOR_KIND[kind] ?? kind.replaceAll('_', ' ')) : null;
 }
 
 const RAW_DROP: Record<string, true> = {
@@ -330,4 +458,9 @@ export function cleanAuditPayload(
     out[k] = v;
   }
   return out;
+}
+
+/** The last characters in a key hint; short keys are recorded without them. */
+export function keyEnding(hint: string | null | undefined): string | null {
+  return hint?.match(/\.\.\.([^.]+)$/)?.[1] ?? null;
 }

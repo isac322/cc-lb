@@ -31,6 +31,7 @@ pub struct ShapedRequest {
     upstream_id: Option<uuid::Uuid>,
     gemini_envelope_hook: Option<Arc<dyn GeminiEnvelopeHook>>,
     response_transform_directive: ResponseTransformDirective,
+    keeps_client_trace: bool,
     _seal: crate::private::Seal,
 }
 
@@ -131,6 +132,7 @@ impl ShapedRequestBuilder {
             upstream_id: None,
             gemini_envelope_hook: None,
             response_transform_directive: ResponseTransformDirective::Default,
+            keeps_client_trace: false,
             _seal: crate::private::Seal,
         }
     }
@@ -146,7 +148,10 @@ pub fn shape_request(
     let mut builder = ShapedRequestBuilder {
         _seal: crate::private::Seal,
     };
-    dialect.shape(context, upstream, principal, &mut builder)
+    let mut shaped = dialect.shape(context, upstream, principal, &mut builder)?;
+    // Muse treats trace headers as client identity.
+    shaped.keeps_client_trace = matches!(upstream, Upstream::MuseDirect { .. });
+    Ok(shaped)
 }
 
 /// Request after a signer has consumed and sealed a shaped request.
@@ -158,6 +163,7 @@ pub struct SignedRequest {
     body: Bytes,
     upstream_id: Option<uuid::Uuid>,
     oauth_token_generation: Option<u64>,
+    keeps_client_trace: bool,
     _seal: crate::private::Seal,
 }
 
@@ -171,6 +177,7 @@ impl SignedRequest {
             body: shaped.body,
             upstream_id: shaped.upstream_id,
             oauth_token_generation: None,
+            keeps_client_trace: shaped.keeps_client_trace,
             _seal: crate::private::Seal,
         }
     }
@@ -192,6 +199,12 @@ impl SignedRequest {
     pub fn with_oauth_token_generation(mut self, generation: u64) -> Self {
         self.oauth_token_generation = Some(generation);
         self
+    }
+
+    /// Whether the provider must receive the client's trace headers exactly as
+    /// sent, so the dispatcher neither replaces nor adds them.
+    pub fn keeps_client_trace(&self) -> bool {
+        self.keeps_client_trace
     }
 
     /// Returns the destination URL.

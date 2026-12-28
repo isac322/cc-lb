@@ -203,7 +203,7 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
         2,
     );
     let batch_uri = format!(
-        "/admin/v1/dashboard/usage?range=6h&step=hour&group_by=principal&projection=totals&by_provider=true&providers=anthropic,openai,gemini,xai&principal_id={principal_a}"
+        "/admin/v1/dashboard/usage?range=6h&step=hour&group_by=principal&projection=totals&by_provider=true&providers=anthropic,openai,gemini,xai,muse&principal_id={principal_a}"
     );
     let (status, headers, batch, _) = authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -221,6 +221,7 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
     );
     assert_eq!(batch["providers"]["gemini"]["data"]["observed"], false);
     assert_eq!(batch["providers"]["xai"]["data"]["observed"], false);
+    assert_eq!(batch["providers"]["muse"]["data"]["observed"], false);
 
     // The summary must fail on a rollup error, not emit an empty success.
     let summary_uri = "/admin/v1/dashboard/summary?range=6h&providers=anthropic";
@@ -1347,6 +1348,42 @@ async fn summary_error_rate_excludes_client_navigation_statuses() {
     assert_eq!(body["totals"]["error_rate"], 0.2);
 }
 
+async fn summary_counts_failed_websocket_sessions_as_errors() {
+    let clock = test_clock();
+    let (_dir, storage) = temp_storage_with_clock(clock.clone()).await;
+    for (request_id, error_code) in [
+        ("live-ok", None),
+        ("live-client-left", Some("client_closed_request")),
+        ("live-provider-failed", Some("upstream_5xx")),
+        ("live-limit", Some("limit_exceeded")),
+    ] {
+        let mut event = usage_event(
+            TEST_NOW_UNIX_SECS - 120,
+            request_id,
+            Uuid::from_u128(0x130004),
+            "live",
+            0,
+        );
+        event.status = 101;
+        event.error_code = error_code.map(str::to_owned);
+        storage.append_request_event(&event).await.unwrap();
+    }
+    storage.rollup_usage_once().await.unwrap();
+    let admin_app = app(test_state_with_clock(
+        Config::default(),
+        Some(storage),
+        clock,
+    ));
+    for range in ["1h", "24h"] {
+        let uri = format!("/admin/v1/dashboard/summary?range={range}");
+        let (status, _, body, _) = authed_json(admin_app.clone(), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(body["totals"]["request_count"], 4, "{uri}");
+        assert_eq!(body["totals"]["error_count"], 2, "{uri}");
+        assert_eq!(body["totals"]["error_rate"], 0.5, "{uri}");
+    }
+}
+
 async fn summary_captured_provider_scope_matches_global_error_oracle() {
     let clock = test_clock();
     let (_dir, storage) = temp_storage_with_clock(clock.clone()).await;
@@ -2251,7 +2288,7 @@ async fn dashboard_scoped_usage_rollups_postgres() {
 
 #[tokio::test]
 async fn dashboard_principal_totals_postgres_matches_raw_projection() {
-    use cc_lb_storage_api::{MetaStore, PrincipalUsageScope};
+    use cc_lb_storage_api::{MetaStore, PrincipalUsageScope, UsageRollupGrouping};
 
     let Ok(url) = std::env::var("CI_POSTGRES_URL") else {
         eprintln!("skip: CI_POSTGRES_URL not set");
@@ -2370,6 +2407,77 @@ async fn dashboard_principal_totals_postgres_matches_raw_projection() {
             assert!(zero_requests.get("cost_input_micros").is_none());
         }
     }
+    let collapsed = |grouping| {
+        storage.query_collapsed_usage_rollups(
+            UsageRollupResolution::Hour,
+            (start, end),
+            None,
+            None,
+            grouping,
+        )
+    };
+    let buckets = collapsed(UsageRollupGrouping::Bucket)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].bucket_start, start);
+    let upstreams = collapsed(UsageRollupGrouping::Upstream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(upstreams.len(), 3);
+    // Raw rows back the full projection, so it is the reference for both groupings.
+    for group in ["upstream", "provider"] {
+        for suffix in [
+            "",
+            "&providers=gemini",
+            "&providers=xai",
+            "&principal_id=Case",
+            "&principal_id=missing",
+        ] {
+            let base =
+                format!("/admin/v1/dashboard/usage?range=1h&step=hour&group_by={group}{suffix}");
+            let (raw_status, _, raw, _) = authed_json(
+                admin_app.clone(),
+                "GET",
+                &format!("{base}&projection=full"),
+                None,
+            )
+            .await;
+            let (status, _, total, _) = authed_json(
+                admin_app.clone(),
+                "GET",
+                &format!("{base}&projection=totals"),
+                None,
+            )
+            .await;
+            assert_eq!((raw_status, status), (StatusCode::OK, StatusCode::OK));
+            assert_eq!(total, raw, "{group}{suffix}");
+        }
+    }
+    let (status, _, summary, _) = authed_json(
+        admin_app.clone(),
+        "GET",
+        "/admin/v1/dashboard/summary?range=24h",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["totals"]["request_count"], 4);
+    assert_eq!(summary["totals"]["input_tokens"], 21);
+    assert_eq!(summary["totals"]["virtual_cost_micros"], 13);
+    assert_eq!(summary["totals"]["avg_latency_ms"], 35.0);
+    let last = summary["sparkline"]["buckets"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(last["bucket_start_unix_secs"], start);
+    assert_eq!(last["latency_ms_min"], 20);
+    assert_eq!(last["latency_ms_max"], 50);
+    assert_eq!(last["pricing_completeness"], "partial");
+
     // Use a fresh owner so provider cache entries from the single-family reads cannot
     // satisfy the union request.
     let union_storage = Arc::new(cc_lb_storage_postgres::PostgresStorage::new(
@@ -2470,5 +2578,6 @@ async fn dashboard_usage_suite_part_2() {
 #[tokio::test]
 async fn dashboard_usage_suite_part_3() {
     summary_anthropic_without_excluded_statuses_is_unchanged().await;
+    summary_counts_failed_websocket_sessions_as_errors().await;
     summary_captured_provider_scope_matches_global_error_oracle().await;
 }

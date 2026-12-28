@@ -61,7 +61,7 @@ impl ResponsesRequestBodyError {
         provider: cc_lb_domain::Provider,
     ) -> Response<Body> {
         match self {
-            Self::TooLarge => super::body_too_large_response(provider),
+            Self::TooLarge => super::body_too_large_response(provider, "/v1/responses"),
             Self::InvalidEncoding => {
                 let mut response = cc_lb_engine::provider_scope_error_response(
                     provider,
@@ -180,7 +180,9 @@ fn should_normalize(request: &Request<Bytes>) -> bool {
             .is_none_or(|scope| {
                 matches!(
                     scope.0,
-                    cc_lb_domain::Provider::Openai | cc_lb_domain::Provider::Xai
+                    cc_lb_domain::Provider::Openai
+                        | cc_lb_domain::Provider::Xai
+                        | cc_lb_domain::Provider::Muse
                 )
             })
 }

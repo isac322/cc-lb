@@ -68,7 +68,7 @@ fn builtin_subscription_preference_entry_synthesizes_metadata() {
     assert_eq!(entry.supported_slots, vec![PluginSlotKind::Router]);
     assert_eq!(
         metadata.purpose,
-        "Prefer subscription/OAuth upstreams while quota appears alive; use API-key upstreams only when subscription candidates are exhausted."
+        "Prefer subscriptions with remaining quota. For Gemini generation, prefer the remaining API keys with the most expected cached input after all filters run."
     );
     assert!(metadata.keeps.contains("OAuth candidates"));
     assert!(metadata.drops.contains("API-key candidates"));

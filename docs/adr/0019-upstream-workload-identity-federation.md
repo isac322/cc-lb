@@ -22,6 +22,7 @@ Preserve the wire-stable `UpstreamKind` enum (`cc-lb-plugin-wire` ABI stability)
   - `(VertexCredential, Wif)`: `live_eligible() == true` (Gemini Live WebSocket eligible), uses `GoogleSts` (`POST https://sts.googleapis.com/v1/token` + optional IAM `:generateAccessToken`) or `GoogleDirectMetadata` (`169.254.169.254` `/token` without STS hop).
   - `(GeminiApiKey, Wif)`: `live_eligible() == false` (Gemini Live WebSocket does not accept WIF OAuth bearer tokens cleanly on Gemini API key upstreams; standard Gemini REST paths use the bearer minter when enabled).
   - `xAI`: WIF is not offered (`wif_descriptors` empty).
+- `Muse`: WIF is not offered (`wif_descriptors` empty). Meta documents no workload token exchange; see [ADR 0020](0020-muse-provider.md).
 
 ### 2. Two-Stage Crate & Runtime Split
 

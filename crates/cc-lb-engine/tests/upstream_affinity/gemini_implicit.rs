@@ -6,6 +6,374 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const PATH: &str = "/v1beta/models/gemini-helium:generateContent";
 
+// Independent synthetic provider: only an exact earlier input on the actual
+// destination counts. No access to the engine's cache index or predictions.
+#[derive(Default)]
+struct ProjectReplay {
+    state: Mutex<HashMap<String, Vec<Value>>>,
+    calls: Mutex<Vec<(String, usize, usize)>>,
+}
+
+#[async_trait]
+impl UpstreamDispatch for ProjectReplay {
+    async fn dispatch(&self, request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+        let project = request.url().to_string();
+        let body: Value = serde_json::from_slice(request.body()).unwrap();
+        let input = body["contents"].as_array().unwrap();
+        let prompt = 8800 + 1000 * (input.len() / 2);
+        let mut state = self.state.lock().unwrap();
+        let previous = state.entry(project.clone()).or_default();
+        let read = if !previous.is_empty() && input.starts_with(previous) {
+            let old = 8800 + 1000 * (previous.len() / 2);
+            if prompt - old >= 2050 {
+                old
+            } else {
+                old - 2050
+            }
+        } else {
+            0
+        };
+        previous.clone_from(input);
+        self.calls.lock().unwrap().push((project, prompt, read));
+        let mut usage =
+            json!({"promptTokenCount":prompt,"candidatesTokenCount":1,"totalTokenCount":prompt+1});
+        if read > 0 {
+            usage["cachedContentTokenCount"] = json!(read);
+        }
+        Ok(Response::builder().header(CONTENT_TYPE,"application/json").body(Body::from(json!({
+            "candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"OK"}]}}],
+            "usageMetadata":usage
+        }).to_string())).unwrap())
+    }
+}
+
+fn filter_view(
+    terminal: cc_lb_domain::TerminalStrategy,
+    filters: Vec<Arc<dyn cc_lb_routing::FilterPlugin>>,
+) -> Arc<cc_lb_control::api_keys::principal_view::PrincipalView> {
+    use cc_lb_control::api_keys::principal_view::{
+        DialectCache, PrincipalView, RouterPipelineCache,
+    };
+    let pipeline = Arc::new(RouterPipelineCache {
+        user_filters: filters,
+        ..RouterPipelineCache::empty(terminal)
+    });
+    Arc::new(PrincipalView::for_tests(
+        "principal-test",
+        true,
+        vec!["*".to_owned()],
+        Vec::new(),
+        HashMap::from([(
+            "principal-test".to_owned(),
+            (Some(pipeline), DialectCache::Inherit),
+        )]),
+    ))
+}
+
+fn policy_proxy(
+    clock: Arc<TestClock>,
+    principal: Arc<cc_lb_control::api_keys::principal_view::PrincipalView>,
+    sink: Arc<GeminiSink>,
+    dispatch: Arc<dyn UpstreamDispatch>,
+) -> Lifecycle {
+    let authn = TestAuthn::with_principal_view(TestState::default(), principal.clone());
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(authn.clone()))
+        .principal_view(principal)
+        .upstream_records(vec![
+            gemini_upstream_record(Uuid::from_u128(1), "a", true),
+            gemini_upstream_record(Uuid::from_u128(2), "b", true),
+            gemini_upstream_record(Uuid::from_u128(3), "c", true),
+        ])
+        .prompt_cache_observation_sink(sink)
+        .build();
+    Lifecycle::new_with_dynamic_view(
+        authn.authn,
+        Arc::new(DynamicViewHolder::new(view)),
+        dispatch,
+        LifecycleConfig::default(),
+        clock,
+    )
+}
+
+struct Restriction {
+    excluded: Uuid,
+    until_ms: u64,
+    calls: Mutex<Vec<u64>>,
+}
+
+impl cc_lb_routing::FilterPlugin for Restriction {
+    fn plugin_id(&self) -> Uuid {
+        Uuid::from_u128(987)
+    }
+    fn plugin_name(&self) -> &str {
+        "restriction"
+    }
+    fn filter(
+        &self,
+        ctx: &cc_lb_routing::RoutingContext,
+        _: &cc_lb_domain::Principal,
+        candidates: &[cc_lb_domain::UpstreamCandidate],
+    ) -> Result<cc_lb_routing::FilterOutput, cc_lb_routing::FilterError> {
+        self.calls.lock().unwrap().push(ctx.now_unix_millis);
+        Ok(cc_lb_routing::FilterOutput {
+            kept_upstream_ids: candidates
+                .iter()
+                .map(|u| u.upstream_id)
+                .filter(|id| *id != self.excluded || ctx.now_unix_millis >= self.until_ms)
+                .collect(),
+            reason: "test restriction".into(),
+            per_candidate_reasons: vec![],
+            subscription_preference: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn gemini_paired_policy_replay() {
+    use cc_lb_domain::TerminalStrategy::{FirstPick, Random};
+    for (terminal, session) in [(Random, false), (FirstPick, false), (Random, true)] {
+        let mut arms = Vec::new();
+        for enabled in [true, false] {
+            let principal = if enabled {
+                sub_pref_view_with_terminal(terminal.clone())
+            } else {
+                filter_view(terminal.clone(), vec![])
+            };
+            let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+            let dispatch = Arc::new(ProjectReplay::default());
+            let sink = Arc::new(GeminiSink::default());
+            let mut proxy = policy_proxy(clock.clone(), principal, sink.clone(), dispatch.clone());
+            for root in 0..2 {
+                let mut contents = vec![
+                    json!({"role":"user","parts":[{"text":format!("{root} {}", " oak".repeat(8800))}]}),
+                ];
+                for turn in 0..8 {
+                    let seed: [u8; 32] = Sha256::digest(format!("0/{root}/{turn}")).into();
+                    proxy = proxy.with_terminal_rng_seed(seed);
+                    let mut req = provider_request(
+                        cc_lb_domain::Provider::Gemini,
+                        PATH,
+                        json!({"contents":contents}),
+                    );
+                    if session {
+                        req.headers_mut()
+                            .insert("x-session-id", format!("session-{root}").parse().unwrap());
+                    }
+                    let (status, _, body) =
+                        collect_body(handle_authenticated(&proxy, req).await.unwrap()).await;
+                    assert_eq!(status, StatusCode::OK);
+                    let reply: Value = serde_json::from_slice(&body).unwrap();
+                    contents.push(reply["candidates"][0]["content"].clone());
+                    contents.push(json!({"role":"user","parts":[{"text":" ice".repeat(1000)}]}));
+                    clock.advance_secs(15);
+                }
+            }
+            assert_eq!(sink.hints.lock().unwrap().len(), 16);
+            arms.push(std::mem::take(&mut *dispatch.calls.lock().unwrap()));
+        }
+        for (i, (_, _, read)) in arms[0].iter().enumerate() {
+            assert_eq!(*read > 0, i % 8 != 0);
+        }
+        if session || terminal == FirstPick {
+            assert_eq!(arms[0], arms[1]);
+        } else {
+            let cost = |arm: &[(String, usize, usize)]| {
+                arm.iter()
+                    .map(|(_, prompt, read)| prompt * 100 - read * 95)
+                    .sum::<usize>()
+            };
+            assert!(cost(&arms[0]) < cost(&arms[1]));
+            assert!(
+                arms[1]
+                    .iter()
+                    .enumerate()
+                    .any(|(i, (_, _, read))| i % 8 != 0 && *read == 0)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_final_survivors_can_win_and_custom_only_chains_keep_their_order() {
+    use cc_lb_domain::TerminalStrategy::FirstPick;
+    use cc_lb_engine::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
+    use cc_lb_routing::FilterPlugin;
+    for order in ["before", "after", "alone"] {
+        let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+        let sink = Arc::new(GeminiSink::default());
+        let reply = |n| {
+            ResponseSpec::Json(
+                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":n,"cachedContentTokenCount":6000}}),
+            )
+        };
+        let dispatch =
+            RecordingDispatch::with_responses(vec![reply(9000), reply(16000), reply(16000)]);
+        let prime = policy_proxy(
+            clock.clone(),
+            filter_view(FirstPick, vec![]),
+            sink.clone(),
+            dispatch.clone(),
+        );
+        let mut body = json!({"contents":[{"role":"user","parts":[{"text":" ice".repeat(9000)}]}]});
+        for n in [1, 2] {
+            prime
+                .upstream_availability()
+                .record_rate_limit(Uuid::from_u128(n), Duration::from_secs(1));
+        }
+        generate_at(&prime, PATH, &body).await;
+        clock.advance_secs(2);
+        body["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","parts":[{"text":" sky".repeat(7000)}]}));
+        generate_at(&prime, PATH, &body).await;
+        let builtin: Arc<dyn FilterPlugin> =
+            Arc::new(SubscriptionPreferenceFilter::with_clock(clock.clone()));
+        let restriction: Arc<dyn FilterPlugin> = Arc::new(Restriction {
+            excluded: Uuid::from_u128(1),
+            until_ms: u64::MAX,
+            calls: Mutex::default(),
+        });
+        let filters = match order {
+            "before" => vec![builtin, restriction],
+            "after" => vec![restriction, builtin],
+            _ => vec![restriction],
+        };
+        let proxy = policy_proxy(
+            clock,
+            filter_view(FirstPick, filters),
+            sink,
+            dispatch.clone(),
+        );
+        generate_at(&proxy, PATH, &body).await;
+        let expected = if order == "alone" { "b" } else { "c" };
+        assert_eq!(
+            dispatch.urls.lock().unwrap()[2],
+            format!("http://{expected}.local{PATH}"),
+            "{order}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_quota_fallback_prefers_a_warm_key_until_oauth_recovers() {
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let sink = Arc::new(GeminiSink::default());
+    let reply = ResponseSpec::Json(
+        json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9000,"cachedContentTokenCount":6900}}),
+    );
+    let dispatch = RecordingDispatch::with_responses(vec![reply; 3]);
+    let principal = sub_pref_principal_view();
+    let authn = TestAuthn::with_principal_view(TestState::default(), principal.clone());
+    let quota = Arc::new(QaSubscriptionQuotaCache::default());
+    let mut oauth = gemini_upstream_record(Uuid::from_u128(3), "sub", true);
+    oauth.kind = UpstreamKind::GeminiOauth;
+    let set_quota = |utilization, status| {
+        quota.snapshots.lock().unwrap().insert(
+            Uuid::from_u128(3),
+            ["gemini_5h", "gemini_7d"]
+                .map(|window| {
+                    QaSubscriptionQuotaCache::snapshot_with_utilization(
+                        window,
+                        utilization,
+                        status,
+                        7200,
+                    )
+                })
+                .to_vec(),
+        );
+    };
+    set_quota(1.0, "rejected");
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(authn.clone()))
+        .principal_view(principal)
+        .upstream_records(vec![
+            gemini_upstream_record(Uuid::from_u128(1), "cold", true),
+            gemini_upstream_record(Uuid::from_u128(2), "warm", true),
+            oauth,
+        ])
+        .subscription_quota_cache(quota.clone())
+        .prompt_cache_observation_sink(sink)
+        .build();
+    let proxy = Lifecycle::new_with_dynamic_view(
+        authn.authn,
+        Arc::new(DynamicViewHolder::new(view)),
+        dispatch.clone(),
+        LifecycleConfig::default(),
+        clock.clone(),
+    );
+    proxy
+        .upstream_availability()
+        .record_rate_limit(Uuid::from_u128(1), Duration::from_secs(1));
+    let path = "/v1beta/models/gemini-2.5-pro:generateContent";
+    let body = json!({"contents":[{"role":"user","parts":[{"text":" oak".repeat(9000)}]}]});
+    generate_at(&proxy, path, &body).await;
+    clock.advance_secs(2);
+    generate_at(&proxy, path, &body).await;
+    set_quota(0.1, "allowed");
+    generate_at(&proxy, path, &body).await;
+    assert_eq!(
+        *dispatch.urls.lock().unwrap(),
+        [
+            format!("http://warm.local{path}"),
+            format!("http://warm.local{path}"),
+            format!("http://sub.local{path}")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn retry_rechecks_the_host_clock_after_a_deadline() {
+    struct AdvancingDispatch(Arc<TestClock>, Arc<RecordingDispatch>);
+    #[async_trait]
+    impl UpstreamDispatch for AdvancingDispatch {
+        async fn dispatch(&self, request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+            self.0.advance(Duration::from_millis(1));
+            self.1.dispatch(request).await
+        }
+    }
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let recording = RecordingDispatch::with_responses(vec![
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![("retry-after", "2")],
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}),
+        ),
+        ResponseSpec::Json(json!({"candidates":[{"finishReason":"STOP"}]})),
+    ]);
+    let deadline = TEST_NOW_UNIX_SECS * 1000 + 1;
+    let filter = Arc::new(Restriction {
+        excluded: Uuid::from_u128(2),
+        until_ms: deadline,
+        calls: Mutex::default(),
+    });
+    let principal = filter_view(
+        cc_lb_domain::TerminalStrategy::FirstPick,
+        vec![filter.clone()],
+    );
+    let proxy = policy_proxy(
+        clock.clone(),
+        principal,
+        Arc::default(),
+        Arc::new(AdvancingDispatch(clock, recording.clone())),
+    );
+    generate_at(
+        &proxy,
+        PATH,
+        &json!({"contents":[{"parts":[{"text":"go"}]}]}),
+    )
+    .await;
+    assert_eq!(*filter.calls.lock().unwrap(), [deadline - 1, deadline]);
+    assert_eq!(
+        *recording.urls.lock().unwrap(),
+        [
+            format!("http://a.local{PATH}"),
+            format!("http://b.local{PATH}")
+        ]
+    );
+}
+
 #[derive(Default)]
 struct GeminiSink {
     index: GeminiIndex,
@@ -553,4 +921,120 @@ async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuati
             (second_url, continuation),
         ]
     );
+}
+
+#[tokio::test]
+async fn another_models_429_does_not_move_a_warm_conversation() {
+    const OTHER: &str = "/v1beta/models/gemini-4-neon:generateContent";
+    let ok = |prompt: u64, read: u64| {
+        ResponseSpec::Json(json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":prompt,"candidatesTokenCount":1,
+                "totalTokenCount":prompt + 1,"cachedContentTokenCount":read}
+        }))
+    };
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let recording = RecordingDispatch::with_responses(vec![
+        ok(9_000, 0),
+        ok(9_000, 9_000),
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![],
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}),
+        ),
+        ok(10, 0),
+        ok(10_000, 9_000),
+        ok(10, 0),
+        ok(10, 0),
+    ]);
+    let proxy = policy_proxy(
+        clock.clone(),
+        sub_pref_view_with_terminal(cc_lb_domain::TerminalStrategy::FirstPick),
+        Arc::new(GeminiSink::default()),
+        recording.clone(),
+    );
+    let other = json!({"contents":[{"role":"user","parts":[{"text":"go"}]}]});
+    let mut contents = vec![json!({"role":"user","parts":[{"text":" oak".repeat(9_000)}]})];
+    for _ in 0..2 {
+        generate_at(&proxy, PATH, &json!({"contents":contents})).await;
+        clock.advance_secs(5);
+    }
+    generate_at(&proxy, OTHER, &other).await;
+    clock.advance_secs(5);
+    contents.push(json!({"role":"model","parts":[{"text":"OK"}]}));
+    contents.push(json!({"role":"user","parts":[{"text":" ice".repeat(1_000)}]}));
+    generate_at(&proxy, PATH, &json!({"contents":contents})).await;
+    // The rejected model keeps its own cooldown, which the other model's success did not clear.
+    clock.advance_secs(54);
+    generate_at(&proxy, OTHER, &other).await;
+    clock.advance_secs(1);
+    generate_at(&proxy, OTHER, &other).await;
+    let url = |host: &str, path: &str| format!("http://{host}.local{path}");
+    assert_eq!(
+        *recording.urls.lock().unwrap(),
+        [
+            url("a", PATH),
+            url("a", PATH),
+            url("a", OTHER),
+            url("b", OTHER),
+            url("a", PATH),
+            url("b", OTHER),
+            url("a", OTHER),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn retry_prefers_the_shortest_cooldown_over_a_warm_cooling_peer() {
+    let limited = |secs: &'static str| {
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![("retry-after", secs)],
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}),
+        )
+    };
+    let ok = || {
+        ResponseSpec::Json(json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":9_000,"candidatesTokenCount":1,
+                "totalTokenCount":9_001,"cachedContentTokenCount":9_000}
+        }))
+    };
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let recording = RecordingDispatch::with_responses(vec![
+        // C serves the conversation and becomes warm.
+        limited("1"),
+        limited("1"),
+        ok(),
+        // An unrelated request leaves A ready soon, B later, and C much later.
+        limited("1"),
+        limited("10"),
+        limited("290"),
+        // The conversation tries A, then must not wait on C.
+        limited("1"),
+        ok(),
+    ]);
+    let proxy = policy_proxy(
+        clock.clone(),
+        sub_pref_view_with_terminal(cc_lb_domain::TerminalStrategy::FirstPick),
+        Arc::new(GeminiSink::default()),
+        recording.clone(),
+    );
+    let conversation =
+        json!({"contents":[{"role":"user","parts":[{"text":" oak".repeat(9_000)}]}]});
+    let unrelated = json!({"contents":[{"role":"user","parts":[{"text":"go"}]}]});
+    for body in [&conversation, &unrelated, &conversation] {
+        let request = provider_request(cc_lb_domain::Provider::Gemini, PATH, body.clone());
+        collect_body(handle_authenticated(&proxy, request).await.unwrap()).await;
+        clock.advance_secs(2);
+    }
+    assert!(proxy.upstream_availability().is_fast_all_healthy());
+    let hosts: Vec<_> = recording
+        .urls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|url| url.trim_start_matches("http://")[..1].to_owned())
+        .collect();
+    assert_eq!(hosts, ["a", "b", "c", "a", "b", "c", "a", "b"]);
 }

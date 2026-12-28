@@ -449,3 +449,37 @@ fn invalid_public_proxy_url_fails_validation_and_valid_urls_pass() {
         );
     }
 }
+
+#[test]
+fn start_refuses_pool_settings_no_connection_can_be_made_with() {
+    for (field, config) in [
+        (
+            "storage.path",
+            "[storage]\nkind = \"sqlite\"\npath = \"\"\n",
+        ),
+        ("aead.key_env", "[aead]\nkey_env = \"\"\n"),
+        (
+            "scheduler.separate_pool.acquire_timeout_secs",
+            "[scheduler.separate_pool]\nacquire_timeout_secs = 0\n",
+        ),
+        (
+            "storage.pool.max_connections",
+            "[storage]\nkind = \"postgres\"\nurl = \"postgres://db/cc_lb\"\npool = { max_connections = 0 }\n",
+        ),
+    ] {
+        let (_dir, path) = crate::common::temp_config(config);
+        let error = Config::load(&path).unwrap_err().to_string();
+        assert!(error.starts_with(field), "{field}: {error}");
+    }
+}
+
+#[test]
+fn otlp_endpoint_without_a_scheme_needs_the_exporter_to_be_insecure() {
+    let (_dir, path) =
+        crate::common::temp_config("[observability]\notlp_endpoint = \"otel:4317\"\n");
+    let error = Config::load(&path).unwrap_err().to_string();
+    assert!(error.starts_with("observability.otlp_endpoint"), "{error}");
+
+    let _insecure = EnvGuard::set("OTEL_EXPORTER_OTLP_TRACES_INSECURE", "True");
+    Config::load(&path).expect("the exporter reads it as http://otel:4317");
+}

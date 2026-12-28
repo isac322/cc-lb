@@ -1,214 +1,156 @@
 // @vitest-environment jsdom
-import { cleanup, render, renderHook, screen } from '@testing-library/react';
-import type { ReactNode } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Upstream } from '../../lib/api';
-import { type Principal, usePrincipals, useUpstreams } from '../../lib/queries';
-import { pendingQuery, successQuery } from '../../lib/test-utils/hook-results';
-import { FirstRunChecklist, useFirstRunIncomplete } from './FirstRunChecklist';
+import { cleanup, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  overviewServer,
+  renderOverview,
+} from '../../lib/test-utils/overviewPage';
+import { Answer, upstreamOf } from '../../lib/test-utils/upstreamsPage';
 
-vi.mock('@tanstack/react-router', () => ({
-  Link: ({
-    to,
-    search,
-    children,
-    ...rest
-  }: {
-    to: string;
-    search?: Record<string, string>;
-    children?: ReactNode;
-  }) => (
-    <a
-      href={search ? `${to}?${new URLSearchParams(search).toString()}` : to}
-      {...rest}
-    >
-      {children}
-    </a>
-  ),
-}));
+const claude = upstreamOf('anthropic_api_key', 'claude-key');
+const alice = { p1: 'Alice' };
 
-vi.mock('../../lib/queries', () => ({
-  usePrincipals: vi.fn(),
-  useUpstreams: vi.fn(),
-}));
+/** The keys of the principal `p1`, one per revocation time. */
+const keys = (...revoked: (number | null)[]) => ({
+  'principals/p1/keys': () => ({
+    keys: revoked.map((revoked_at_unix_secs, index) => ({
+      id: `k${index}`,
+      revoked_at_unix_secs,
+    })),
+  }),
+});
+const answered = {
+  'events/recent': () => ({
+    events: [
+      {
+        event_id: 'e',
+        request_id: 'r',
+        ts: 1,
+        ts_ms: 1000,
+        status: 200,
+        duration_ms: 1,
+      },
+    ],
+    count: 1,
+    limit: 1,
+    observed: true,
+  }),
+};
 
-type UpstreamsData = { upstreams: Upstream[] };
-type PrincipalsData = { principals: Principal[] };
+/** The step that comes next, once the list says `progress`. */
+async function nextStep(progress: string) {
+  await screen.findByText(progress);
+  const step = screen
+    .getByTestId('first-run')
+    .querySelector<HTMLElement>('[aria-current="step"]');
+  if (!step) throw new Error('No step is next');
+  return within(step);
+}
 
-function upstream(overrides: Partial<Upstream> = {}): Upstream {
-  return {
-    id: 'upstream-1',
-    name: 'Upstream',
-    kind: 'anthropic_api_key',
-    enabled: true,
-    base_url: null,
-    api_key_access: null,
-    warmup_enabled: false,
-    warmup_dialect_plugin: null,
-    spec_revision: 1,
-    status: {
-      last_apply_error: null,
-      last_apply_at_unix_secs: null,
-      last_warmup_at_unix_secs: null,
+beforeEach(() => {
+  vi.stubGlobal(
+    'EventSource',
+    class {
+      close() {}
+      addEventListener() {}
     },
-    ...overrides,
-  };
-}
-
-function principal(overrides: Partial<Principal> = {}): Principal {
-  return {
-    id: 'principal-1',
-    name: 'Principal',
-    kind: 'machine',
-    enabled: true,
-    revision: 1,
-    allowed_models: [],
-    allowed_upstreams: [],
-    default_limits: [],
-    ...overrides,
-  };
-}
-
+  );
+});
 afterEach(() => {
   cleanup();
-  vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('FirstRunChecklist', () => {
-  it('describes an upstream as a provider credential and keeps the new-upstream action', () => {
-    vi.mocked(useUpstreams).mockReturnValue({
-      data: { upstreams: [] },
-    } as never);
-    vi.mocked(usePrincipals).mockReturnValue({
-      data: { principals: [] },
-    } as never);
-
-    render(<FirstRunChecklist requestSeen={false} />);
-
+  it('starts with an upstream', async () => {
+    overviewServer();
+    await renderOverview();
+    const step = await nextStep('0 of 4 done');
     expect(
-      screen.getByText(
-        'A provider credential the pool routes requests through.',
-      ),
-    ).toBeDefined();
-    expect(
-      screen.getByRole('link', { name: 'New upstream' }).getAttribute('href'),
+      step.getByRole('link', { name: 'Add upstream' }).getAttribute('href'),
     ).toBe('/upstreams?action=new');
   });
 
-  it.each<Upstream['kind']>([
-    'anthropic_api_key',
-    'anthropic_oauth',
-    'openai_api_key',
-    'openai_oauth',
-    'gemini_api_key',
-    'gemini_oauth',
-  ])(
-    'does not show setup when a %s upstream exists in the overview',
-    (kind) => {
-      vi.mocked(useUpstreams).mockReturnValue(
-        successQuery<UpstreamsData>({ upstreams: [upstream({ kind })] }),
-      );
-      vi.mocked(usePrincipals).mockReturnValue(
-        successQuery<PrincipalsData>({ principals: [] }),
-      );
-
-      const { container } = render(<FirstRunChecklist requestSeen={false} />);
-
-      expect(container.textContent).toBe('');
-    },
-  );
-
-  it('shows all three steps when only other providers have upstreams', () => {
-    vi.mocked(useUpstreams).mockReturnValue(
-      successQuery<UpstreamsData>({
-        upstreams: [upstream({ kind: 'anthropic_oauth' })],
-      }),
-    );
-    vi.mocked(usePrincipals).mockReturnValue(
-      successQuery<PrincipalsData>({ principals: [principal()] }),
-    );
-
-    render(<FirstRunChecklist requestSeen={false} scopedProvider="openai" />);
-
+  it('then asks for a principal, then for its key', async () => {
+    const server = overviewServer({ upstreams: [claude] });
+    const { unmount } = await renderOverview();
+    const principal = await nextStep('1 of 4 done');
     expect(
-      screen.getByRole('heading', { name: 'Set up the pool' }),
-    ).toBeDefined();
-    expect(screen.getByText('Add an upstream')).toBeDefined();
-    expect(screen.getByText('Create a principal')).toBeDefined();
-    expect(
-      screen.getByText('Issue a proxy key and send a request'),
-    ).toBeDefined();
+      principal
+        .getByRole('link', { name: 'Add principal' })
+        .getAttribute('href'),
+    ).toBe('/principals?action=new');
+    unmount();
+
+    // A revoked key opens nothing.
+    server.principals = alice;
+    Object.assign(server.replies, keys(1));
+    await renderOverview();
+    const key = await nextStep('2 of 4 done');
+    const href = key
+      .getByRole('link', { name: 'Issue key for Alice' })
+      .getAttribute('href');
+    expect(href).toContain('selectedId=p1');
+    expect(href).toContain('dialog=issue-key');
   });
 
-  it.each(['upstreams', 'principals', 'requests'])(
-    'renders nothing while %s are loading',
-    (source) => {
-      vi.mocked(useUpstreams).mockReturnValue(
-        source === 'upstreams'
-          ? pendingQuery<UpstreamsData>()
-          : successQuery<UpstreamsData>({ upstreams: [] }),
-      );
-      vi.mocked(usePrincipals).mockReturnValue(
-        source === 'principals'
-          ? pendingQuery<PrincipalsData>()
-          : successQuery<PrincipalsData>({ principals: [] }),
-      );
+  it('ends with the client, and leaves after the first answered request', async () => {
+    const server = overviewServer({
+      upstreams: [claude],
+      principals: alice,
+      replies: keys(1, null),
+    });
+    const { unmount } = await renderOverview();
+    const client = await nextStep('3 of 4 done');
+    expect(
+      client.getByRole('link', { name: 'Open Connect' }).getAttribute('href'),
+    ).toBe('/connect');
+    unmount();
 
-      const { container } = render(
-        <FirstRunChecklist
-          requestSeen={source === 'requests' ? undefined : false}
-        />,
-      );
-
-      expect(container.textContent).toBe('');
-    },
-  );
-});
-
-describe('useFirstRunIncomplete', () => {
-  it('waits for upstream inventory without depending on principal or request data', () => {
-    vi.mocked(useUpstreams).mockReturnValue(pendingQuery<UpstreamsData>());
-    const { result, rerender } = renderHook(() => useFirstRunIncomplete());
-
-    expect(result.current).toBeUndefined();
-    vi.mocked(useUpstreams).mockReturnValue(
-      successQuery<UpstreamsData>({
-        upstreams: [upstream({ kind: 'openai_api_key' })],
-      }),
+    Object.assign(server.replies, answered);
+    await renderOverview();
+    await screen.findByRole('heading', { name: 'Pool usage' });
+    await vi.waitFor(() =>
+      expect(
+        server.requests.some(
+          ({ path, url }) =>
+            path === 'events/recent' &&
+            url.searchParams.get('status_class') === '2xx',
+        ),
+      ).toBe(true),
     );
-    rerender();
-
-    expect(result.current).toBe(false);
-    expect(usePrincipals).not.toHaveBeenCalled();
+    expect(screen.queryByText('Set up cc-lb')).toBeNull();
   });
 
-  it.each([
-    { scope: undefined, kind: 'gemini_oauth', incomplete: false },
-    { scope: 'anthropic', kind: 'anthropic_api_key', incomplete: false },
-    { scope: 'openai', kind: 'openai_oauth', incomplete: false },
-    { scope: 'gemini', kind: 'gemini_api_key', incomplete: false },
-    { scope: 'openai', kind: 'anthropic_oauth', incomplete: true },
-    { scope: 'gemini', kind: 'openai_api_key', incomplete: true },
-  ] as const)(
-    'gates $scope with $kind: $incomplete',
-    ({ scope, kind, incomplete }) => {
-      vi.mocked(useUpstreams).mockReturnValue(
-        successQuery<UpstreamsData>({ upstreams: [upstream({ kind })] }),
-      );
+  it('comes back when the last upstream is gone, whatever once succeeded', async () => {
+    overviewServer({
+      principals: alice,
+      replies: { ...keys(null), ...answered },
+    });
+    await renderOverview();
+    const step = await nextStep('3 of 4 done');
+    expect(step.getByRole('link', { name: 'Add upstream' })).toBeDefined();
+  });
 
-      const { result } = renderHook(() => useFirstRunIncomplete(scope));
+  it('says that a list could not be read instead of asking for the step again', async () => {
+    const server = overviewServer({
+      replies: { principals: new Answer(500, { error: 'internal' }) },
+    });
+    await renderOverview();
+    expect(await screen.findByText('Could not load principals')).toBeDefined();
+    expect(screen.queryByTestId('first-run')).toBeNull();
+    server.replies.principals = { principals: [] };
+    screen.getByRole('button', { name: 'Retry' }).click();
+    await nextStep('0 of 4 done');
+  });
 
-      expect(result.current).toBe(incomplete);
-    },
-  );
-
-  it('gates an empty inventory', () => {
-    vi.mocked(useUpstreams).mockReturnValue(
-      successQuery<UpstreamsData>({ upstreams: [] }),
-    );
-
-    const { result } = renderHook(() => useFirstRunIncomplete());
-
-    expect(result.current).toBe(true);
+  it('offers no action to a role that may not take it', async () => {
+    overviewServer();
+    await renderOverview('/', {
+      permissions: ['upstreams:read', 'principals:read', 'request_events:list'],
+    });
+    const step = await nextStep('0 of 4 done');
+    expect(step.getByText('Add an upstream')).toBeDefined();
+    expect(step.queryByRole('link')).toBeNull();
   });
 });

@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import { QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { observe } from '@ui-sdk/core/observe';
 import {
@@ -11,15 +10,28 @@ import {
   onTestFinished,
   vi,
 } from 'vitest';
+import type { ConfigEditorResponse } from '../lib/api';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
 import { qk } from '../lib/queries';
 import { queryClient } from '../lib/queryClient';
+import { renderRouted } from '../lib/test-utils/routed';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import { createSdkUser } from '../lib/test-utils/ui-sdk';
+import { upstreamStatesOf } from '../lib/test-utils/upstream-states';
 import { clearViewAsRoleId, setViewAsRoleId } from '../lib/viewAsRole';
 import { AuthRequiredGate } from './AuthRequiredGate';
-import { RequestEventDrawer } from './ui/RequestEventDrawer';
+import { currentDraft } from './settings-config/draftState';
+import {
+  adoptServerVersion,
+  discardEdits,
+  replaceSecret,
+} from './settings-config/draftStore';
+import { RequestEventInspector } from './ui/RequestEventDrawer';
+
+vi.mock('../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
 
 function SessionConsumer() {
   const session = useAuthSessionContext();
@@ -54,6 +66,7 @@ describe('AuthRequiredGate', () => {
     queryClient.clear();
     localStorage.clear();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it('renders protected content with the authenticated session context', async () => {
@@ -162,12 +175,16 @@ describe('AuthRequiredGate', () => {
         }),
       ),
     );
+    // The panel opens once its frame has a width.
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 1280, 800),
+    );
     const slimRow = {
       event_id: 'evt-1',
       request_id: 'req-1',
       ts: 1718553120,
       ts_ms: 1718553120000,
-      status: 200,
+      status: 502,
       duration_ms: 100,
       _phase: 'final' as const,
     };
@@ -175,17 +192,16 @@ describe('AuthRequiredGate', () => {
       ...slimRow,
       upstream_error_message: 'secret-detail-payload',
     });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <AuthRequiredGate>
-          <SessionConsumer />
-          <RequestEventDrawer
-            event={slimRow}
-            principalName={null}
-            onClose={() => {}}
-          />
-        </AuthRequiredGate>
-      </QueryClientProvider>,
+    renderRouted(
+      <AuthRequiredGate>
+        <SessionConsumer />
+        <RequestEventInspector
+          event={slimRow}
+          principalName={null}
+          onClose={() => {}}
+        />
+      </AuthRequiredGate>,
+      queryClient,
     );
     await screen.findByText('secret-detail-payload');
 
@@ -196,7 +212,7 @@ describe('AuthRequiredGate', () => {
     await vi.waitFor(() =>
       expect(screen.queryByText('secret-detail-payload')).toBeNull(),
     );
-    expect(screen.getByText('Full request detail')).toBeDefined();
+    expect(screen.getByText('Permission required')).toBeDefined();
     expect(
       queryClient.getQueryData(['request-event-detail', 'evt-1']),
     ).toBeUndefined();
@@ -277,6 +293,78 @@ describe('AuthRequiredGate', () => {
     expect(queryClient.getQueryData(detail)).toBeUndefined();
     expect(queryClient.getQueryData(metadata)).toBeUndefined();
   });
+
+  it.each(['signs out', 'is replaced by someone else'])(
+    'forgets settings edits and typed secrets when the person %s',
+    async (how) => {
+      let answer = () => session('alice');
+      const session = (subject: string) =>
+        Response.json({
+          authority: 'https://access.example.com',
+          subject,
+          kind: 'human',
+          provider_id: 'cloudflare',
+          email: null,
+          display_name: null,
+          ...ENROLLED_SESSION_POLICY,
+          expires_at_unix_secs: null,
+          auth_mode: 'external',
+        });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => answer()),
+      );
+      render(
+        <AuthRequiredGate>
+          <input aria-label="Half-filled form" />
+          <SessionConsumer />
+        </AuthRequiredGate>,
+      );
+      await screen.findByText('alice:external');
+      const field = screen.getByRole<HTMLInputElement>('textbox');
+      field.value = 'typed by alice';
+
+      const editor = {
+        draft: null,
+        file_config: { storage: { kind: 'postgres' } },
+        revision: 1,
+        saved_at_unix_secs: null,
+      } as Partial<ConfigEditorResponse> as ConfigEditorResponse;
+      adoptServerVersion(editor);
+      replaceSecret('storage.url', 'postgres://alice:secret@db.example.com/x');
+      const undo = discardEdits(editor);
+      replaceSecret('storage.url', 'postgres://alice:secret@db.example.com/x');
+
+      // A refresh for the same person keeps the work.
+      await act(async () => {
+        window.dispatchEvent(new FocusEvent('focus'));
+      });
+      expect(currentDraft()?.replacements['storage.url']).toContain('secret');
+      expect(screen.getByRole<HTMLInputElement>('textbox').value).toBe(
+        'typed by alice',
+      );
+
+      answer =
+        how === 'signs out'
+          ? () => unauthorizedResponse('external')
+          : () => session('bob');
+      await act(async () => {
+        window.dispatchEvent(new FocusEvent('focus'));
+      });
+      await vi.waitFor(() =>
+        expect(screen.queryByText('alice:external')).toBeNull(),
+      );
+      expect(currentDraft()).toBeNull();
+      expect(screen.queryByRole<HTMLInputElement>('textbox')?.value ?? '').toBe(
+        '',
+      );
+
+      // The Undo of an earlier discard cannot bring them back either.
+      adoptServerVersion(editor);
+      expect(undo()).toBe(false);
+      expect(currentDraft()?.replacements['storage.url']).toBeNull();
+    },
+  );
 
   it('tells a disabled person their access is disabled instead of offering a retry', async () => {
     vi.stubGlobal(

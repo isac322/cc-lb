@@ -624,6 +624,7 @@ async fn seed_warmup_oauth_upstream(storage: &SqliteStorage) -> Uuid {
         account_id: None,
         project_id: None,
         never_refresh: true,
+        muse: None,
     };
     let encrypted = AeadEncryptedField::<OAuthTokenBundle>::encrypt(
         &AeadService::from_master_key([0; 32]),

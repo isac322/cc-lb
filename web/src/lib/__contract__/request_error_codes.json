@@ -21,6 +21,7 @@
   "upstream_stream_error",
   "upstream_refusal",
   "upstream_context_window_exceeded",
+  "upstream_abnormal_stop",
   "tower_timeout",
   "terminal_dropped",
   "client_closed_request",
@@ -30,5 +31,6 @@
   "key_expired",
   "output_cap_exceeded",
   "limit_unsatisfiable",
-  "limit_unavailable"
+  "limit_unavailable",
+  "muse_subscription_requires_muse_code"
 ]

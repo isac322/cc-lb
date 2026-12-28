@@ -15,9 +15,14 @@
 //! forever. Only when the model is missing or unsafe, or the provider
 //! definitively says the model does not exist, the probe lists the provider's
 //! models once and makes one inference with a low-cost text model other than
-//! the rejected one. Billing, credential, transient, and ambiguous responses
+//! the rejected one. A Vertex model is first tried in the other locations that
+//! the upstream allows. Billing, credential, transient, and ambiguous responses
 //! never cause a second inference. Each send and WIF mint has a 10-second
 //! deadline. Together they have 30 seconds within the 60-second lease.
+//!
+//! Muse is the exception: a pasted key may belong to a subscription, which
+//! serves only the Muse Code client, so its probe never sends inference. The
+//! free model list confirms the key, and the next client request tests billing.
 
 use bytes::Bytes;
 use cc_lb_aead::AeadService;
@@ -74,8 +79,10 @@ pub(super) async fn check(
     let Some(target) = Target::new(aead, record) else {
         return ProbeResult::Inconclusive;
     };
-    probe(api, target, model)
+    tokio::time::timeout(api.limits().per_probe * 3, probe(api, target, model))
         .await
+        .ok()
+        .flatten()
         .unwrap_or(ProbeResult::Inconclusive)
 }
 
@@ -166,11 +173,38 @@ async fn check_wif_with_minter(
 
 async fn probe(api: &AnthropicOrgApi, target: Target<'_>, model: &str) -> Option<ProbeResult> {
     let record = target.record;
+    if record.kind == UpstreamKind::MuseApiKey {
+        let (status, body) = send(api, target.discovery()?).await?;
+        return Some(muse_key_verdict(record, status, &body));
+    }
     if safe_model(record.kind, model) {
         let (status, body) = send(api, target.inference(model)?).await?;
         let result = verdict(record, status, &body);
         if result != ProbeResult::Inconclusive || !model_rejected(record.kind, status, &body) {
             return Some(result);
+        }
+        // Traffic may have used another allowed Vertex location for this model.
+        let mut refused = refuses_vertex_model(&body, model);
+        for location in record.vertex_location_choices().into_iter().skip(1) {
+            if !refused {
+                break;
+            }
+            let elsewhere = UpstreamRecord {
+                vertex: Some(record.vertex.as_ref()?.at(location)?),
+                ..record.clone()
+            };
+            let target = Target {
+                record: &elsewhere,
+                auth_name: target.auth_name,
+                auth_value: target.auth_value.clone(),
+                quota_project: target.quota_project.clone(),
+            };
+            let (status, body) = send(api, target.inference(model)?).await?;
+            let result = verdict(record, status, &body);
+            if result != ProbeResult::Inconclusive || !model_rejected(record.kind, status, &body) {
+                return Some(result);
+            }
+            refused = refuses_vertex_model(&body, model);
         }
     }
     let (status, body) = send(api, target.discovery()?).await?;
@@ -202,7 +236,7 @@ impl<'a> Target<'a> {
         let key = resolve_api_key(aead, record).ok()?;
         let (auth_name, value) = match record.kind {
             UpstreamKind::AnthropicApiKey => ("x-api-key", key.as_str().to_owned()),
-            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
+            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => {
                 (AUTHORIZATION.as_str(), format!("Bearer {}", key.as_str()))
             }
             UpstreamKind::GeminiApiKey | UpstreamKind::VertexApiKey => {
@@ -212,7 +246,8 @@ impl<'a> Target<'a> {
             | UpstreamKind::OpenaiOauth
             | UpstreamKind::GeminiOauth
             | UpstreamKind::VertexCredential
-            | UpstreamKind::XaiOauth => return None,
+            | UpstreamKind::XaiOauth
+            | UpstreamKind::MuseOauth => return None,
         };
         let mut auth_value = HeaderValue::from_str(&zeroize::Zeroizing::new(value)).ok()?;
         auth_value.set_sensitive(true);
@@ -311,7 +346,9 @@ impl<'a> Target<'a> {
     fn discovery(&self) -> Option<Request<Full<Bytes>>> {
         let url = match self.record.kind {
             UpstreamKind::AnthropicApiKey => self.url("/v1/models", Some("limit=1000"))?,
-            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => self.url("/v1/models", None)?,
+            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => {
+                self.url("/v1/models", None)?
+            }
             UpstreamKind::GeminiApiKey => self.url("/v1beta/models", Some("pageSize=1000"))?,
             UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
                 self.vertex_url(VertexRoute::Models, None, "pageSize=1000")?
@@ -388,6 +425,17 @@ fn safe_model(kind: UpstreamKind, model: &str) -> bool {
         ) || model_id(model).is_ok())
 }
 
+/// Whether Google says that this location does not serve `model`.
+fn refuses_vertex_model(body: &[u8], model: &str) -> bool {
+    sonic_rs::from_slice::<serde_json::Value>(body).is_ok_and(|error| {
+        error
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .zip(model_id(model).ok())
+            .is_some_and(|(message, id)| cc_lb_vertex_rewrite::rejects_publisher_model(message, id))
+    })
+}
+
 /// True only for the provider's specific "this model does not exist or is
 /// not available" rejection. Any other error stays a single probe.
 fn model_rejected(kind: UpstreamKind, status: StatusCode, body: &[u8]) -> bool {
@@ -428,7 +476,10 @@ fn model_rejected(kind: UpstreamKind, status: StatusCode, body: &[u8]) -> bool {
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => false,
+        | UpstreamKind::XaiOauth
+        // The Muse probe names no model.
+        | UpstreamKind::MuseApiKey
+        | UpstreamKind::MuseOauth => false,
     }
 }
 
@@ -546,6 +597,28 @@ async fn send(api: &AnthropicOrgApi, request: Request<Full<Bytes>>) -> Option<(S
         .flatten()
 }
 
+/// `Recovered` means only that the key is valid. A client request that still
+/// gets a 402 stops the upstream again.
+fn muse_key_verdict(record: &UpstreamRecord, status: StatusCode, body: &[u8]) -> ProbeResult {
+    #[derive(Deserialize)]
+    struct Listing {
+        object: String,
+        #[serde(rename = "data")]
+        _data: Vec<serde::de::IgnoredAny>,
+    }
+    if status.is_success() {
+        // A captive portal or gateway page proves nothing about the key.
+        return if serde_json::from_slice::<Listing>(body)
+            .is_ok_and(|listing| listing.object == "list")
+        {
+            ProbeResult::Recovered
+        } else {
+            ProbeResult::Inconclusive
+        };
+    }
+    verdict(record, status, body)
+}
+
 fn verdict(record: &UpstreamRecord, status: StatusCode, body: &[u8]) -> ProbeResult {
     if status.is_success() {
         return if metered(record.kind, body) {
@@ -659,7 +732,10 @@ fn metered(kind: UpstreamKind, body: &[u8]) -> bool {
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => false,
+        | UpstreamKind::XaiOauth
+        // The Muse probe never sends inference.
+        | UpstreamKind::MuseApiKey
+        | UpstreamKind::MuseOauth => false,
     }
 }
 
@@ -891,6 +967,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muse_probe_only_lists_models_and_never_generates() {
+        for (status, body, expected) in [
+            (
+                StatusCode::OK,
+                r#"{"object":"list","data":[{"id":"muse-spark-1.3"}]}"#,
+                ProbeResult::Recovered,
+            ),
+            (
+                StatusCode::OK,
+                r#"{"object":"list","data":[]}"#,
+                ProbeResult::Recovered,
+            ),
+            (
+                StatusCode::OK,
+                "<html>sign in</html>",
+                ProbeResult::Inconclusive,
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"message":"Unauthorized","type":"authentication_error","code":"invalid_api_key"}}"#,
+                ProbeResult::Invalid,
+            ),
+            (
+                StatusCode::PAYMENT_REQUIRED,
+                r#"{"error":{"message":"Billing","type":"billing_error","code":"billing_not_configured"}}"#,
+                ProbeResult::Billing { reset: None },
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"message":"Denied","type":"permission_error","code":"client_attestation_denied"}}"#,
+                ProbeResult::Inconclusive,
+            ),
+            (StatusCode::BAD_GATEWAY, "", ProbeResult::Inconclusive),
+        ] {
+            for model in ["muse-spark-1.3", "", "../unsafe"] {
+                let (base, log) = fake(status, Bytes::from_static(body.as_bytes()), None).await;
+                let aead = aead();
+                let record = record(&aead, UpstreamKind::MuseApiKey, Some(base));
+
+                assert_eq!(
+                    check(&api(), &aead, &record, model).await,
+                    expected,
+                    "{status} {body}"
+                );
+                let seen = only(&log);
+                assert_eq!(seen.method, Method::GET);
+                assert_eq!(seen.path_and_query, "/v1/models");
+                assert!(seen.body.is_empty());
+                assert_eq!(
+                    header(&seen, "authorization"),
+                    Some(format!("Bearer {KEY}").as_str())
+                );
+                assert_eq!(header(&seen, "x-client-id"), None);
+                assert_eq!(header(&seen, "user-agent"), None);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn xai_probe_uses_chat_completions_with_one_token() {
         let ok = r#"{"id":"c1","object":"chat.completion","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}"#;
         let (base, log) = fake(StatusCode::OK, Bytes::from_static(ok.as_bytes()), None).await;
@@ -958,6 +1093,7 @@ mod tests {
                 location: "us-central1".into(),
             },
             api_version: VertexApiVersion::V1,
+            fallback_locations: Vec::new(),
         });
 
         let result = check(&api(), &aead, &record, "gemini-2.5-flash").await;
@@ -970,6 +1106,81 @@ mod tests {
         );
         assert_eq!(header(&seen, "x-goog-api-key"), Some(KEY));
         assert_eq!(json_body(&seen), gemini_body());
+    }
+
+    #[tokio::test]
+    async fn vertex_probe_follows_the_model_to_another_allowed_location() {
+        let missing = |location: &str| {
+            Bytes::from(format!(
+                r#"{{"error":{{"code":404,"message":"Publisher model `projects/probe-project/locations/{location}/publishers/google/models/gemini-2.5-flash` was not found or your project does not have access to it.","status":"NOT_FOUND"}}}}"#
+            ))
+        };
+        let (base, log) = serve(
+            vec![
+                (StatusCode::NOT_FOUND, missing("global")),
+                (StatusCode::OK, Bytes::from_static(GEMINI_OK.as_bytes())),
+            ],
+            None,
+        )
+        .await;
+        let aead = aead();
+        let mut record = record(&aead, UpstreamKind::VertexApiKey, Some(base));
+        record.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "probe-project".into(),
+                location: "global".into(),
+            },
+            api_version: VertexApiVersion::V1,
+            fallback_locations: vec!["us".into(), "eu".into()],
+        });
+
+        assert_eq!(
+            check(&api(), &aead, &record, "gemini-2.5-flash").await,
+            ProbeResult::Recovered
+        );
+        let seen = log.lock().expect("log lock");
+        let paths: Vec<_> = seen
+            .iter()
+            .map(|seen| seen.path_and_query.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            ["global", "us"].map(|location| format!(
+                "/v1/projects/probe-project/locations/{location}/publishers/google/models/gemini-2.5-flash:generateContent"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn vertex_probe_stays_put_when_another_resource_is_missing() {
+        let other = r#"{"error":{"code":404,"message":"Tuned model resource was not found.","status":"NOT_FOUND"}}"#;
+        let (base, log) = serve(
+            script(&[
+                (StatusCode::NOT_FOUND, other),
+                (StatusCode::FORBIDDEN, "{}"),
+            ]),
+            None,
+        )
+        .await;
+        let aead = aead();
+        let mut record = record(&aead, UpstreamKind::VertexApiKey, Some(base));
+        record.vertex = Some(VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "probe-project".into(),
+                location: "global".into(),
+            },
+            api_version: VertexApiVersion::V1,
+            fallback_locations: vec!["us".into(), "eu".into()],
+        });
+
+        check(&api(), &aead, &record, "gemini-2.5-flash").await;
+        let seen = log.lock().expect("log lock");
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter()
+                .all(|seen| !seen.path_and_query.contains("/locations/us/")),
+            "only a refusal of the model moves the probe"
+        );
     }
 
     #[tokio::test]
@@ -1022,6 +1233,7 @@ mod tests {
                         location: "us-central1".into(),
                     },
                     api_version: VertexApiVersion::V1,
+                    fallback_locations: Vec::new(),
                 });
                 record.vertex_quota_project_id = Some("vertex-quota".to_owned());
             }

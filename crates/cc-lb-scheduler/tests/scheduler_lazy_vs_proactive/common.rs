@@ -117,6 +117,7 @@ where
             project_id: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: false,
+            muse: None,
         },
         record.id.as_bytes(),
     )?;

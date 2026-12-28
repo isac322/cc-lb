@@ -217,6 +217,167 @@ async fn qa_adm_2_vertex_invalid_combinations_do_not_persist() {
 }
 
 #[tokio::test]
+async fn vertex_fallback_locations_are_validated_on_create_and_update() {
+    let harness = spawn_api_key_harness().await;
+    let nine: Vec<String> = (0..9).map(|index| format!("region{index}")).collect();
+    let invalid = [
+        json!(["global"]),
+        json!(["us", "us"]),
+        json!(["us", "EU"]),
+        json!([" us"]),
+        json!(nine),
+    ];
+    let create = |name: &str, fallbacks: Value| {
+        json!({
+            "name": name,
+            "kind": "vertex_api_key",
+            "project_id": "fixture-project",
+            "location": "global",
+            "fallback_locations": fallbacks,
+        })
+    };
+    for fallbacks in &invalid {
+        let (status, body, _) = request(
+            &harness.app,
+            "POST",
+            "/admin/v1/upstreams",
+            Some(create("rejected", fallbacks.clone())),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{fallbacks}: {body}");
+        assert_eq!(body["field"], "fallback_locations");
+    }
+    for (payload, field) in [
+        (
+            json!({"name": "rejected", "kind": "vertex_api_key", "express": true, "fallback_locations": ["us"]}),
+            "fallback_locations",
+        ),
+        (
+            json!({"name": "rejected", "kind": "gemini_api_key", "fallback_locations": ["us"]}),
+            "vertex",
+        ),
+    ] {
+        let (status, body, _) = request(
+            &harness.app,
+            "POST",
+            "/admin/v1/upstreams",
+            Some(payload),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["field"], field);
+    }
+
+    let (status, created, _) = request(
+        &harness.app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(create("fallbacks", json!(["us", "eu"]))),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["vertex"]["fallback_locations"], json!(["us", "eu"]));
+    let uri = format!("/admin/v1/upstreams/{}", created["id"].as_str().unwrap());
+    let etag = |value: &Value| format!("W/\"{}\"", value["spec_revision"]);
+
+    for fallbacks in &invalid {
+        let (status, body, _) = request(
+            &harness.app,
+            "PUT",
+            &uri,
+            Some(json!({"fallback_locations": fallbacks})),
+            Some(&etag(&created)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{fallbacks}: {body}");
+        assert_eq!(body["field"], "fallback_locations");
+    }
+    // The preserved list would contain the new primary.
+    let (status, body, _) = request(
+        &harness.app,
+        "PUT",
+        &uri,
+        Some(json!({"location": "us", "skip_preflight": true})),
+        Some(&etag(&created)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"], "fallback_locations");
+
+    let mut current = created;
+    for (payload, expected) in [
+        (json!({"name": "renamed"}), json!(["us", "eu"])),
+        (json!({"fallback_locations": ["eu"]}), json!(["eu"])),
+        (json!({"fallback_locations": null}), json!(["eu"])),
+    ] {
+        let (status, updated, _) = request(
+            &harness.app,
+            "PUT",
+            &uri,
+            Some(payload),
+            Some(&etag(&current)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["vertex"]["fallback_locations"], expected);
+        current = updated;
+    }
+
+    let probe_url = success_probe_server().await;
+    for (path, payload) in [
+        ("destination", json!({"base_url": probe_url})),
+        (
+            "api-key",
+            json!({"api_key_value": "AIza-fallbacks", "base_url": probe_url, "skip_preflight": true}),
+        ),
+    ] {
+        let (status, body, _) = request(
+            &harness.app,
+            "PUT",
+            &format!("{uri}/{path}"),
+            Some(payload),
+            Some(&etag(&current)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["field"], "fallback_locations", "{path}");
+    }
+
+    let (status, cleared, _) = request(
+        &harness.app,
+        "PUT",
+        &uri,
+        Some(json!({"fallback_locations": []})),
+        Some(&etag(&current)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["vertex"]["fallback_locations"], json!([]));
+    let (status, installed, _) = request(
+        &harness.app,
+        "PUT",
+        &format!("{uri}/api-key"),
+        Some(json!({"api_key_value": "AIza-fallbacks", "base_url": probe_url, "skip_preflight": true})),
+        Some(&etag(&cleared)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let (status, body, _) = request(
+        &harness.app,
+        "PUT",
+        &uri,
+        Some(json!({"fallback_locations": ["us"]})),
+        Some(&etag(&installed)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"], "fallback_locations");
+}
+
+#[tokio::test]
 async fn qa_adm_3_list_and_get_never_decrypt_credentials() {
     let harness = spawn_api_key_harness().await;
     let shell = create_key_shell(&harness.app, "qa-adm-3").await;

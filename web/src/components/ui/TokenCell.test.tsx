@@ -46,6 +46,7 @@ describe('TokenCell totals and cache hit', () => {
     expect(trigger.getAttribute('aria-label')).toBe(
       'Tokens 400 in, 50 out, cache hit 25%, show breakdown',
     );
+    expect(trigger.textContent).toBe('400→50 25% hit');
     fireEvent.click(trigger);
     expect(breakdownRow('Tool-use prompt').textContent).toContain('200');
   });
@@ -75,7 +76,7 @@ describe('TokenCell totals and cache hit', () => {
       cache_write_input_tokens_12h: 100,
     });
 
-    expect(trigger.getAttribute('aria-label')).toMatch(/1\.4k in/);
+    expect(trigger.getAttribute('aria-label')).toMatch(/1,400 in/);
     expect(trigger.getAttribute('aria-label')).toMatch(/50 out/);
     expect(trigger.getAttribute('aria-label')).toMatch(/cache hit 14%/);
 
@@ -84,7 +85,7 @@ describe('TokenCell totals and cache hit', () => {
     expect(breakdownRow('Cache read').textContent).toContain('200');
     expect(breakdownRow('Cache write 30m').textContent).toContain('200');
     expect(breakdownRow('Cache write 12h').textContent).toContain('100');
-    expect(breakdownRow('Input').textContent).toContain('900');
+    expect(breakdownRow('Uncached input').textContent).toContain('900');
   });
 
   it('shows a zero cache hit and a composition bar for an aggregate-only write prompt', () => {
@@ -128,8 +129,8 @@ describe('TokenCell totals and cache hit', () => {
       cache_write_input_tokens_12h: 100,
     });
 
-    expect(trigger.getAttribute('aria-label')).toMatch(/1.2k in/);
-    expect(trigger.getAttribute('aria-label')).toMatch(/cache hit 16%/);
+    expect(trigger.getAttribute('aria-label')).toMatch(/1,200 in/);
+    expect(trigger.getAttribute('aria-label')).toMatch(/cache hit 17%/);
   });
 
   it('preserves Anthropic five-minute and one-hour cache creation counts', () => {
@@ -142,25 +143,29 @@ describe('TokenCell totals and cache hit', () => {
       cache_creation_input_tokens_1h: 100,
     });
 
-    expect(trigger.getAttribute('aria-label')).toMatch(/1.4k in/);
+    expect(trigger.getAttribute('aria-label')).toMatch(/1,400 in/);
     expect(trigger.getAttribute('aria-label')).toMatch(/cache hit 14%/);
 
     fireEvent.click(trigger);
 
-    expect(breakdownRow('Cache create 5m').textContent).toContain('200');
-    expect(breakdownRow('Cache create 1h').textContent).toContain('100');
+    expect(breakdownRow('Cache write 5m').textContent).toContain('200');
+    expect(breakdownRow('Cache write 1h').textContent).toContain('100');
   });
 });
 
 describe('TokenCell empty and no-cache states', () => {
-  it('shows no hit when the request has no token observations', () => {
-    const trigger = renderTokenCell(baseEvent);
-    const label = trigger.getAttribute('aria-label') ?? '';
-
-    expect(label).toMatch(/0 in/);
-    expect(label).toMatch(/0 out/);
-    expect(label).not.toContain('cache hit');
-    expect(screen.getByText('—')).toBeDefined();
+  it('names the gap when the request has no token observations', () => {
+    render(
+      <table>
+        <tbody>
+          <tr>
+            <TokenCell event={baseEvent} />
+          </tr>
+        </tbody>
+      </table>,
+    );
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.getByRole('cell').textContent).toBe('—No tokens');
   });
 
   it('shows zero percent when prompt input is present without a cache read', () => {

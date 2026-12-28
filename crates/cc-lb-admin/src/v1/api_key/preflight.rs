@@ -21,7 +21,8 @@ use cc_lb_control::anthropic_api_key::{
     validate_base_url, validate_workspace_id,
 };
 use cc_lb_domain::{
-    CredentialMode, VertexApiVersion, VertexTarget, VertexUpstreamConfig, WifConfig,
+    CredentialMode, VertexApiVersion, VertexTarget, VertexUpstreamConfig, VertexValidationError,
+    WifConfig, vertex::MAX_FALLBACK_LOCATIONS,
 };
 use cc_lb_storage_api::{
     ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyInference, ApiKeyOrgCapability,
@@ -181,6 +182,7 @@ async fn preflight(
                 body.location.as_deref(),
                 body.express,
                 body.api_version,
+                Vec::new(),
             )?)
         } else {
             if body.location.is_some()
@@ -323,9 +325,12 @@ pub(super) fn preflight_wire_response(
 ) -> Response {
     preflight_wire_response_with_detail(
         wire,
-        matches!(access.provider, Some(Provider::Xai | Provider::Openai))
-            .then_some(access.last_error.as_deref())
-            .flatten(),
+        matches!(
+            access.provider,
+            Some(Provider::Xai | Provider::Openai | Provider::Muse)
+        )
+        .then_some(access.last_error.as_deref())
+        .flatten(),
     )
 }
 
@@ -372,6 +377,7 @@ pub(crate) fn vertex_config(
     location: Option<&str>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    fallback_locations: Vec<Box<str>>,
 ) -> Result<VertexUpstreamConfig, UpstreamError> {
     let express = express.unwrap_or(false);
     let target = if express {
@@ -399,19 +405,52 @@ pub(crate) fn vertex_config(
     let config = VertexUpstreamConfig {
         target,
         api_version: api_version.unwrap_or_default(),
+        fallback_locations,
     };
     config
         .validate(kind == UpstreamKind::VertexCredential)
-        .map_err(|error| UpstreamError::InvalidInput {
-            field: match error {
-                cc_lb_domain::VertexValidationError::InvalidProjectId => "project_id",
-                cc_lb_domain::VertexValidationError::InvalidLocation => "location",
-                cc_lb_domain::VertexValidationError::CredentialRequiresRegional => "express",
+        .map_err(|error| {
+            // An invalid location is the primary's fault only if the primary is invalid.
+            let primary_is_valid = matches!(
+                &config.target,
+                VertexTarget::Regional { location, .. }
+                    if cc_lb_domain::validate_location(location).is_ok()
+            );
+            let field = match error {
+                VertexValidationError::InvalidFallbackLocations => "fallback_locations",
+                VertexValidationError::InvalidLocation if primary_is_valid => "fallback_locations",
+                VertexValidationError::InvalidProjectId => "project_id",
+                VertexValidationError::InvalidLocation => "location",
+                VertexValidationError::CredentialRequiresRegional => "express",
+            };
+            let reason = if field == "fallback_locations" {
+                format!(
+                    "fallback_locations must list at most {MAX_FALLBACK_LOCATIONS} distinct Google Cloud locations other than the primary location, and Express does not support them"
+                )
+            } else {
+                "invalid Vertex target".to_owned()
+            };
+            UpstreamError::InvalidInput {
+                field: field.to_owned(),
+                reason,
             }
-            .to_owned(),
-            reason: "invalid Vertex target".to_owned(),
         })?;
     Ok(config)
+}
+
+/// Fallback locations each have their own Google host, so a fixed custom host
+/// cannot serve them.
+pub(crate) fn reject_fallbacks_with_custom_base_url(
+    vertex: Option<&VertexUpstreamConfig>,
+    base_url: Option<&Url>,
+) -> Result<(), UpstreamError> {
+    if base_url.is_some() && vertex.is_some_and(|config| !config.fallback_locations.is_empty()) {
+        return Err(UpstreamError::InvalidInput {
+            field: "fallback_locations".to_owned(),
+            reason: "fallback_locations cannot be combined with a custom base_url; clear one of them first".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) async fn vertex_preflight(
@@ -497,6 +536,7 @@ async fn vertex_preflight_with_transport(
         body.location.as_deref(),
         body.express,
         body.api_version,
+        Vec::new(),
     )?;
     let custom = body
         .base_url
@@ -1023,7 +1063,7 @@ async fn provider_native_preflight_inner(
         .filter(|value| !value.is_empty())
         .map(|value| ("x-goog-user-project", value));
     let (header_name, header_value) = match kind {
-        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => {
             ("authorization", format!("Bearer {header_secret}"))
         }
         UpstreamKind::GeminiApiKey if force_bearer => {
@@ -1080,15 +1120,26 @@ async fn provider_native_preflight_inner(
     }
     let models = match provider_model_candidates(kind, &body) {
         ProviderModelDiscovery::Candidates(models) => models,
+        ProviderModelDiscovery::NoUsableModel => {
+            return provider_outcome_with_hint(
+                hint,
+                now_unix_secs,
+                kind,
+                project_id,
+                ProviderProbeResult::Unverified,
+            );
+        }
         ProviderModelDiscovery::EmptyCatalog => {
-            let empty_probe_result =
-                if matches!(kind, UpstreamKind::XaiApiKey | UpstreamKind::OpenaiApiKey) {
-                    // Discovery returned 200 OK (proving credentials succeeded) with no compatible
-                    // text-generation models; keep verification unverified rather than claiming unreachable.
-                    ProviderProbeResult::Unverified
-                } else {
-                    ProviderProbeResult::Unreachable { timed_out: false }
-                };
+            let empty_probe_result = if matches!(
+                kind,
+                UpstreamKind::XaiApiKey | UpstreamKind::OpenaiApiKey | UpstreamKind::MuseApiKey
+            ) {
+                // Discovery returned 200 OK (proving credentials succeeded) with no compatible
+                // text-generation models; keep verification unverified rather than claiming unreachable.
+                ProviderProbeResult::Unverified
+            } else {
+                ProviderProbeResult::Unreachable { timed_out: false }
+            };
             return provider_outcome_with_hint(
                 hint,
                 now_unix_secs,
@@ -1137,6 +1188,30 @@ async fn provider_native_preflight_inner(
                     }
                     Err(result) => (result, false),
                 }
+            }
+            // Counting tokens is free. A pasted key may belong to a
+            // subscription, which must never receive inference from cc-lb.
+            UpstreamKind::MuseApiKey => {
+                let counted = provider_request(
+                    state,
+                    Method::POST,
+                    provider_inference_url(base_url, kind, &model, None),
+                    header_name,
+                    header_value.clone(),
+                    Some(provider_inference_payload(kind, &model, None)),
+                )
+                .await
+                .map(|(status, _, body)| {
+                    muse_probe_status(status, &body).unwrap_or(ProviderProbeResult::Ok)
+                })
+                .unwrap_or_else(|result| result);
+                let counted = match counted {
+                    // The model list already proved the key, so a missing model
+                    // or an outage of this endpoint only leaves it unconfirmed.
+                    ProviderProbeResult::Unreachable { .. } => ProviderProbeResult::Unverified,
+                    other => other,
+                };
+                (counted, false)
             }
             UpstreamKind::GeminiApiKey => {
                 let generate = provider_request_with_headers(
@@ -1197,6 +1272,15 @@ async fn provider_native_preflight_inner(
                 ))
         } else if kind == UpstreamKind::OpenaiApiKey {
             matches!(candidate, ProviderProbeResult::Unverified)
+        } else if kind == UpstreamKind::MuseApiKey {
+            // Meta grants access per model.
+            matches!(
+                candidate,
+                ProviderProbeResult::Unverified
+                    | ProviderProbeResult::Rejected {
+                        code: RemediationCode::KeyForbidden
+                    }
+            )
         } else {
             matches!(
                 candidate,
@@ -1345,6 +1429,43 @@ fn vertex_status_result(status: StatusCode, body: &[u8]) -> ProviderProbeResult 
         _ => ProviderProbeResult::Unverified,
     }
 }
+
+/// Reads a Muse model-list or token-count answer; `None` is a success.
+fn muse_probe_status(status: StatusCode, body: &[u8]) -> Option<ProviderProbeResult> {
+    use cc_lb_provider_muse::error::{
+        is_muse_billing_error, is_muse_client_attestation_denied, is_muse_invalid_api_key,
+    };
+    if status.is_success() {
+        return None;
+    }
+    let value = serde_json::from_slice::<Value>(body).ok();
+    let field = |name: &str| {
+        value
+            .as_ref()
+            .and_then(|value| value.get("error")?.get(name)?.as_str())
+    };
+    let (error_type, code) = (field("type"), field("code"));
+    Some(if is_muse_client_attestation_denied(status, code) {
+        ProviderProbeResult::SubscriptionOnly
+    } else if is_muse_billing_error(status, error_type, code) {
+        ProviderProbeResult::NotFunded
+    } else if is_muse_invalid_api_key(status, error_type, code)
+        || status == StatusCode::UNAUTHORIZED
+    {
+        ProviderProbeResult::Rejected {
+            code: RemediationCode::KeyInvalid,
+        }
+    } else if status == StatusCode::FORBIDDEN {
+        ProviderProbeResult::Rejected {
+            code: RemediationCode::KeyForbidden,
+        }
+    } else if status == StatusCode::TOO_MANY_REQUESTS {
+        ProviderProbeResult::RateLimited
+    } else {
+        ProviderProbeResult::Unreachable { timed_out: false }
+    })
+}
+
 fn is_explicit_xai_invalid_key(status: StatusCode, body: &[u8]) -> bool {
     if status == StatusCode::UNAUTHORIZED {
         return true;
@@ -1367,6 +1488,9 @@ fn provider_probe_status(
     zero_rpm: bool,
     body: &[u8],
 ) -> Option<ProviderProbeResult> {
+    if kind == UpstreamKind::MuseApiKey {
+        return muse_probe_status(status, body);
+    }
     if kind == UpstreamKind::XaiApiKey
         && matches!(
             status,
@@ -1440,6 +1564,8 @@ const MAX_PROVIDER_MODEL_CANDIDATES: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderModelDiscovery {
     Candidates(Vec<String>),
+    /// The catalog lists models, but none that a Gemini probe can name.
+    NoUsableModel,
     EmptyCatalog,
     InvalidPayload,
 }
@@ -1450,7 +1576,7 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         Err(_) => return ProviderModelDiscovery::InvalidPayload,
     };
     let models = match kind {
-        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => {
             value.get("data").and_then(Value::as_array)
         }
         UpstreamKind::GeminiApiKey => value.get("models").and_then(Value::as_array),
@@ -1460,7 +1586,7 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         return ProviderModelDiscovery::InvalidPayload;
     };
     let field = match kind {
-        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => "id",
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => "id",
         UpstreamKind::GeminiApiKey => "name",
         _ => return ProviderModelDiscovery::InvalidPayload,
     };
@@ -1477,7 +1603,9 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         };
         saw_model_entry = true;
         let compatible = !is_non_generating_model(name)
-            && (kind != UpstreamKind::OpenaiApiKey || !is_openai_chat_incompatible_model(name));
+            && (kind != UpstreamKind::GeminiApiKey || is_probeable_gemini_model(name))
+            && (kind != UpstreamKind::OpenaiApiKey || !is_openai_chat_incompatible_model(name))
+            && (kind != UpstreamKind::MuseApiKey || !is_muse_non_text_model(name));
         if compatible && !candidates.iter().any(|candidate| candidate == name) {
             candidates.push(name.to_owned());
         }
@@ -1485,7 +1613,10 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
     if kind == UpstreamKind::OpenaiApiKey {
         candidates.sort_by_key(|candidate| openai_chat_candidate_rank(candidate));
     }
-    if matches!(kind, UpstreamKind::XaiApiKey | UpstreamKind::OpenaiApiKey) {
+    if matches!(
+        kind,
+        UpstreamKind::XaiApiKey | UpstreamKind::OpenaiApiKey | UpstreamKind::MuseApiKey
+    ) {
         candidates.truncate(MAX_PROVIDER_MODEL_CANDIDATES);
         return if !candidates.is_empty() {
             ProviderModelDiscovery::Candidates(candidates)
@@ -1504,7 +1635,8 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         else {
             continue;
         };
-        if !candidates.iter().any(|candidate| candidate == name) {
+        if is_probeable_gemini_model(name) && !candidates.iter().any(|candidate| candidate == name)
+        {
             candidates.push(name.to_owned());
         }
         if candidates.len() >= MAX_PROVIDER_MODEL_CANDIDATES {
@@ -1514,11 +1646,24 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
     candidates.truncate(MAX_PROVIDER_MODEL_CANDIDATES);
     if !candidates.is_empty() {
         ProviderModelDiscovery::Candidates(candidates)
-    } else if models.is_empty() || saw_model_entry {
+    } else if saw_model_entry {
+        ProviderModelDiscovery::NoUsableModel
+    } else if models.is_empty() {
         ProviderModelDiscovery::EmptyCatalog
     } else {
         ProviderModelDiscovery::InvalidPayload
     }
+}
+
+/// Whether a catalog name can be placed in a probe path unchanged. Custom base
+/// URLs may list names with several segments or a tag.
+fn is_probeable_gemini_model(name: &str) -> bool {
+    name.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+    })
 }
 
 fn is_non_generating_model(model: &str) -> bool {
@@ -1537,6 +1682,14 @@ fn is_non_generating_model(model: &str) -> bool {
     ]
     .iter()
     .any(|marker| model.contains(marker))
+}
+
+fn is_muse_non_text_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.starts_with("sam")
+        || ["voice", "realtime"]
+            .iter()
+            .any(|kind| model.contains(kind))
 }
 
 fn is_openai_chat_incompatible_model(model: &str) -> bool {
@@ -1601,6 +1754,7 @@ fn provider_inference_url(
     let path = match kind {
         UpstreamKind::OpenaiApiKey => "/v1/chat/completions".to_owned(),
         UpstreamKind::XaiApiKey => "/v1/responses".to_owned(),
+        UpstreamKind::MuseApiKey => "/v1/messages/count_tokens".to_owned(),
         UpstreamKind::GeminiApiKey => {
             let model = model.strip_prefix("models/").unwrap_or(model);
             format!(
@@ -1628,6 +1782,10 @@ fn provider_inference_payload(kind: UpstreamKind, model: &str, operation: Option
             "input": "ping",
             "max_output_tokens": 16,
             "store": false
+        }),
+        (UpstreamKind::MuseApiKey, _) => json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}]
         }),
         (UpstreamKind::GeminiApiKey, Some("countTokens")) => json!({
             "contents": [{"parts": [{"text": "ping"}]}]
@@ -1674,16 +1832,24 @@ fn combine_provider_results<const N: usize>(
 #[derive(Debug, Clone, Copy)]
 enum ProviderProbeResult {
     Ok,
-    Rejected { code: RemediationCode },
+    Rejected {
+        code: RemediationCode,
+    },
     NotFunded,
     Unverified,
+    /// The key is valid, but the provider serves it only to its own client.
+    SubscriptionOnly,
     RateLimited,
-    Unreachable { timed_out: bool },
+    Unreachable {
+        timed_out: bool,
+    },
 }
 
 fn provider_probe_url(base_url: &Url, kind: UpstreamKind) -> Url {
     let probe_path = match kind {
-        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => "/v1/models",
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey | UpstreamKind::MuseApiKey => {
+            "/v1/models"
+        }
         UpstreamKind::GeminiApiKey => "/v1beta/models",
         _ => "/",
     };
@@ -1696,6 +1862,7 @@ fn provider_for_kind(kind: UpstreamKind) -> Option<Provider> {
     match kind {
         UpstreamKind::OpenaiApiKey => Some(Provider::Openai),
         UpstreamKind::XaiApiKey => Some(Provider::Xai),
+        UpstreamKind::MuseApiKey => Some(Provider::Muse),
         UpstreamKind::GeminiApiKey
         | UpstreamKind::VertexApiKey
         | UpstreamKind::VertexCredential => Some(Provider::Gemini),
@@ -1904,7 +2071,13 @@ fn provider_outcome_with_hint(
             PreflightVerdict::Rejected,
             WireInference::Denied,
             vec![RemediationCode::KeyForbidden],
-            Some("API key is not funded on api.x.ai".to_owned()),
+            Some(match kind {
+                UpstreamKind::MuseApiKey => {
+                    "Meta reports a billing problem for this key; check billing in the Model API dashboard"
+                        .to_owned()
+                }
+                _ => "API key is not funded on api.x.ai".to_owned(),
+            }),
             true,
             None,
         ),
@@ -1920,8 +2093,20 @@ fn provider_outcome_with_hint(
                     "authenticated via /v1/models; no compatible chat model verified inference"
                         .to_owned()
                 }
+                UpstreamKind::MuseApiKey => {
+                    "authenticated via /v1/models; token counting did not confirm a text model"
+                        .to_owned()
+                }
                 _ => operator_message_for_kind(kind, None, false),
             }),
+            true,
+            None,
+        ),
+        ProviderProbeResult::SubscriptionOnly => (
+            PreflightVerdict::Ok,
+            WireInference::SubscriptionOnly,
+            Vec::new(),
+            None,
             true,
             None,
         ),
@@ -1952,6 +2137,7 @@ fn provider_outcome_with_hint(
             WireInference::Ok | WireInference::OkLimited => ApiKeyInference::Ok,
             WireInference::Denied => ApiKeyInference::Denied,
             WireInference::Unverified => ApiKeyInference::Unverified,
+            WireInference::SubscriptionOnly => ApiKeyInference::SubscriptionOnly,
         },
         workspace: workspace.clone(),
         workspace_list: ApiKeyOrgCapability::NotApplicable,
@@ -2139,6 +2325,8 @@ pub(crate) struct PreparedApiKeyUpdate {
     pub(crate) check: Option<KeyCheck>,
     /// Key, workspace, project, or host changed: the usage-poll state restarts.
     pub(crate) reset_poll_state: bool,
+    /// `new_key` is the stored Muse key again, so the account cannot differ.
+    pub(crate) same_account: bool,
 }
 
 /// What a PUT asks of an API-key upstream's key, workspace, and host.
@@ -2283,11 +2471,16 @@ pub(crate) async fn prepare_api_key_update(
     }
     let workspace_id =
         (check.workspace_id != current.workspace_id).then(|| check.workspace_id.clone());
+    let same_account = current.kind == UpstreamKind::MuseApiKey
+        && new_key.as_ref().is_some_and(|key| {
+            stored_api_key(state, current).is_ok_and(|stored| stored.as_str() == key.as_str())
+        });
     Ok(PreparedApiKeyUpdate {
         new_key,
         workspace_id,
         check: Some(check),
         reset_poll_state: true,
+        same_account,
     })
 }
 
@@ -2296,7 +2489,10 @@ pub(crate) async fn prepare_api_key_update(
 pub(crate) fn is_provider_native_kind(kind: UpstreamKind) -> bool {
     matches!(
         kind,
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey
+        UpstreamKind::OpenaiApiKey
+            | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
+            | UpstreamKind::MuseApiKey
     )
 }
 struct StrictProbeContext<'a> {
@@ -3028,6 +3224,64 @@ mod tests {
             StatusCode::BAD_REQUEST,
             br#"{"code":"invalid-argument","error":"Model not found"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn gemini_preflight_probes_only_valid_model_names() {
+        use std::sync::{Arc, Mutex};
+
+        for (catalog, expected, inference) in [
+            (
+                r#"{"models":[{"name":"models/a/../b"},{"name":"models/..\\files"},{"name":"models/%2e%2e"},{"name":"models/gemini-2.5-flash"}]}"#,
+                vec![
+                    "/v1beta/models",
+                    "/v1beta/models/gemini-2.5-flash:generateContent",
+                    "/v1beta/models/gemini-2.5-flash:countTokens",
+                ],
+                WireInference::Ok,
+            ),
+            (
+                r#"{"models":[{"name":"models/team/model:tag"}]}"#,
+                vec![
+                    "/v1beta/models",
+                    "/v1beta/models/team/model:tag:generateContent",
+                    "/v1beta/models/team/model:tag:countTokens",
+                ],
+                WireInference::Ok,
+            ),
+            (
+                r#"{"models":[{"name":"models/a/../b"}]}"#,
+                vec!["/v1beta/models"],
+                WireInference::Unverified,
+            ),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                log.lock().unwrap().push(uri.path().to_owned());
+                async move { catalog }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let state = crate::routes::tests::test_state_without_storage();
+            let base_url = Url::parse(&format!("http://{addr}")).unwrap();
+            let outcome = provider_native_preflight_inner(
+                &state,
+                None,
+                "test-key",
+                false,
+                None,
+                &base_url,
+                UpstreamKind::GeminiApiKey,
+                None,
+                42,
+            )
+            .await;
+            assert_eq!(*seen.lock().unwrap(), expected, "{catalog}");
+            assert_eq!(outcome.wire.capabilities.inference, inference, "{catalog}");
+            server.abort();
+        }
     }
 
     #[tokio::test]

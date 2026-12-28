@@ -11,10 +11,10 @@ use crate::error::SchedulerError;
 use crate::middleware::{OutcomePersistLayer, TraceparentLayer};
 use crate::retry::RetryClass;
 
-#[cfg(feature = "postgres")]
-use super::super::PostgresApalisStorage;
 #[cfg(feature = "sqlite")]
 use super::super::SqliteApalisStorage;
+#[cfg(feature = "postgres")]
+use super::super::backend::PostgresApalisStorage;
 use super::super::dispatch::entity_job_handler;
 use super::super::{ADAPTIVE_QUEUE, SchedulerBackend, SchedulerCtx};
 
@@ -155,7 +155,7 @@ fn build_postgres_worker(
     AdaptiveWorker {
         run: Box::new(move |cancel| {
             Box::pin(async move {
-                let pool = storage.pool().clone();
+                let pool = storage.inner().pool().clone();
                 let persist_layer = OutcomePersistLayer::postgres(pool, cancel.clone());
                 let persist_drain = persist_layer.clone();
                 let fatal_check = persist_layer.clone();

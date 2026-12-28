@@ -19,6 +19,7 @@ fn authenticated(event_id: &str) -> LifecycleEvent {
         event_id: eid(event_id),
         principal_id: "principal-a".into(),
         principal_kind: PrincipalKindLite::Machine,
+        auth_ms: None,
     }
 }
 
@@ -93,9 +94,6 @@ fn terminated(event_id: &str) -> LifecycleEvent {
         duration_ms: 12,
         first_body_chunk_ms: None,
         first_content_delta_ms: None,
-        dns_ms: None,
-        connect_ms: None,
-        connection_reused: None,
         internal_errors: Vec::new(),
         proxy_setup_ms: None,
         setup_timings: Default::default(),
@@ -104,13 +102,14 @@ fn terminated(event_id: &str) -> LifecycleEvent {
         request_body_read_ms: None,
         request_body_bytes: None,
         finalize_ms: None,
+        ingress_provider: None,
         event_kind: None,
         funding_attempt: None,
         funding_ambiguous: false,
         funding: None,
         funding_response_id: None,
         upstream_kind: None,
-        upstream_ttfb_ms: None,
+        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
     }
 }

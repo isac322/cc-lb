@@ -220,6 +220,7 @@ fn ctx(
     thread_id: &str,
 ) -> RoutingContext {
     RoutingContext {
+        now_unix_millis: 0,
         request_id: "req-1".to_owned(),
         thread_id: Some(thread_id.to_owned()),
         requested_service_tier: None,

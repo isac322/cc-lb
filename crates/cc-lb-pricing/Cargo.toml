@@ -14,6 +14,7 @@ path = "tests/all.rs"
 [dependencies]
 arc-swap.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 cc-lb-aead = { path = "../cc-lb-aead" }
 cc-lb-control = { workspace = true }
 cc-lb-lifecycle = { workspace = true }
@@ -41,5 +42,6 @@ zeroize.workspace = true
 [dev-dependencies]
 cc-lb-workspace-hack.workspace = true
 cc-lb-storage-sqlite = { path = "../cc-lb-storage-sqlite" }
+metrics-util.workspace = true
 tempfile.workspace = true
 wiremock = "0.6"

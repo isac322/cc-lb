@@ -8,7 +8,7 @@ cc-lb presents one operator-managed endpoint while keeping upstream and principa
 
 ## Supported upstream kinds
 
-cc-lb supports `anthropic_api_key`, `anthropic_oauth`, `openai_api_key`, `openai_oauth`, `gemini_api_key`, `gemini_oauth`, `vertex_api_key`, `vertex_credential`, `xai_api_key`, and `xai_oauth`.
+cc-lb supports `anthropic_api_key`, `anthropic_oauth`, `openai_api_key`, `openai_oauth`, `gemini_api_key`, `gemini_oauth`, `vertex_api_key`, `vertex_credential`, `xai_api_key`, `xai_oauth`, `muse_api_key`, and `muse_oauth`.
 
 The routing model also combines session cache continuity, quota pacing, dynamic views, and Wasmtime hooks.
 
@@ -25,6 +25,8 @@ The proxy key identifies a principal. The principal's allowed models, limits, ca
 Shared native routes cover Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`, OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket, and Gemini `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens` (also under `/v1/models/{model}`). The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists additional provider-prefixed operations and their eligible credentials.
 
 xAI serves [HTTP routes and Responses WebSocket mode](/docs/reference/source/runtime-management/#xai-endpoint-reference) under `/xai/v1/`. Unscoped `/v1/responses` is OpenAI-only.
+
+Muse serves its [native routes](/docs/reference/source/runtime-management/#muse-endpoint-reference) under `/muse/v1/`. A Muse Code subscription serves only the Muse Code client; other clients need a pay-as-you-go API key.
 
 cc-lb preserves provider-native protocols and does not translate between providers or act as a universal multi-provider gateway. Vertex AI Gemini is supported through the scoped API-key and credential kinds; Express and regional API-key targets support generate/stream/countTokens only because Google rejects API keys for cache, catalog, and Live, while regional credentials add approved cached-content create/use, publisher model-catalog list/get, and Live routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; explicit cached-content billing remains Vertex-controlled; Bedrock remains unsupported.
 

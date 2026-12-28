@@ -15,7 +15,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useId, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef } from 'react';
 import {
   type AnthropicWorkspace,
   ApiError,
@@ -28,6 +28,8 @@ import {
   type ConfigFileSavedResponse,
   type ConfigHistoryResponse,
   type ConfigValidationReport,
+  type ConfigVersionResponse,
+  type ConnectOffer,
   type CreateFederationIssuerInput,
   type CreateFederationRuleInput,
   type CredentialMode,
@@ -46,8 +48,10 @@ import {
   deleteJson,
   type EventsHistogramPayload,
   type EventsHistogramRange,
+  type FederationConnectBody,
   fetchEventsHistogram,
   fetchWithAuth,
+  getFederationConnect,
   getJson,
   isPermissionDenied,
   type KeyListResponse,
@@ -88,6 +92,7 @@ import {
   type UpstreamLinkRelation,
   type UpstreamOAuthStatusResponse,
   type UpstreamWorkspacesResponse,
+  updateFederationConnect,
   updateFederationIssuer,
   updateFederationRule,
   updateUpstreamDestination,
@@ -104,6 +109,7 @@ import {
   getCacheKeepaliveSessionDetail,
   getCacheKeepaliveSessions,
 } from './cacheKeepaliveApi';
+import { useEntryState } from './hooks/useEntryState';
 import {
   usePermittedInfiniteQuery,
   usePermittedPolledData,
@@ -118,7 +124,7 @@ import {
 import { type ProviderFamily, providerOf } from './providers';
 import { useVisibility } from './visibilityManager';
 
-const PRINCIPAL_WRITE_MUTATION_KEY = ['principal-write'] as const;
+export const PRINCIPAL_WRITE_MUTATION_KEY = ['principal-write'] as const;
 
 export const POLLING_INTERVALS = {
   SUMMARY_MS: 5_000,
@@ -427,6 +433,8 @@ export const qk = {
   upstreamSubscriptionMetadataAll: UPSTREAM_SUBSCRIPTION_METADATA_KEY,
   configEditor: ['config', 'editor'] as const,
   configHistory: ['config', 'history'] as const,
+  configVersion: (revision: number | null) =>
+    ['config', 'version', revision] as const,
   subscriptionQuotaLatest: (params: Record<string, any>) =>
     ['subscription-quota', 'latest', params] as const,
   subscriptionQuotaSeries: (params: Record<string, any>) =>
@@ -439,8 +447,10 @@ export const qk = {
     principalId: string,
     filters: CacheKeepaliveSessionsFilters,
   ) => ['cache-keepalive', 'sessions', principalId, filters] as const,
-  cacheKeepaliveSummary: (principalId: string) =>
-    ['cache-keepalive', 'summary', principalId] as const,
+  cacheKeepaliveSummary: (
+    principalId: string,
+    horizon: CacheKeepaliveHorizon = '24h',
+  ) => ['cache-keepalive', 'summary', principalId, horizon] as const,
   cacheKeepaliveSessionDetail: (
     principalId: string,
     sessionId: string,
@@ -455,7 +465,10 @@ export const qk = {
       horizon,
       rowFingerprint,
     ] as const,
+  /** Made from principals, issuers, rules and the Connect choice. */
+  connect: ['connect'] as const,
   federationIssuers: ['federation', 'issuers'] as const,
+  federationConnect: ['federation', 'connect'] as const,
   federationRules: (issuerId?: string) =>
     ['federation', 'rules', issuerId ?? null] as const,
   federationIdentities: (principalId?: string) =>
@@ -463,7 +476,7 @@ export const qk = {
   federationSigningKeys: ['federation', 'signing-keys'] as const,
 };
 
-async function invalidatePrincipalRecordQueries(
+export async function invalidatePrincipalRecordQueries(
   client: QueryClient,
   id: string,
 ) {
@@ -670,6 +683,8 @@ export function usePrincipalKeys(id: string | null) {
     queryKey: qk.principalKeys(id ?? ''),
     queryFn: () => getJson<KeyListResponse>(`/admin/v1/principals/${id}/keys`),
     enabled: !!id,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
   });
 }
 export function usePluginRegistry() {
@@ -688,6 +703,8 @@ export function usePluginChain(principalId: string | null, slot?: ChainSlot) {
       );
     },
     enabled: !!principalId,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
   });
 }
 export function useDefaultPluginChain(slot: ChainSlot) {
@@ -707,6 +724,8 @@ export function useRouterTerminalStrategy(principalId: string | null) {
         `/admin/v1/principals/${principalId}/router-terminal`,
       ),
     enabled: !!principalId,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
   });
 }
 
@@ -714,7 +733,8 @@ export function useEventsHistogram(
   inputFilters: Record<string, string | undefined>,
   range: EventsHistogramRange | null,
   options?: {
-    readonly poll?: boolean;
+    /** False stops polling; a number of milliseconds replaces the interval. */
+    readonly poll?: boolean | number;
     readonly providers?: readonly ProviderFamily[];
   },
 ) {
@@ -727,6 +747,8 @@ export function useEventsHistogram(
       }
       return fetchEventsHistogram(filters, range);
     },
+    // The chart says itself what it lacks.
+    meta: { inlineError: true },
     enabled: range !== null && filters.providers !== '',
     // The bucket-snapped range keeps the key stable, so without a poll the
     // trailing bucket would only grow when a bucket boundary rolls over.
@@ -735,13 +757,28 @@ export function useEventsHistogram(
     refetchInterval: (query) =>
       options?.poll === false || isPermissionDenied(query.state.error)
         ? false
-        : POLLING_INTERVALS.RECENT_EVENTS_MS,
+        : typeof options?.poll === 'number'
+          ? options.poll
+          : POLLING_INTERVALS.RECENT_EVENTS_MS,
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey[0] === 'events' &&
       previousQuery.queryKey[1] === 'histogram' &&
       hasSameEventFilters(previousQuery.queryKey[2], filters)
         ? previousData
         : undefined,
+  });
+}
+
+/** When the stored request history begins, whatever the filters. */
+export function useOldestRequest(enabled: boolean) {
+  return usePermittedQuery('request_events:list', {
+    queryKey: ['events', 'oldest'],
+    queryFn: () => getJson<{ ts_ms: number | null }>('/admin/v1/events/oldest'),
+    // The chart falls back to a week.
+    meta: { inlineError: true },
+    enabled,
+    // Retention moves the start, and a new store has none yet.
+    refetchInterval: 300_000,
   });
 }
 
@@ -755,7 +792,11 @@ export function useRequestEventDetail(eventId: string | null) {
       );
     },
     enabled: !!eventId,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
     staleTime: Infinity,
+    // The inspector says what is missing; a toast would repeat it.
+    meta: { inlineError: true },
   });
 }
 
@@ -770,7 +811,8 @@ export type RecentEventsPageParam =
       readonly kind: 'cursor';
       readonly limit: number;
       readonly ts_ms: number;
-      readonly event_id: string;
+      /** Absent when resuming a search, which starts strictly before `ts_ms`. */
+      readonly event_id?: string;
     };
 
 type RecentEventsPageQueryKey = readonly [
@@ -797,16 +839,20 @@ export function getRecentEventsCursor(event: {
 export function fetchRecentEventsPage(
   filters: Record<string, string | undefined>,
   pageParam: RecentEventsPageParam,
+  signal?: AbortSignal,
 ): Promise<RecentEventsPayload> {
   const params = new URLSearchParams();
   appendQueryParams(params, filters);
   if (pageParam.kind === 'cursor') {
     params.set('until_ts_ms', String(pageParam.ts_ms));
-    params.set('until_event_id', pageParam.event_id);
+    if (pageParam.event_id !== undefined) {
+      params.set('until_event_id', pageParam.event_id);
+    }
   }
   params.set('limit', String(pageParam.limit));
   return getJson<RecentEventsPayload>(
     `/admin/v1/events/recent?${params.toString()}`,
+    { signal },
   );
 }
 
@@ -815,7 +861,8 @@ export function recentEventsPageQueryOptions(
   pageParam: RecentEventsPageParam,
 ) {
   const cursorTs = pageParam.kind === 'cursor' ? pageParam.ts_ms : null;
-  const cursorEventId = pageParam.kind === 'cursor' ? pageParam.event_id : null;
+  const cursorEventId =
+    pageParam.kind === 'cursor' ? (pageParam.event_id ?? null) : null;
   return queryOptions<
     RecentEventsPayload,
     Error,
@@ -829,7 +876,9 @@ export function recentEventsPageQueryOptions(
       cursorTs,
       cursorEventId,
     ],
-    queryFn: () => fetchRecentEventsPage(filters, pageParam),
+    queryFn: ({ signal }) => fetchRecentEventsPage(filters, pageParam, signal),
+    // Every list says itself that it could not be loaded or refreshed.
+    meta: { inlineError: true },
     enabled: filters.providers !== '',
   });
 }
@@ -865,26 +914,35 @@ export function useUpstreamNameMap(): Map<string, string> {
     return m;
   }, [upstreams.data]);
 }
+/** Numbers each run through the audit, so that no two share their pages. */
+let auditTrails = 0;
+
 export function useAudit(filters: {
   category?: AuditCategory;
+  /** The affected principal. The server rejects it with an actor filter. */
   principal_id?: string;
+  /** Who made the change: the server needs both parts of the identity. */
+  actor_authority?: string;
+  actor_subject?: string;
   since?: string;
   until?: string;
 }) {
-  const scope = useId();
   const key = qk.audit(filters);
   const filterHash = hashKey(key);
-  const [trail, setTrail] = useState({
+  const newTrail = () => ({
     filterHash,
-    revision: 0,
+    revision: ++auditTrails,
     refresh: false,
   });
-  // A return to previously used filters starts at the newest entry too.
+  const [trail, setTrail, recall] = useEntryState('audit-trail', newTrail);
+  // Filters chosen again start at the newest entry; Back returns to the
+  // entries that were read before.
   if (trail.filterHash !== filterHash) {
-    setTrail({ filterHash, revision: trail.revision + 1, refresh: false });
+    const before = recall();
+    setTrail(before?.filterHash === filterHash ? before : newTrail());
   }
   const query = usePermittedInfiniteQuery('audit_logs:read', {
-    queryKey: [...key, scope, trail.revision],
+    queryKey: [...key, trail.revision],
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: '200', admin_only: 'true' });
@@ -900,12 +958,21 @@ export function useAudit(filters: {
     meta: { inlineError: true },
     // Only an explicit Refresh replaces this trail's cursor chain.
     staleTime: Infinity,
-    gcTime: 0,
+    // Long enough for Back to find the entries and the place in them.
+    gcTime: 5 * 60_000,
+    // Until there is a first page, keep trying as the request list does.
+    refetchInterval: ({ state }) =>
+      state.data === undefined &&
+      state.error !== null &&
+      !isPermissionDenied(state.error)
+        ? POLLING_INTERVALS.RECENT_EVENTS_MS
+        : false,
   });
+  const isRecovering = query.isPending && query.errorUpdateCount > 0;
   const restart = () => {
     setTrail((current) =>
       current === trail
-        ? { ...current, revision: current.revision + 1, refresh: true }
+        ? { ...current, revision: ++auditTrails, refresh: true }
         : current,
     );
   };
@@ -919,9 +986,33 @@ export function useAudit(filters: {
     isFetchingNextPage: query.isFetchingNextPage,
     isFetchNextPageError: query.isFetchNextPageError,
     isPending: query.isPending,
-    isRefreshing: trail.refresh && query.isPending,
+    /** Reads again by itself after the first page failed. */
+    isRecovering,
+    isRefreshing: trail.refresh && query.isPending && !isRecovering,
     restart,
   };
+}
+/** The audit entries of one second, to find an entry opened by a link. */
+export function useAuditAt(
+  filters: Parameters<typeof useAudit>[0],
+  unixSecs: number | null,
+) {
+  const second = unixSecs === null ? undefined : String(unixSecs);
+  const at = { ...filters, since: second, until: second };
+  return usePermittedQuery('audit_logs:read', {
+    queryKey: [...qk.audit(at), 'at'],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ limit: '200', admin_only: 'true' });
+      appendQueryParams(params, at);
+      return getJson<AuditQueryResponse>(`/admin/v1/audit?${params}`, {
+        signal,
+      });
+    },
+    enabled: unixSecs !== null,
+    placeholderData: undefined,
+    staleTime: Infinity,
+    meta: { inlineError: true },
+  });
 }
 export function useUpstreamOAuthStatus(id: string | null | undefined) {
   return usePermittedQuery('upstreams:read_account', {
@@ -986,8 +1077,21 @@ export function useConfigEditor() {
 export function useConfigHistory() {
   return usePermittedQuery('config:read', {
     queryKey: qk.configHistory,
+    meta: { inlineError: true },
     queryFn: () =>
       getJson<ConfigHistoryResponse>('/admin/v1/config/history?limit=20'),
+  });
+}
+
+/** One saved version; it never changes once it is written. */
+export function useConfigVersion(revision: number | null) {
+  return usePermittedQuery('config:read', {
+    queryKey: qk.configVersion(revision),
+    meta: { inlineError: true },
+    enabled: revision !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: () =>
+      getJson<ConfigVersionResponse>(`/admin/v1/config/history/${revision}`),
   });
 }
 
@@ -1161,7 +1265,8 @@ export function useSubscriptionQuotaPoolHistory(
           overview ||
           provider === 'openai' ||
           provider === 'gemini' ||
-          provider === 'xai'
+          provider === 'xai' ||
+          provider === 'muse'
         ) {
           // Query and display bounds must share the server's clock so skew
           // cannot make a clamped ancient anchor look like recent history.
@@ -1267,6 +1372,7 @@ export interface CreateUpstreamRequest {
   allow_unverified?: boolean;
   project_id?: string | null;
   location?: string | null;
+  fallback_locations?: string[];
   express?: boolean;
   api_version?: 'v1' | 'v1beta1';
   vertex_credential_type?: VertexCredentialType;
@@ -1292,6 +1398,8 @@ export function useCreateUpstream() {
 export function useDeleteUpstream() {
   const qc = useQueryClient();
   return useMutation({
+    // The delete dialog stays open and says why.
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       spec_revision,
@@ -1306,6 +1414,8 @@ export interface UpdateUpstreamRequest {
   name?: string | null;
   project_id?: string | null;
   location?: string | null;
+  /** Omit to keep the stored list; an empty list clears it. */
+  fallback_locations?: string[];
   api_version?: 'v1' | 'v1beta1';
   /**
    * Org-scoped API keys only; the server re-probes before persisting.
@@ -1473,6 +1583,8 @@ export interface InstallUpstreamWifCredentialRequest {
   clear_project_id?: boolean;
   vertex_project_id?: string;
   vertex_location?: string;
+  /** Omit to keep the stored list; an empty list clears it. */
+  fallback_locations?: string[];
   skip_preflight?: boolean;
   allow_unverified?: boolean;
 }
@@ -1713,6 +1825,8 @@ export function useUpstreamWorkspaces(upstreamId: string | null) {
   const query = useQuery({
     queryKey: qk.upstreamWorkspaces(upstreamId ?? ''),
     enabled: allowed && upstreamId !== null,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
     retry: false,
     meta: { inlineError: true },
     queryFn: async ({ signal }): Promise<UpstreamWorkspacesResult> => {
@@ -1796,6 +1910,8 @@ export function useFireNowUpstreamWarmup() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: ['upstreams', 'fire-now'],
+    // The three warm-up writes: every caller says what did not happen.
+    meta: { inlineError: true },
     mutationFn: async ({
       id,
       lane,
@@ -1837,6 +1953,7 @@ export function useClearUpstreamWarmupDialectPlugin() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: ['upstreams', 'clear-warmup-dialect-plugin'],
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       spec_revision,
@@ -1858,6 +1975,7 @@ export function useUpdateUpstreamWarmupSettings() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: ['upstreams', 'update-warmup-settings'],
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       body,
@@ -1922,9 +2040,9 @@ export function useOAuthComplete({
       postJson<
         | {
             upstream_id: string;
-            expires_at_unix_secs: number;
+            expires_at_unix_secs: number | null;
             access_token_fingerprint: string;
-            mode: OAuthTokenMode;
+            mode: OAuthTokenMode | null;
             long_lived_fallback: boolean;
             fallback_reason: OAuthFallbackReason | null;
             granted_expires_in_secs: number | null;
@@ -1958,7 +2076,12 @@ export function useCreatePrincipal() {
       allowed_upstreams?: string[];
       default_limits?: PrincipalDefaultLimit[];
     }) => postJson<Principal, typeof body>('/admin/v1/principals', body),
-    onSuccess: () => qc.invalidateQueries({ queryKey: qk.principals }),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: qk.principals }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
+    meta: { inlineError: true },
   });
 }
 export function usePrincipalWritePending(id: string) {
@@ -1981,9 +2104,11 @@ export function useDeletePrincipal() {
       deleteJson(`/admin/v1/principals/${id}`, { ifMatch: revision }),
     onSuccess: (_d, vars) => {
       qc.invalidateQueries({ queryKey: qk.principals });
+      qc.invalidateQueries({ queryKey: qk.connect });
       qc.invalidateQueries({ queryKey: qk.status });
       qc.invalidateQueries({ queryKey: ['plugin-chain', vars.id] });
     },
+    meta: { inlineError: true },
   });
 }
 export function useTogglePrincipal() {
@@ -2007,6 +2132,7 @@ export function useTogglePrincipal() {
     onSuccess: async (_data, vars) => {
       await invalidatePrincipalRecordQueries(qc, vars.id);
     },
+    meta: { inlineError: true },
   });
 }
 export function useSetAllowedModels() {
@@ -2029,6 +2155,7 @@ export function useSetAllowedModels() {
     onSuccess: async (_data, vars) => {
       await invalidatePrincipalRecordQueries(qc, vars.id);
     },
+    meta: { inlineError: true },
   });
 }
 export function useUpdatePrincipalDefaultLimits() {
@@ -2052,6 +2179,7 @@ export function useUpdatePrincipalDefaultLimits() {
     onSuccess: async (_data, vars) => {
       await invalidatePrincipalRecordQueries(qc, vars.id);
     },
+    meta: { inlineError: true },
   });
 }
 
@@ -2059,6 +2187,8 @@ export function useUpdatePrincipalCacheKeepalive() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: PRINCIPAL_WRITE_MUTATION_KEY,
+    // Callers show the error beside the setting.
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       cache_keepalive,
@@ -2085,6 +2215,8 @@ export function useUpdatePrincipalOpenaiOauthCompat() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: PRINCIPAL_WRITE_MUTATION_KEY,
+    // Callers show the error beside the setting.
+    meta: { inlineError: true },
     mutationFn: ({
       id,
       openai_oauth_compat,
@@ -2118,6 +2250,7 @@ export function useIssueKey() {
       ),
     onSuccess: (_d, vars) =>
       qc.invalidateQueries({ queryKey: qk.principalKeys(vars.id) }),
+    meta: { inlineError: true },
   });
 }
 /**
@@ -2151,6 +2284,8 @@ export interface UploadWasmResponse {
 export function useUploadWasm() {
   const qc = useQueryClient();
   return useMutation({
+    // The upload dialog shows its own error.
+    meta: { inlineError: true },
     mutationFn: async ({
       file,
       confirmReplacement,
@@ -2213,13 +2348,19 @@ export function usePluginReferences(id: string | null) {
         `/admin/v1/plugins/registry/${id}/references`,
       ),
     enabled: !!id,
+    // Another object's data must not stand in for this one's.
+    placeholderData: undefined,
     gcTime: 0,
+    // Every reader shows the failure beside the list.
+    meta: { inlineError: true },
   });
 }
 
 export function useDeletePlugin() {
   const qc = useQueryClient();
   return useMutation({
+    // The delete dialog shows its own error.
+    meta: { inlineError: true },
     onMutate: async (vars) => {
       await qc.cancelQueries({
         queryKey: qk.pluginReferences(vars.id),
@@ -2273,6 +2414,7 @@ export function useDeletePlugin() {
 export function usePatchPlugin() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'The label was not saved' },
     mutationFn: ({
       id,
       label,
@@ -2293,6 +2435,8 @@ export function usePatchPlugin() {
 export function useGcPlugins() {
   const qc = useQueryClient();
   return useMutation({
+    // The clean-up dialog shows its own error.
+    meta: { inlineError: true },
     mutationFn: () =>
       postJson<{ removed: string[]; count: number }, Record<string, never>>(
         '/admin/v1/plugins/wasm/gc',
@@ -2369,6 +2513,7 @@ function isDefaultChainStaleError(err: unknown): boolean {
 export function useInsertDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'The filter was not added' },
     mutationFn: (body: {
       slot: ChainSlot;
       wasm_registry_id: string;
@@ -2389,6 +2534,7 @@ export function useInsertDefaultChainEntry() {
 export function useReorderDefaultChain() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'Plugin order was not changed' },
     mutationFn: (
       entries: {
         id: string;
@@ -2410,6 +2556,7 @@ export function useReorderDefaultChain() {
 export function useDeleteDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { failure: 'The filter was not removed' },
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteJson(`/admin/v1/plugins/default-chain-entries/${id}`, {
         ifMatch: revision,
@@ -2469,6 +2616,7 @@ export function useUpdateRouterTerminalStrategy() {
 export function useValidateConfig() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: ({
       expected_revision,
       storage_url_replacement,
@@ -2504,6 +2652,7 @@ export function useValidateConfig() {
 export function useSaveDraft() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: ({
       draft,
       expected_revision,
@@ -2523,6 +2672,7 @@ export function useSaveDraft() {
 export function useSaveConfigFile() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: ({
       expected_revision,
       expected_fingerprint,
@@ -2588,6 +2738,7 @@ export function useCompleteOauthDraft() {
 export function useCreateFromOauthDraft() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: (body: {
       state_token: string;
       name: string;
@@ -2715,6 +2866,8 @@ export function useWarmupSummary(upstreamId: string) {
       queryFn: () =>
         getJson<WarmupSummary>(`/admin/v1/upstreams/${upstreamId}/warmup`),
       enabled: Boolean(upstreamId),
+      // Another object's data must not stand in for this one's.
+      placeholderData: undefined,
       staleTime: 15_000,
     },
     POLLING_INTERVALS.WARMUP_SUMMARY_MS,
@@ -2729,6 +2882,13 @@ export function useWarmupAttempts(
   return usePermittedInfiniteQuery('upstreams:read', {
     queryKey: warmupKeys.attempts(upstreamId, filters),
     enabled: enabled && Boolean(upstreamId),
+    // Other filters keep the attempts on show; another upstream does not.
+    placeholderData: (
+      previousData:
+        | InfiniteData<WarmupHistoryPage, string | undefined>
+        | undefined,
+      previousQuery,
+    ) => (previousQuery?.queryKey[2] === upstreamId ? previousData : undefined),
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) => {
       const params = new URLSearchParams();
@@ -2917,18 +3077,22 @@ export function useCacheKeepaliveSessions(
   };
 }
 
-export function useCacheKeepaliveSummary(principalId: string, enabled = true) {
+export function useCacheKeepaliveSummary(
+  principalId: string,
+  enabled = true,
+  horizon: CacheKeepaliveHorizon = '24h',
+) {
   return usePermittedPolledData(
     'cache_keepalive:read',
     {
-      queryKey: qk.cacheKeepaliveSummary(principalId),
+      queryKey: qk.cacheKeepaliveSummary(principalId, horizon),
       enabled: enabled && Boolean(principalId),
       meta: { inlineError: true },
       placeholderData: undefined,
       queryFn: () =>
         getCacheKeepaliveSessions(principalId, {
           limit: 0,
-          horizon: '24h',
+          horizon,
         }),
       select: (response) => response.summary,
     },
@@ -3017,16 +3181,55 @@ export type {
   UpdateFederationRuleInput,
 } from './api';
 
+/** Every role may read this, so no permission is asked for. */
+export function useConnectOffer() {
+  return useQuery({
+    queryKey: qk.connect,
+    meta: { inlineError: true },
+    queryFn: ({ signal }) =>
+      getJson<ConnectOffer>('/admin/v1/connect', { signal }),
+  });
+}
+
 export function useFederationIssuers() {
   return usePermittedQuery('federation_issuers:read', {
     queryKey: qk.federationIssuers,
+    meta: { inlineError: true },
     queryFn: ({ signal }) => listFederationIssuers({ signal }),
+  });
+}
+
+export function useFederationConnect() {
+  return usePermittedQuery('federation_issuers:read', {
+    queryKey: qk.federationConnect,
+    queryFn: ({ signal }) => getFederationConnect({ signal }),
+  });
+}
+
+export function useUpdateFederationConnect() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      revision,
+      body,
+    }: {
+      revision: number;
+      body: FederationConnectBody;
+    }) => updateFederationConnect(revision, body),
+    meta: { inlineError: true },
+    onSuccess: async (saved) => {
+      // A read that began before the save would put the old choice back.
+      await qc.cancelQueries({ queryKey: qk.federationConnect });
+      qc.setQueryData(qk.federationConnect, saved);
+      await qc.invalidateQueries({ queryKey: qk.connect });
+    },
   });
 }
 
 export function useFederationRules(issuerId?: string) {
   return usePermittedQuery('federation_rules:read', {
     queryKey: qk.federationRules(issuerId),
+    meta: { inlineError: true },
     queryFn: ({ signal }) => listFederationRules(issuerId, { signal }),
   });
 }
@@ -3056,7 +3259,10 @@ export function useCreateFederationIssuer() {
       createFederationIssuer(body),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 
@@ -3075,6 +3281,7 @@ export function useUpdateFederationIssuer() {
     meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
+        qc.invalidateQueries({ queryKey: qk.connect }),
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
         qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
       ]),
@@ -3089,8 +3296,10 @@ export function useDeleteFederationIssuer() {
     meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
+        qc.invalidateQueries({ queryKey: qk.connect }),
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
         qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.federationConnect }),
       ]),
   });
 }
@@ -3101,7 +3310,10 @@ export function useCreateFederationRule() {
     mutationFn: (body: CreateFederationRuleInput) => createFederationRule(body),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 
@@ -3119,7 +3331,10 @@ export function useUpdateFederationRule() {
     }) => updateFederationRule(id, revision, body),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 
@@ -3130,7 +3345,10 @@ export function useDeleteFederationRule() {
       deleteFederationRule(id, revision),
     meta: { inlineError: true },
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+        qc.invalidateQueries({ queryKey: qk.connect }),
+      ]),
   });
 }
 

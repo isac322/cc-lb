@@ -807,6 +807,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         let encrypted_oauth =
             cc_lb_aead::EncryptedOAuthTokens::encrypt(&aead, &bundle, upstream_id.as_bytes())
@@ -990,6 +991,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1207,6 +1209,24 @@ mod sqlite_tests {
         storage_arc.initialize().await.expect("init sqlite");
 
         let upstream_id = Uuid::new_v4();
+        // Pool usage counts only accounts whose sign-in can be opened.
+        let sign_in = cc_lb_aead::EncryptedOAuthTokens::encrypt(
+            &aead,
+            &cc_lb_aead::OAuthTokenBundle {
+                access_token: "access".to_owned(),
+                refresh_token: "refresh".to_owned(),
+                expires_at_unix_secs: 4_000_000_000,
+                refresh_token_expires_at_unix_secs: None,
+                account_id: None,
+                project_id: None,
+                oauth_profile: Default::default(),
+                scopes: Vec::new(),
+                never_refresh: false,
+                muse: None,
+            },
+            upstream_id.as_bytes(),
+        )
+        .expect("encrypt sign-in");
         UpstreamStore::create(
             storage_arc.as_ref(),
             UpstreamCreate {
@@ -1215,7 +1235,10 @@ mod sqlite_tests {
                 kind: UpstreamKind::OpenaiOauth,
                 base_url: None,
                 api_key_ciphertext: None,
-                oauth_tokens: None,
+                oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                    tokens: sign_in,
+                    never_refresh: false,
+                }),
                 warmup_enabled: false,
                 warmup_dialect_plugin: None,
                 workspace_id: None,
@@ -1319,6 +1342,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1580,6 +1604,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1624,6 +1649,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: true,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1668,6 +1694,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: true,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -1925,6 +1952,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),
@@ -2261,6 +2289,7 @@ mod sqlite_tests {
             oauth_profile: cc_lb_aead::GeminiOAuthProfile::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         };
         UpstreamStore::create(
             storage_arc.as_ref(),

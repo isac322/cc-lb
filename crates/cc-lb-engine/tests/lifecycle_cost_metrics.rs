@@ -322,6 +322,7 @@ async fn run_case_row(
             location: "us-central1".into(),
         },
         api_version: Default::default(),
+        fallback_locations: Vec::new(),
     });
     let upstream = storage
         .create(UpstreamCreate {

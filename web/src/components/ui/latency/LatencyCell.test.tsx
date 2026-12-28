@@ -25,7 +25,7 @@ function renderCell(
     </table>,
   );
   const trigger = screen.getByRole('button', {
-    name: /Latency .* show breakdown/,
+    name: /Took .* show breakdown/,
   });
   if (openBy === 'click') {
     fireEvent.click(trigger);
@@ -60,6 +60,27 @@ describe('LatencyCell timing breakdown', () => {
     vi.useRealTimers();
   });
 
+  it('shows Live session only for a realtime connection', () => {
+    const live = {
+      ...baseEvent,
+      status: 101,
+      protocol: 'websocket',
+      event_kind: 'gemini_generate_content',
+      duration_ms: 1000,
+      upstream_ttfb_ms: 100,
+      upstream_body_ms: 900,
+      response_body_wait_ms: 300,
+    } satisfies RequestEventWithPhase;
+    renderCell(live);
+    expect(screen.getByText('Live session')).toBeTruthy();
+    cleanup();
+    renderCell({ ...live, protocol: 'http' });
+    expect(screen.queryByText('Live session')).toBeNull();
+    cleanup();
+    renderCell({ ...live, event_kind: 'audio', response_body_wait_ms: null });
+    expect(screen.getByText('Live session')).toBeTruthy();
+  });
+
   it('shows all measured setup labels, measured zero, and Other setup', () => {
     renderCell({
       ...baseEvent,
@@ -80,6 +101,7 @@ describe('LatencyCell timing breakdown', () => {
     });
 
     const chronology = [
+      'Auth',
       'JSON parse',
       'Tokenizer queue',
       'Cache structure',
@@ -87,7 +109,6 @@ describe('LatencyCell timing breakdown', () => {
       'Cache token key',
       'Cache count lookup',
       'Cache tokenize',
-      'Auth',
       'Route',
       'Limit reserve',
       'Prepare signer',
@@ -117,7 +138,7 @@ describe('LatencyCell timing breakdown', () => {
       request_body_read_ms: 100,
       request_body_wait_ms: 30,
       request_body_process_ms: 20,
-      proxy_setup_ms: 200,
+      proxy_setup_ms: 150,
       auth_ms: 50,
       route_ms: 20,
       limit_reserve_ms: 10,
@@ -140,38 +161,36 @@ describe('LatencyCell timing breakdown', () => {
     });
 
     const expected = [
-      ['Downstream latency', /40(?:\.0)? ms.*4%/],
+      ['Client latency', /40(?:\.0)? ms.*4%/],
       ['cc-lb latency', /335(?:\.0)? ms.*34%/],
-      ['Upstream net latency', /50(?:\.0)? ms.*5%/],
-      ['Upstream wait latency', /340(?:\.0)? ms.*34%/],
-      ['Unattributed latency', /235(?:\.0)? ms.*24%/],
+      ['Connecting latency', /50(?:\.0)? ms.*5%/],
+      ['Waiting for provider latency', /340(?:\.0)? ms.*34%/],
+      ['Not attributed latency', /235(?:\.0)? ms.*24%/],
     ] as const;
     for (const [name, value] of expected) {
       expect(screen.getByRole('group', { name }).textContent).toMatch(value);
     }
 
     expect(
-      describedText(screen.getByRole('group', { name: 'Downstream latency' })),
-    ).toMatch(/not a network RTT measurement/i);
+      describedText(screen.getByRole('group', { name: 'Client latency' })),
+    ).toMatch(/^Not a network round-trip time\.$/);
     expect(
       describedText(
-        screen.getByRole('group', { name: 'Upstream wait latency' }),
+        screen.getByRole('group', { name: 'Waiting for provider latency' }),
       ),
-    ).toMatch(/provider generation, upstream transit, and runtime scheduling/i);
+    ).toMatch(/^Provider and network together\.$/);
     expect(screen.getByText('Retry overhead').getAttribute('title')).toMatch(
-      /one aggregate across prior attempts/i,
+      /^All earlier attempts together\.$/,
     );
     expect(
       describedText(
-        screen.getByRole('group', { name: 'Unattributed latency' }),
+        screen.getByRole('group', { name: 'Not attributed latency' }),
       ),
-    ).toMatch(
-      /cannot be assigned to one responsibility.*one aggregate across prior attempts.*no finer timing witness/i,
-    );
+    ).toMatch(/also holds the time of earlier attempts/);
     expect(screen.queryByText(/mixed/i)).toBeNull();
 
     const responsibilitySparkline = screen.getByRole('img', {
-      name: /Downstream 40 ms.*cc-lb 335 ms.*Upstream net 50 ms.*Upstream wait 340 ms.*Unattributed 235 ms/,
+      name: /Client 40 ms.*cc-lb 335 ms.*Connecting 50 ms.*Waiting for provider 340 ms.*Not attributed 235 ms/,
     });
     expect(
       Array.from(
@@ -197,7 +216,7 @@ describe('LatencyCell timing breakdown', () => {
       screen.getByRole('group', { name: 'cc-lb latency' }).textContent,
     ).toMatch(/56(?:\.0)? ms.*47%/);
     expect(
-      screen.getByRole('group', { name: 'Unattributed latency' }).textContent,
+      screen.getByRole('group', { name: 'Not attributed latency' }).textContent,
     ).toMatch(/64(?:\.0)? ms.*53%/);
   });
 
@@ -212,13 +231,13 @@ describe('LatencyCell timing breakdown', () => {
     });
 
     expect(
-      screen.getByRole('group', { name: 'Downstream latency' }).textContent,
+      screen.getByRole('group', { name: 'Client latency' }).textContent,
     ).toMatch(/30(?:\.0)? ms.*30%/);
     expect(
       screen.getByRole('group', { name: 'cc-lb latency' }).textContent,
     ).toMatch(/20(?:\.0)? ms.*20%/);
     expect(
-      screen.getByRole('group', { name: 'Unattributed latency' }).textContent,
+      screen.getByRole('group', { name: 'Not attributed latency' }).textContent,
     ).toMatch(/50(?:\.0)? ms.*50%/);
   });
 
@@ -242,9 +261,9 @@ describe('LatencyCell timing breakdown', () => {
 
       await user.keyboard(key);
       expect(trigger.getAttribute('aria-label')).toBe(
-        'Latency 100 ms, show breakdown',
+        'Took 100 ms, show breakdown',
       );
-      expect(describedText(trigger)).toBe('cc-lb 20 ms, Unattributed 80 ms');
+      expect(describedText(trigger)).toBe('cc-lb 20 ms, Not attributed 80 ms');
       expect(screen.getByText('Latency by responsibility')).toBeDefined();
       expect(screen.getByText('JSON parse')).toBeDefined();
     },
@@ -252,8 +271,8 @@ describe('LatencyCell timing breakdown', () => {
 
   it('previews timeline details only after the mouse moves and rests', () => {
     render(<LatencyTimeline event={{ ...baseEvent, dns_ms: 20 }} />);
-    const trigger = screen.getByRole('button', { name: /^Upstream net,/ });
-    const description = /DNS resolution and TCP\/TLS connection establishment/;
+    const trigger = screen.getByRole('button', { name: /^Connecting,/ });
+    const description = 'None when the connection is reused.';
     const stationaryMouse = {
       pointerId: 1,
       pointerType: 'mouse',
@@ -294,7 +313,7 @@ describe('LatencyCell timing breakdown', () => {
 
   it('dismisses timeline previews after leaving or pressing a settled preview', () => {
     render(<LatencyTimeline event={{ ...baseEvent, dns_ms: 20 }} />);
-    const trigger = screen.getByRole('button', { name: /^Upstream net,/ });
+    const trigger = screen.getByRole('button', { name: /^Connecting,/ });
     const mouse = { pointerId: 1, pointerType: 'mouse', clientY: 200 };
     const preview = () => {
       fireEvent.pointerOver(trigger, { ...mouse, clientX: 400 });
@@ -326,9 +345,9 @@ describe('LatencyCell timing breakdown', () => {
     });
 
     const upstreamNet = screen.getByRole('group', {
-      name: 'Upstream net latency',
+      name: 'Connecting latency',
     });
-    expect(upstreamNet.textContent).toMatch(/Upstream net.*Warm pool.*0 ms/);
+    expect(upstreamNet.textContent).toMatch(/Connecting.*Warm pool.*0 ms/);
     expect(screen.queryByText('DNS')).toBeNull();
     expect(screen.queryByText('Connect (TCP+TLS)')).toBeNull();
   });
@@ -382,14 +401,18 @@ describe('LatencyCell timing breakdown', () => {
     );
 
     expect(trigger.getAttribute('aria-label')).toBe(
-      'Latency 100 ms, show breakdown',
+      'Took 100 ms, show breakdown',
     );
     expect(describedText(trigger)).toBe(
-      'cc-lb 30 ms, Upstream wait 20 ms, Unattributed 50 ms, Ingress body 834.3 KB',
+      'cc-lb 30 ms, Waiting for provider 20 ms, Response body 50 ms, Ingress body 834.3 KB',
     );
 
     expect(screen.getByText('Ingress body: 834.3 KB')).toBeDefined();
-    const responsibilityOrder = ['cc-lb', 'Upstream wait', 'Unattributed'];
+    const responsibilityOrder = [
+      'cc-lb',
+      'Waiting for provider',
+      'Response body',
+    ];
     const popoverText =
       screen.getByText('Latency by responsibility').parentElement
         ?.textContent ?? '';
@@ -400,10 +423,10 @@ describe('LatencyCell timing breakdown', () => {
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
     expect(
       screen.getByRole('img', {
-        name: /cc-lb 30 ms.*Upstream wait 20 ms.*Unattributed 50 ms/,
+        name: /cc-lb 30 ms.*Waiting for provider 20 ms.*Response body 50 ms/,
       }),
     ).toBeDefined();
-    expect(screen.getByText('Unattributed')).toBeDefined();
+    expect(screen.getByText('Response body')).toBeDefined();
   });
 
   it('shows one stream relay label for a completed stream', () => {
@@ -423,7 +446,7 @@ describe('LatencyCell timing breakdown', () => {
     expect(screen.queryByText('Body collect')).toBeNull();
     expect(
       screen.getByRole('img', {
-        name: /cc-lb 200 ms.*Upstream wait 100 ms.*Unattributed 700 ms/,
+        name: /cc-lb 200 ms.*Waiting for provider 100 ms.*Response body 700 ms/,
       }),
     ).toBeDefined();
     expect(screen.queryByText('Partial stream (client cancelled)')).toBeNull();
@@ -447,10 +470,10 @@ describe('LatencyCell timing breakdown', () => {
     );
 
     expect(trigger.getAttribute('aria-label')).toBe(
-      'Latency 700 ms, show breakdown',
+      'Took 700 ms, show breakdown',
     );
     expect(describedText(trigger)).toBe(
-      'Downstream 10 ms, cc-lb 80 ms, Upstream wait 500 ms, Unattributed 110 ms',
+      'Client 10 ms, cc-lb 80 ms, Waiting for provider 500 ms, Response body 110 ms',
     );
 
     expect(
@@ -460,7 +483,7 @@ describe('LatencyCell timing breakdown', () => {
     expect(screen.queryByText('Stream relay')).toBeNull();
     expect(
       screen.getByRole('img', {
-        name: /Downstream 10 ms.*cc-lb 80 ms.*Upstream wait 500 ms.*Unattributed 110 ms/,
+        name: /Client 10 ms.*cc-lb 80 ms.*Waiting for provider 500 ms.*Response body 110 ms/,
       }),
     ).toBeDefined();
   });
@@ -476,7 +499,7 @@ describe('LatencyCell timing breakdown', () => {
     );
 
     expect(trigger.getAttribute('aria-label')).toBe(
-      'Latency 500 ms, show breakdown',
+      'Took 500 ms, show breakdown',
     );
     expect(describedText(trigger)).toBe('Renewal cycle 500 ms');
 
@@ -504,13 +527,11 @@ describe('LatencyCell timing breakdown', () => {
       finalize_ms: 10,
     });
 
-    expect(screen.getByText('Unattributed')).toBeDefined();
-    expect(
-      screen.getByText('Other lifecycle time').getAttribute('title'),
-    ).toMatch(/no finer timing witness/i);
+    expect(screen.getByText('Not attributed')).toBeDefined();
+    expect(screen.getByText('Other lifecycle time')).toBeDefined();
     expect(
       screen.getByRole('img', {
-        name: /cc-lb 20 ms.*Upstream wait 20 ms.*Unattributed 60 ms/,
+        name: /cc-lb 20 ms.*Waiting for provider 20 ms.*Not attributed 60 ms/,
       }),
     ).toBeDefined();
   });
@@ -526,7 +547,7 @@ describe('LatencyCell timing breakdown', () => {
     expect(screen.getByText('Request body read')).toBeDefined();
     expect(screen.getByRole('group', { name: 'cc-lb latency' })).toBeDefined();
     expect(
-      screen.getByRole('group', { name: 'Unattributed latency' }),
+      screen.getByRole('group', { name: 'Not attributed latency' }),
     ).toBeDefined();
     expect(screen.getAllByText('0 ms').length).toBeGreaterThanOrEqual(2);
   });

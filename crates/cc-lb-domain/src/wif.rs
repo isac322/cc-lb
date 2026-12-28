@@ -918,6 +918,7 @@ mod tests {
                 .is_err()
         );
         assert!(cross.validate_for_kind(UpstreamKind::XaiApiKey).is_err());
+        assert!(cross.validate_for_kind(UpstreamKind::MuseApiKey).is_err());
         assert!(
             sample_anthropic_file()
                 .validate_for_kind(UpstreamKind::OpenaiApiKey)

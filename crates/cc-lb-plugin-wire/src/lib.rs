@@ -3,7 +3,7 @@
 //! Public surface for plugin authors: hook wire types defined per version,
 //! schema metadata, and provider-qualified entrypoint helpers.
 //!
-//! - Router (`filter`): [`v3`] (`WireVersion::V3`), [`v4`] (`WireVersion::V4`)
+//! - Router (`filter`): [`v3`] (`WireVersion::V3`), [`v4`] (`WireVersion::V4`), [`v5`] (`WireVersion::V5`)
 //! - Shape family (`shape`, `transform_response`, `transform_sse_event`,
 //!   `transform_realtime_frame`, `shape_envelope_gemini`): [`v2`] (`WireVersion::V2`)
 //!
@@ -24,6 +24,7 @@ pub mod schema;
 pub mod v2;
 pub mod v3;
 pub mod v4;
+pub mod v5;
 #[cfg(feature = "std")]
 pub use metadata::{HookMetadata, MetadataError, PluginMetadata};
 pub use schema::*;

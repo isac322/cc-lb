@@ -316,6 +316,7 @@ pub(crate) async fn get_upstream_limit_resets(
     let upstream = UpstreamStore::get_by_id(storage.as_ref(), upstream_id)
         .await?
         .ok_or(UpstreamError::NotFound)?;
+    reject_muse_limit_reset(upstream.kind)?;
     if !matches!(
         upstream.kind,
         UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth
@@ -329,6 +330,18 @@ pub(crate) async fn get_upstream_limit_resets(
     Ok(Json(
         load_cached_limit_resets(&state, storage.as_ref(), &upstream, &latest).await?,
     ))
+}
+
+/// A Muse subscription is an OAuth upstream, so `not_oauth_upstream` would
+/// misstate why it has no resets.
+fn reject_muse_limit_reset(kind: UpstreamKind) -> Result<(), UpstreamError> {
+    if kind == UpstreamKind::MuseOauth {
+        return Err(UpstreamError::BadRequest {
+            error: "limit_reset_unsupported_kind",
+            detail: "Meta offers no limit reset for Muse Code subscriptions".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Loads only cached metadata. Callers batch quota samples before invoking
@@ -572,6 +585,7 @@ async fn dispatch_limit_reset_claim(
     body: &LimitResetClaimBody,
     metadata: &mut ClaimMetadata,
 ) -> Result<(ClaimFence, Result<LimitResetClaimResponse, UpstreamError>), UpstreamError> {
+    reject_muse_limit_reset(upstream.kind)?;
     if upstream.kind == UpstreamKind::OpenaiOauth {
         return dispatch_openai_limit_reset_claim(state, storage, upstream, body, metadata).await;
     }

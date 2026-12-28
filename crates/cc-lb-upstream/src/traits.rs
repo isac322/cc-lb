@@ -66,6 +66,19 @@ pub trait Signer: Send + Sync {
 pub trait SignerFactory: Send + Sync {
     /// Builds a signer for the selected upstream.
     async fn build(&self, upstream: &Upstream) -> Result<Arc<dyn Signer>, SignerError>;
+
+    /// Builds a signer that sends the request to one allowed Vertex location.
+    /// A factory that cannot target a location fails instead of signing for
+    /// another one.
+    async fn build_for_vertex_location(
+        &self,
+        _upstream: &Upstream,
+        location: &str,
+    ) -> Result<Arc<dyn Signer>, SignerError> {
+        Err(SignerError::SigningFailed {
+            reason: format!("signer factory cannot target Vertex location `{location}`"),
+        })
+    }
 }
 
 /// Factory extension that binds signer construction to the router-selected upstream.

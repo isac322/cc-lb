@@ -70,7 +70,7 @@ function eventSourceOptionsAt(index: number): EventSourceOptions {
   return input;
 }
 
-function makeFinalMessage(cursor: number): EventSourceMessage {
+function makeFinalMessage(cursor: number, id = cursor): EventSourceMessage {
   const update: RequestEventUpdate = {
     phase: 'final',
     payload: {
@@ -85,7 +85,7 @@ function makeFinalMessage(cursor: number): EventSourceMessage {
       cursor,
     },
   };
-  return { data: JSON.stringify(update) };
+  return { id: id.toString(), data: JSON.stringify(update) };
 }
 
 describe('useLiveEventStream connection lifecycle', () => {
@@ -288,7 +288,8 @@ describe('useLiveEventStream connection lifecycle', () => {
       throw new Error('Expected an EventSource message handler');
     }
 
-    act(() => initialOptions.onMessage?.(makeFinalMessage(7)));
+    // Published locally at 12 while the resumable position is still 7.
+    act(() => initialOptions.onMessage?.(makeFinalMessage(12, 7)));
     visibilityState.visible = false;
     visibilityState.gracePeriodElapsed = true;
     rerender();

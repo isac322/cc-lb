@@ -11,52 +11,6 @@ pub type Body = AxumBody;
 /// The version filter cold-starts older persisted observations.
 pub use cc_lb_domain::HASH_SCHEMA_VERSION;
 
-pub(super) struct CompatBodyTimingGuard {
-    pub(super) observer: Option<LifecycleContext>,
-    pub(super) timing: compat_response::CompatBodyTiming,
-}
-
-impl CompatBodyTimingGuard {
-    pub(super) fn start(observer: LifecycleContext) -> Self {
-        Self {
-            observer: Some(observer),
-            timing: compat_response::CompatBodyTiming::start(),
-        }
-    }
-
-    pub(super) fn start_or_resume(
-        observer: LifecycleContext,
-        existing: Option<compat_response::CompatBodyTiming>,
-    ) -> Self {
-        match existing {
-            Some(timing) => Self {
-                observer: Some(observer),
-                timing,
-            },
-            None => Self::start(observer),
-        }
-    }
-
-    pub(super) fn publish(&mut self) {
-        let Some(observer) = self.observer.take() else {
-            return;
-        };
-        let now = Instant::now();
-        observer.set_io_timings(self.timing.snapshot(now));
-        let first_body_chunk_ms = self
-            .timing
-            .first_body_chunk_at
-            .map(|at| duration_to_ms(at.saturating_duration_since(self.timing.collect_started)));
-        observer.set_termination_timings(None, None, first_body_chunk_ms);
-    }
-}
-
-impl Drop for CompatBodyTimingGuard {
-    fn drop(&mut self) {
-        self.publish();
-    }
-}
-
 pub(super) fn push_buffered_data(
     data: &[u8],
     body: &Body,
@@ -121,6 +75,24 @@ pub enum RequestKind {
     XaiTts,
     XaiModels,
     XaiImageModels,
+    MuseMessages,
+    MuseCountTokens,
+    MuseResponses,
+    MuseResponsesInputTokens,
+    MuseStoredResponse,
+    MuseChatCompletions,
+    MuseImages,
+    MuseVideos,
+    MuseVideoResource,
+    MuseFiles,
+    MuseContainers,
+    MuseModels,
+    MuseStatus,
+    MuseTranscribe,
+    MuseClientModels,
+    MuseClientTools,
+    Muse3dGeneration,
+    Muse3dJob,
 }
 
 impl RequestKind {
@@ -162,7 +134,14 @@ impl RequestKind {
             return false;
         }
         match kind {
-            K::AnthropicApiKey | K::GeminiApiKey | K::XaiApiKey | K::XaiOauth => true,
+            K::AnthropicApiKey
+            | K::GeminiApiKey
+            | K::XaiApiKey
+            | K::XaiOauth
+            | K::MuseApiKey
+            // The client restriction depends on headers and is applied to the
+            // candidate list, not here.
+            | K::MuseOauth => true,
             K::OpenaiApiKey => self != Self::OpenaiCodexAuxiliary,
             K::AnthropicOauth => matches!(self, Self::AnthropicMessages | Self::AnthropicModels),
             K::OpenaiOauth => matches!(
@@ -227,6 +206,24 @@ impl RequestKind {
             Self::XaiTts => ProviderCapability::XaiTts,
             Self::XaiModels => ProviderCapability::XaiModels,
             Self::XaiImageModels => ProviderCapability::XaiImageModels,
+            Self::MuseMessages => ProviderCapability::MuseMessages,
+            Self::MuseCountTokens => ProviderCapability::MuseCountTokens,
+            Self::MuseResponses => ProviderCapability::MuseResponses,
+            Self::MuseResponsesInputTokens => ProviderCapability::MuseResponsesInputTokens,
+            Self::MuseStoredResponse => ProviderCapability::MuseStoredResponse,
+            Self::MuseChatCompletions => ProviderCapability::MuseChatCompletions,
+            Self::MuseImages => ProviderCapability::MuseImages,
+            Self::MuseVideos => ProviderCapability::MuseVideos,
+            Self::MuseVideoResource => ProviderCapability::MuseVideoResource,
+            Self::MuseFiles => ProviderCapability::MuseFiles,
+            Self::MuseContainers => ProviderCapability::MuseContainers,
+            Self::MuseModels => ProviderCapability::MuseModels,
+            Self::MuseStatus => ProviderCapability::MuseStatus,
+            Self::MuseTranscribe => ProviderCapability::MuseTranscribe,
+            Self::MuseClientModels => ProviderCapability::MuseClientModels,
+            Self::MuseClientTools => ProviderCapability::MuseClientTools,
+            Self::Muse3dGeneration => ProviderCapability::Muse3dGeneration,
+            Self::Muse3dJob => ProviderCapability::Muse3dJob,
         }
     }
 
@@ -277,6 +274,24 @@ impl From<ProviderCapability> for RequestKind {
             ProviderCapability::XaiTts => Self::XaiTts,
             ProviderCapability::XaiModels => Self::XaiModels,
             ProviderCapability::XaiImageModels => Self::XaiImageModels,
+            ProviderCapability::MuseMessages => Self::MuseMessages,
+            ProviderCapability::MuseCountTokens => Self::MuseCountTokens,
+            ProviderCapability::MuseResponses => Self::MuseResponses,
+            ProviderCapability::MuseResponsesInputTokens => Self::MuseResponsesInputTokens,
+            ProviderCapability::MuseStoredResponse => Self::MuseStoredResponse,
+            ProviderCapability::MuseChatCompletions => Self::MuseChatCompletions,
+            ProviderCapability::MuseImages => Self::MuseImages,
+            ProviderCapability::MuseVideos => Self::MuseVideos,
+            ProviderCapability::MuseVideoResource => Self::MuseVideoResource,
+            ProviderCapability::MuseFiles => Self::MuseFiles,
+            ProviderCapability::MuseContainers => Self::MuseContainers,
+            ProviderCapability::MuseModels => Self::MuseModels,
+            ProviderCapability::MuseStatus => Self::MuseStatus,
+            ProviderCapability::MuseTranscribe => Self::MuseTranscribe,
+            ProviderCapability::MuseClientModels => Self::MuseClientModels,
+            ProviderCapability::MuseClientTools => Self::MuseClientTools,
+            ProviderCapability::Muse3dGeneration => Self::Muse3dGeneration,
+            ProviderCapability::Muse3dJob => Self::Muse3dJob,
         }
     }
 }
@@ -805,6 +820,38 @@ pub trait LimitCostEstimator: Send + Sync {
         )
     }
 
+    /// Prices input whose modalities are known and output that may be audio.
+    /// The default prices every input token alike.
+    fn estimate_max_with_modalities_for_context(
+        &self,
+        model: &str,
+        estimate: cc_lb_pricing::ModalityAdmissionEstimate,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        let input = estimate.input;
+        let max_input = [
+            input.text,
+            input.audio,
+            input.image,
+            input.video,
+            input.document,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(estimate.unattributed_input_tokens, u64::saturating_add);
+        self.estimate_max_with_cache_and_images_for_context(
+            model,
+            max_input,
+            estimate.max_output_tokens,
+            estimate.estimated_cache_tokens,
+            estimate.can_cross_cache_cliff,
+            estimate.use_image_rates,
+            service_tier,
+            pricing_context,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn estimate_max_with_cache_and_images_for_context(
         &self,
@@ -853,6 +900,23 @@ pub trait LimitCostEstimator: Send + Sync {
         )
     }
 
+    /// Raises an estimate by the model's Vertex regional-endpoint surcharge.
+    /// Implementations without a catalog leave it unchanged.
+    fn with_vertex_regional_uplift(&self, model: &str, cost_micros: i64) -> i64 {
+        let _ = model;
+        cost_micros
+    }
+
+    /// Price of one Google Search, or zero without a search rate.
+    fn gemini_search_micros(
+        &self,
+        model: &str,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> i64 {
+        let _ = (model, pricing_context);
+        0
+    }
+
     /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
     fn estimate_xai_image_generation(
         &self,
@@ -863,6 +927,12 @@ pub trait LimitCostEstimator: Send + Sync {
         size: Option<&str>,
     ) -> Option<i64> {
         let _ = (model, image_count, quality, resolution, size);
+        None
+    }
+
+    /// Prices the largest quantity a Muse media request can be billed for.
+    fn estimate_muse_media(&self, model: &str, usage: &cc_lb_lifecycle::MediaUsage) -> Option<i64> {
+        let _ = (model, usage);
         None
     }
 }
@@ -897,6 +967,13 @@ pub(super) struct RequestAffinityResolution {
     pub(super) pending_keys: Vec<UpstreamAffinityKey>,
 }
 
+/// The upstream identity that owns the Gemini resources of a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct GeminiOwner {
+    pub(super) upstream_id: Uuid,
+    pub(super) owner_epoch: u64,
+}
+
 pub(super) struct MultiOwnerAffinityMatch {
     pub(super) matched: Vec<(Uuid, UpstreamAffinityKey, u64, u64)>,
     pub(super) pending_keys: Vec<UpstreamAffinityKey>,
@@ -915,6 +992,14 @@ pub(super) struct RequestAffinityFailure {
 }
 
 impl RequestAffinityFailure {
+    pub(super) fn websocket_error(&self) -> WebSocketError {
+        WebSocketError::new(
+            self.status.as_u16(),
+            error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+            self.message,
+        )
+    }
+
     pub(super) fn response(&self, capability: ProviderCapability) -> Response<Body> {
         provider_error_response(capability, self.status, self.error_type, self.message, None)
     }
@@ -943,6 +1028,8 @@ pub(super) struct ResponseAffinityContext {
     pub(super) session_hint_keys: Vec<String>,
     pub(super) counts_for_health_recovery: bool,
     pub(super) codex_catalog_eligible_oauth_ids: Vec<Uuid>,
+    /// Parse facts of a poll that may settle an earlier Muse job.
+    pub(super) settlement_parse: Option<cc_lb_lifecycle::ParseInfo>,
 }
 
 pub(super) async fn bind_upstream_affinity_keys(
@@ -950,7 +1037,7 @@ pub(super) async fn bind_upstream_affinity_keys(
     keys: &[UpstreamAffinityKey],
     now_unix_secs: u64,
     cached_content_expiry: Option<u64>,
-    stored_response_id: Option<[u8; 32]>,
+    stored_ids: &[[u8; 32]],
 ) -> Result<(), ()> {
     if keys.is_empty() {
         return Ok(());
@@ -958,10 +1045,102 @@ pub(super) async fn bind_upstream_affinity_keys(
     let Some(store) = context.store.as_ref() else {
         return Err(());
     };
-    let owner_epoch = context.owner_epoch.ok_or(())?;
+    let bindings = upstream_affinity_bindings(
+        context,
+        context.owner_epoch.ok_or(())?,
+        keys,
+        now_unix_secs,
+        cached_content_expiry,
+        stored_ids,
+    );
+    store
+        .bind_upstream_affinities(&bindings, now_unix_secs, context.ttl_secs)
+        .await
+        .map_err(|_| ())
+}
+
+/// Early ownership writes for the output items a stream announces.
+///
+/// They do not hold back the events that name the items. The response's last
+/// event waits for them, so a client that continues at once owns every item.
+#[derive(Default)]
+pub(super) struct StreamItemWrites {
+    in_flight: Vec<(Vec<UpstreamAffinityKey>, tokio::task::JoinHandle<bool>)>,
+}
+
+impl StreamItemWrites {
+    /// Takes the event's item keys. The last event moves every item that is
+    /// still unbound into `response_keys.keys`, to be written with the response
+    /// ID. Returns the digests that live as long as the stored response.
+    pub(super) async fn observe(
+        &mut self,
+        context: &ResponseAffinityContext,
+        event: &crate::sse_frame::ParsedSseFrame,
+        response_keys: &mut ResponseAffinityKeys,
+        bound: &mut HashSet<UpstreamAffinityKey>,
+        now_unix_secs: u64,
+    ) -> Vec<[u8; 32]> {
+        let mut stored_ids = Vec::from_iter(response_keys.stored_response_id);
+        let mut items = std::mem::take(&mut response_keys.item_keys);
+        // Items of a response that is not stored cannot be referenced later.
+        if !context.response_storage_allowed {
+            return stored_ids;
+        }
+        let ends_response = matches!(
+            event.event_type(),
+            Some(
+                "response.completed"
+                    | "response.incomplete"
+                    | "response.failed"
+                    | "response.cancelled"
+            )
+        );
+        if ends_response {
+            for (keys, write) in self.in_flight.drain(..) {
+                if write.await.unwrap_or(false) {
+                    bound.extend(keys);
+                } else {
+                    items.extend(keys);
+                }
+            }
+            items.retain(|key| !bound.contains(key));
+            stored_ids.extend(items.iter().map(|key| key.value_sha256));
+            response_keys.keys.append(&mut items);
+            return stored_ids;
+        }
+        items.retain(|key| {
+            !bound.contains(key) && !self.in_flight.iter().any(|(keys, _)| keys.contains(key))
+        });
+        if !items.is_empty() {
+            let context = context.clone();
+            let keys = items.clone();
+            let write = tokio::spawn(async move {
+                let ids: Vec<_> = keys.iter().map(|key| key.value_sha256).collect();
+                bind_upstream_affinity_keys(&context, &keys, now_unix_secs, None, &ids)
+                    .await
+                    .is_ok()
+            });
+            self.in_flight.push((items, write));
+        }
+        stored_ids
+    }
+}
+
+/// `stored_ids` are the digests of objects that live as long as a stored response.
+fn upstream_affinity_bindings(
+    context: &ResponseAffinityContext,
+    owner_epoch: u64,
+    keys: &[UpstreamAffinityKey],
+    now_unix_secs: u64,
+    cached_content_expiry: Option<u64>,
+    stored_ids: &[[u8; 32]],
+) -> Vec<UpstreamAffinityBinding> {
     // Anthropic containers and stored Responses objects can outlive the
     // fallback affinity TTL. Fallback-only keys (including reasoning) cannot.
     const PROVIDER_STATE_RETENTION_SECS: u64 = 30 * 86_400;
+    /// 9999-12-31T23:59:59Z. A missing expiry means the fallback TTL, so
+    /// resources that last until deletion carry this one instead.
+    const NO_EXPIRY_UNIX_SECS: u64 = 253_402_300_799;
     let durable_expiry =
         now_unix_secs.saturating_add(context.ttl_secs.max(PROVIDER_STATE_RETENTION_SECS));
     let mut seen = HashSet::with_capacity(keys.len());
@@ -978,20 +1157,30 @@ pub(super) async fn bind_upstream_affinity_keys(
                     | UpstreamAffinityKind::OpenaiConversationId => Some(durable_expiry),
                     UpstreamAffinityKind::OpenaiResponseId
                         if context.response_storage_allowed
-                            && stored_response_id == Some(key.value_sha256) =>
+                            && stored_ids.contains(&key.value_sha256) =>
                     {
                         Some(durable_expiry)
                     }
                     UpstreamAffinityKind::GeminiCachedContent => cached_content_expiry,
+                    // Meta keeps a video for 30 days after it finishes; the
+                    // extra day covers the render.
+                    UpstreamAffinityKind::MuseVideoId => {
+                        Some(now_unix_secs.saturating_add(31 * 86_400))
+                    }
+                    // A container cannot outlive 12 hours, however often it is used.
+                    UpstreamAffinityKind::MuseContainerId => {
+                        Some(now_unix_secs.saturating_add(12 * 3_600))
+                    }
+                    UpstreamAffinityKind::MuseFileId => {
+                        Some(cached_content_expiry.unwrap_or(NO_EXPIRY_UNIX_SECS))
+                    }
+                    UpstreamAffinityKind::Muse3dJobId => Some(NO_EXPIRY_UNIX_SECS),
                     _ => None,
                 },
             });
         }
     }
-    store
-        .bind_upstream_affinities(&bindings, now_unix_secs, context.ttl_secs)
-        .await
-        .map_err(|_| ())
+    bindings
 }
 
 #[async_trait]
@@ -1031,6 +1220,23 @@ impl LimitSubjectProvider for BuiltinAuthn {
         })
     }
 }
+/// Cooldown state captured before an attempt is dispatched, so its success can clear
+/// only the 429s that preceded it.
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptRateLimit {
+    pub(super) epoch: u64,
+    /// Set for Gemini requests that name a model.
+    pub(super) model: Option<crate::upstream_health::ModelCooldownKey>,
+}
+
+impl AttemptRateLimit {
+    pub(super) fn clear_model(self, availability: &crate::upstream_health::UpstreamAvailability) {
+        if let Some(key) = self.model {
+            availability.record_model_success(key, self.epoch);
+        }
+    }
+}
+
 pub(super) struct CollectedResponse {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
@@ -1079,6 +1285,9 @@ pub(super) fn raw_passthrough_request(
         Upstream::XaiDirect { base_url } => base_url
             .clone()
             .unwrap_or_else(|| default_base_url(StorageUpstreamKind::XaiApiKey)),
+        Upstream::MuseDirect { base_url } => base_url
+            .clone()
+            .unwrap_or_else(|| default_base_url(StorageUpstreamKind::MuseApiKey)),
     });
     let shape_context = ctx.dialect_shape_context();
     shape_request(
@@ -1207,9 +1416,11 @@ fn select_fanout_service_tier(calls: &[UsageCounts]) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle::UsagePricingSlice {
+pub(crate) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle::UsagePricingSlice {
     cc_lb_lifecycle::UsagePricingSlice {
+        model: None,
         input_tokens: u.input_tokens,
+        modalities: u.modalities,
         output_tokens: u.output_tokens,
         input_image_tokens: u.input_image_tokens,
         output_image_tokens: u.output_image_tokens,
@@ -1231,6 +1442,12 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         num_sources_used: u.num_sources_used,
         server_side_tool_usage: u.server_side_tool_usage.clone(),
         prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
+        // Only Gemini Live slices sum several turns and carry these.
+        tool_use_prompt_tokens: None,
+        thinking_tokens: None,
+        pricing_context_tokens: None,
+        media_usage: u.media_usage.clone(),
+        input_history_unreported: u.input_history_unreported,
     }
 }
 
@@ -1275,6 +1492,7 @@ pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<Usa
         combined.thinking_tokens = combined
             .thinking_tokens
             .saturating_add(call.thinking_tokens);
+        usage_parser::add_modality_usage(&mut combined.modalities, call.modalities);
         add_opt_u64(&mut combined.gross_input_tokens, call.gross_input_tokens);
         add_opt_u64(&mut combined.input_image_tokens, call.input_image_tokens);
         add_opt_u64(&mut combined.output_image_tokens, call.output_image_tokens);
@@ -1309,6 +1527,7 @@ pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<Usa
                     .or_insert(*count);
             }
         }
+        combined.input_history_unreported |= call.input_history_unreported;
         combined.prefer_provider_cost_when_zero_token |= call.prefer_provider_cost_when_zero_token;
         combined.cache_creation_evidence = merge_fanout_evidence(
             combined.cache_creation_evidence,
@@ -1388,6 +1607,7 @@ pub fn is_multipart_operation(path: &str) -> bool {
             | "/v1/audio/translations"
             | "/v1/images/edits"
             | "/v1/images/variations"
+            | "/v1/asr/transcribe"
     )
 }
 
@@ -1491,15 +1711,20 @@ pub(super) fn unsupported_operation_response(
     method: &Method,
     path: &str,
 ) -> Response<Body> {
-    let Some(provider) = scope else {
+    let unscoped_gemini = || {
+        crate::provider_capability::is_unscoped_gemini_http_route(method, path)
+            .then_some(cc_lb_domain::Provider::Gemini)
+    };
+    let Some(provider) = scope.or_else(unscoped_gemini) else {
         return anthropic_error_response(
             StatusCode::NOT_FOUND,
             "operation_not_supported",
             "operation is not supported by the consistency-safe proxy boundary",
         );
     };
-    crate::error_format::provider_scope_error_response(
+    crate::error_format::provider_route_error_response(
         provider,
+        path,
         StatusCode::NOT_FOUND,
         "operation_not_supported",
         &format!("{method} {path} is not supported by cc-lb yet"),
@@ -1524,8 +1749,11 @@ pub(super) fn header_snapshot_from(
 ) -> HeaderSnapshot {
     let mut anthropic_headers = std::collections::BTreeMap::new();
     let mut provider_headers = std::collections::BTreeMap::new();
-    let is_xai = upstream_kind.provider() == cc_lb_domain::Provider::Xai;
-    let uses_standard_headers = is_xai
+    let is_xai_or_muse = matches!(
+        upstream_kind.provider(),
+        cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse
+    );
+    let uses_standard_headers = is_xai_or_muse
         || matches!(
             upstream_kind,
             StorageUpstreamKind::OpenaiApiKey | StorageUpstreamKind::OpenaiOauth
@@ -1539,7 +1767,7 @@ pub(super) fn header_snapshot_from(
     );
     for (name, value) in headers.iter() {
         let name_lc = name.as_str();
-        let is_codex = !is_xai && name_lc.starts_with("x-codex-");
+        let is_codex = !is_xai_or_muse && name_lc.starts_with("x-codex-");
         if is_codex {
             let next = value.to_str().ok();
             match provider_headers.entry(name_lc.to_owned()) {
@@ -1674,6 +1902,8 @@ pub(super) fn store_setup_timings(
 pub(super) struct RequestBodyView {
     pub(super) parsed: Result<Arc<Value>, sonic_rs::Error>,
     pub(super) json_parse_ms: f64,
+    /// Serialized size, or zero when the view was not read from an HTTP body.
+    pub(super) body_len: usize,
 }
 
 impl RequestBodyView {
@@ -1684,6 +1914,7 @@ impl RequestBodyView {
         Self {
             parsed: parsed.map(Arc::new),
             json_parse_ms,
+            body_len: body.len(),
         }
     }
 
@@ -1724,13 +1955,56 @@ impl RequestBodyView {
         breakpoints: &[CacheBreakpoint],
         use_image_rates: bool,
     ) -> LimitRequest {
-        LimitRequest::from_value(
-            self.value(),
-            fallback_model,
+        self.with_muse_background(
             capability,
-            breakpoints,
-            use_image_rates,
+            LimitRequest::from_value(
+                self.value(),
+                fallback_model,
+                capability,
+                breakpoints,
+                use_image_rates,
+            ),
         )
+    }
+
+    /// `limit_request` for a routed upstream, whose provider decides how many
+    /// tokens submitted audio counts for.
+    pub(super) fn limit_request_for_upstream(
+        &self,
+        fallback_model: &str,
+        capability: Option<ProviderCapability>,
+        breakpoints: &[CacheBreakpoint],
+        use_image_rates: bool,
+        upstream: StorageUpstreamKind,
+    ) -> LimitRequest {
+        self.with_muse_background(
+            capability,
+            LimitRequest::for_upstream(
+                self.value(),
+                fallback_model,
+                capability,
+                breakpoints,
+                use_image_rates,
+                Some(upstream),
+            ),
+        )
+    }
+
+    fn with_muse_background(
+        &self,
+        capability: Option<ProviderCapability>,
+        mut request: LimitRequest,
+    ) -> LimitRequest {
+        if capability == Some(ProviderCapability::MuseResponses) {
+            request.muse_background = self.value().and_then(|body| {
+                crate::muse::admission::background_input(
+                    body,
+                    self.body_len,
+                    request.input_tokens_estimate,
+                )
+            });
+        }
+        request
     }
 }
 
@@ -1746,8 +2020,10 @@ pub(crate) struct RequestEventContext {
     pub(crate) stage_timings: AttemptTimings,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct AttemptTimings {
+    /// Response-body interval, opened when this attempt's headers arrive.
+    pub(super) response_body: BodyIoTiming,
     pub(super) bulkhead_wait_ms: Option<u64>,
     pub(super) dns_ms: Option<u64>,
     pub(super) connect_ms: Option<u64>,
@@ -1761,7 +2037,22 @@ pub(crate) struct AttemptTimings {
 }
 
 impl AttemptTimings {
+    pub(super) fn stages(&self) -> cc_lb_lifecycle::AttemptStageTimings {
+        cc_lb_lifecycle::AttemptStageTimings {
+            shape_ms: self.shape_ms,
+            sign_ms: self.sign_ms,
+            upstream_ttfb_ms: self.upstream_ttfb_ms,
+            bulkhead_wait_ms: self.bulkhead_wait_ms,
+            dns_ms: self.dns_ms,
+            connect_ms: self.connect_ms,
+            connection_reused: self.connection_reused,
+        }
+    }
+
     pub(super) fn reset_attempt_stages(&mut self) {
+        // Replaced, not rewound: a body of the failed attempt that is still
+        // being drained keeps writing to its own interval.
+        self.response_body = BodyIoTiming::default();
         self.oauth_token_generation = None;
         self.bulkhead_wait_ms = None;
         self.dns_ms = None;
@@ -1800,6 +2091,7 @@ pub(super) fn duration_to_us(duration: Duration) -> u64 {
 pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapshot {
     cc_lb_lifecycle::UsageSnapshot {
         input_tokens: u.input_tokens,
+        modalities: u.modalities,
         output_tokens: u.output_tokens,
         input_image_tokens: u.input_image_tokens,
         output_image_tokens: u.output_image_tokens,
@@ -1807,6 +2099,7 @@ pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapsh
         cache_creation_input_tokens: u.cache_creation_input_tokens,
         cache_creation_input_tokens_5m: u.cache_creation_input_tokens_5m,
         cache_creation_input_tokens_1h: u.cache_creation_input_tokens_1h,
+        first_meaningful_output_ms: None,
         cache_read_evidence: match u.cache_read_evidence {
             usage_parser::CacheTokenEvidence::Unreported => None,
             usage_parser::CacheTokenEvidence::Zero => {
@@ -1848,6 +2141,8 @@ pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapsh
         num_sources_used: u.num_sources_used,
         server_side_tool_usage: u.server_side_tool_usage.clone(),
         prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
+        media_usage: u.media_usage.clone(),
+        input_history_unreported: u.input_history_unreported,
     }
 }
 
