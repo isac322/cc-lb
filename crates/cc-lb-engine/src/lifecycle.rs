@@ -81,10 +81,10 @@ use self::streaming::{
     held_error_body_is_json, incomplete_sse_event_budget_bytes, is_semantic_content_frame,
     is_sse_response, is_upstream_response_decode_error, keepalive_http_end_is_terminal,
     make_stream_error_frame, maybe_emit_chunk_heartbeat, new_activity_heartbeat_interval,
-    observe_sse_lifecycle_markers, observe_sse_terminal_event, response_from_collected,
-    scrubbed_upstream_error_body, semantic_body_bytes, semantic_terminal_event_type,
-    sse_bytes_may_carry_anthropic_provider_state, unsolicited_anthropic_sse_affinity_keys,
-    upstream_end_after_message_stop_is_acceptable,
+    observe_sse_lifecycle_markers, observe_sse_terminal_event, requests_streamed_response,
+    response_from_collected, scrubbed_upstream_error_body, semantic_body_bytes,
+    semantic_terminal_event_type, sse_bytes_may_carry_anthropic_provider_state,
+    unsolicited_anthropic_sse_affinity_keys, upstream_end_after_message_stop_is_acceptable,
 };
 pub(crate) use self::streaming::{
     abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal,
@@ -11887,16 +11887,14 @@ impl Lifecycle {
                 .downstream_headers
                 .remove(http::header::ACCEPT_ENCODING);
         }
-        // Explicitly ask upstream edges for an uncompressed SSE stream; omitting
-        // Accept-Encoding still lets an origin pick gzip per RFC 9110 §12.5.3,
-        // which buffers compressed blocks across many SSE events.
-        if requests_upstream_sse(
-            parsed_body,
-            &shaped_ctx.path,
-            shaped_ctx.query.as_deref(),
-            upstream_kind,
-            compat_response_plan.as_ref(),
-        ) {
+        // A compressor that does not flush after each event holds events back,
+        // so a stream is not requested compressed. A request that reaches this
+        // point without Accept-Encoding stays without it.
+        if shaped_ctx
+            .downstream_headers
+            .contains_key(http::header::ACCEPT_ENCODING)
+            && requests_streamed_response(parsed_body, &ctx.path, ctx.query.as_deref())
+        {
             shaped_ctx.downstream_headers.insert(
                 http::header::ACCEPT_ENCODING,
                 HeaderValue::from_static("identity"),
@@ -16126,92 +16124,9 @@ mod gemini_http_parity_tests {
     }
 }
 
-/// Returns `true` when the outbound upstream request expects a Server-Sent
-/// Events stream, so cc-lb should explicitly send `Accept-Encoding: identity`
-/// to prevent upstream edge proxies from gzip-buffering across SSE events.
-fn requests_upstream_sse(
-    parsed_body: Option<&Value>,
-    path: &str,
-    query: Option<&str>,
-    upstream_kind: StorageUpstreamKind,
-    compat_response_plan: Option<&CompatResponsePlan>,
-) -> bool {
-    parsed_body
-        .and_then(|value| value.get("stream"))
-        .and_then(Value::as_bool)
-        == Some(true)
-        || gemini_native::requests_upstream_sse(path, query, upstream_kind)
-        || compat_response_plan.is_some_and(|plan| plan.kind.streams_upstream_sse())
-}
-
 #[cfg(test)]
 mod early_model_gate_tests {
     use super::*;
-
-    #[test]
-    fn requests_upstream_sse_detects_body_gemini_and_compat_sse_plans() {
-        let stream_false = serde_json::json!({"model": "claude-test", "stream": false});
-
-        assert!(requests_upstream_sse(
-            None,
-            "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
-            None,
-            StorageUpstreamKind::GeminiApiKey,
-            None,
-        ));
-
-        for (kind, expected) in [
-            (
-                CompatResponseKind::ResponsesAggregate {
-                    echo_metadata: None,
-                },
-                true,
-            ),
-            (CompatResponseKind::Compact, true),
-            (
-                CompatResponseKind::Chat {
-                    plan: crate::openai_compat::chat::ChatPlan {
-                        n: 1,
-                        stop: Vec::new(),
-                        stream: false,
-                        include_usage: false,
-                        model: "gpt-test".to_owned(),
-                    },
-                },
-                true,
-            ),
-            (CompatResponseKind::ModelsList, false),
-            (
-                CompatResponseKind::ModelsGet {
-                    id: "gpt-test".to_owned(),
-                },
-                false,
-            ),
-            (
-                CompatResponseKind::Transcription {
-                    format: crate::openai_compat::transcription::TranscriptFormat::Json,
-                },
-                false,
-            ),
-        ] {
-            let label = format!("{kind:?}");
-            let plan = CompatResponsePlan {
-                kind,
-                truncation_emulate: false,
-            };
-            assert_eq!(
-                requests_upstream_sse(
-                    Some(&stream_false),
-                    "/backend-api/codex/responses",
-                    None,
-                    StorageUpstreamKind::OpenaiOauth,
-                    Some(&plan),
-                ),
-                expected,
-                "{label}",
-            );
-        }
-    }
 
     #[test]
     fn early_model_denial_preserves_principal_and_key_rejection_precedence() {

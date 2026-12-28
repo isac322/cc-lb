@@ -8,6 +8,7 @@ use cc_lb_engine::{Body, DispatchError, LifecycleConfig, UpstreamDispatch};
 use cc_lb_upstream::SignedRequest;
 use http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
+use http_body_util::BodyExt as _;
 
 use common::{
     DispatchMode, MockDispatch, TestAuthn, TestLifecycleBus, TestState, collect_body,
@@ -306,4 +307,106 @@ async fn streaming_request_sets_identity_and_relays_gzip_response_with_usage() {
     }
     assert_eq!(saw_input_tokens, Some(12));
     assert_eq!(saw_output_tokens, Some(7));
+}
+
+const FIRST_EVENT: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
+
+/// Sends one event and then keeps the stream open. It compresses when the
+/// request allows gzip, and its compressor does not flush after the event.
+struct NonFlushingGzipDispatch;
+
+#[async_trait::async_trait]
+impl UpstreamDispatch for NonFlushingGzipDispatch {
+    async fn dispatch(&self, request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+        let gzip = request
+            .headers()
+            .get(ACCEPT_ENCODING)
+            .is_some_and(|value| value.as_bytes().starts_with(b"gzip"));
+        let sent = if gzip {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(FIRST_EVENT).expect("gzip write");
+            Bytes::from(encoder.get_ref().clone())
+        } else {
+            Bytes::from_static(FIRST_EVENT)
+        };
+        let mut response = Response::new(Body::from_stream(async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>(sent);
+            std::future::pending::<()>().await;
+        }));
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        if gzip {
+            response
+                .headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn streamed_event_is_not_held_in_an_upstream_compressor() {
+    let lifecycle = lifecycle_with_parts(
+        TestAuthn::new(TestState::default()),
+        Arc::new(NonFlushingGzipDispatch),
+        LifecycleConfig::default(),
+    );
+    let mut request = messages_request(Bytes::from_static(
+        br#"{"model":"claude-test","stream":true,"messages":[]}"#,
+    ));
+    request
+        .headers_mut()
+        .insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("test request authenticates");
+    let mut body = lifecycle
+        .handle(request, &auth)
+        .await
+        .expect("lifecycle handles streaming request")
+        .into_body();
+
+    let first = body
+        .frame()
+        .await
+        .expect("upstream sent a chunk")
+        .expect("chunk is relayed")
+        .into_data()
+        .expect("chunk carries data");
+    assert_eq!(first, Bytes::from_static(FIRST_EVENT));
+}
+
+#[tokio::test]
+async fn streaming_request_without_accept_encoding_gets_none() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    let lifecycle = lifecycle_with_parts(
+        TestAuthn::new(TestState::default()),
+        Arc::new(RecordingHeaderDispatch {
+            captured: Arc::clone(&captured),
+            response_headers,
+            response_body: Bytes::from_static(FIRST_EVENT),
+        }),
+        LifecycleConfig::default(),
+    );
+    let request = messages_request(Bytes::from_static(
+        br#"{"model":"claude-test","stream":true,"messages":[]}"#,
+    ));
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("test request authenticates");
+    let response = lifecycle
+        .handle(request, &auth)
+        .await
+        .expect("lifecycle handles streaming request");
+    collect_body(response).await;
+
+    let sent = captured.lock().expect("captured headers lock");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].get(ACCEPT_ENCODING), None);
 }
