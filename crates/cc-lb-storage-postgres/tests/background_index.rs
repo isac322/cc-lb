@@ -115,31 +115,31 @@ async fn check_cancelled_build(pool: &PgPool) -> Result<()> {
 #[tokio::test]
 async fn a_build_in_a_cloned_database_does_not_count() -> Result<()> {
     let (db, pool) = fixture().await?;
-    let name: String = sqlx::query_scalar("SELECT current_database()")
+    let name = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&pool)
-        .await?;
+        .await;
     // PostgreSQL clones only a database without connections.
     pool.close().await;
+    let result = async { check_beside_clone(&db.connect_options(), name?).await }.await;
+    db.drop().await?;
+    result
+}
+
+async fn check_beside_clone(options: &PgConnectOptions, name: String) -> Result<()> {
     let clone = format!("{name}_clone");
     let admin = PgPoolOptions::new()
         .max_connections(1)
-        .connect_with(db.connect_options().database("postgres"))
+        .connect_with(options.clone().database("postgres"))
         .await?;
     sqlx::query(AssertSqlSafe(format!(
         "CREATE DATABASE {clone} TEMPLATE {name}"
     )))
     .execute(&admin)
     .await?;
-    let result = check_build_beside_clone(
-        &db.connect_options(),
-        &db.connect_options().database(&clone),
-    )
-    .await;
+    let result = check_build_beside_clone(options, &options.clone().database(&clone)).await;
     sqlx::query(AssertSqlSafe(format!("DROP DATABASE {clone} WITH (FORCE)")))
         .execute(&admin)
         .await?;
-    admin.close().await;
-    db.drop().await?;
     result
 }
 
