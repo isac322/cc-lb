@@ -3791,7 +3791,7 @@ async fn probe_oauth_destination(
         UpstreamKind::OpenaiOauth => {
             if !url.query_pairs().any(|(key, _)| key == "client_version") {
                 url.query_pairs_mut()
-                    .append_pair("client_version", "0.171.0");
+                    .append_pair("client_version", "0.180.0");
             }
             if let Some(account_id) = bundle.account_id.as_deref() {
                 request = request.header("chatgpt-account-id", account_id);

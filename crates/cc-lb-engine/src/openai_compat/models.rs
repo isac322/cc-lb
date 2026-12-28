@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 /// Client-version value cc-lb adds when a public client omits it.
-pub const CODEX_CATALOG_CLIENT_VERSION: &str = "0.171.0";
+pub const CODEX_CATALOG_CLIENT_VERSION: &str = "0.180.0";
 
 /// True when the request query already carries client_version (Codex): passthrough unchanged.
 pub fn is_codex_catalog_query(query: Option<&str>) -> bool {
@@ -90,9 +90,9 @@ mod tests {
         assert!(is_codex_catalog_query(Some("client_version")));
         assert_eq!(
             catalog_query_for_public(Some("foo=1")),
-            "foo=1&client_version=0.171.0"
+            "foo=1&client_version=0.180.0"
         );
-        assert_eq!(catalog_query_for_public(None), "client_version=0.171.0");
+        assert_eq!(catalog_query_for_public(None), "client_version=0.180.0");
     }
     #[test]
     fn list_dedupes_and_skips_missing() {
