@@ -1987,8 +1987,8 @@ const CONFIG_SETTING_TEXT: readonly (readonly [
   [
     'timeouts.upstream_keepalive_interval_secs',
     {
-      name: 'Check quiet upstream connections after',
-      help: 'cc-lb closes a connection that does not answer. HTTP/2 only.',
+      name: 'Check quiet connections after',
+      help: 'Closes an upstream connection that does not answer. HTTP/2 only.',
       zero: { label: 'Never' },
     },
   ],
