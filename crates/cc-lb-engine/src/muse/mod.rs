@@ -17,6 +17,9 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde_json::json;
 
+use crate::builtin_filters::subscription_preference::{
+    ExhaustedSubscriptionPool, exhausted_subscription_pool, subscription_hard_blocked,
+};
 use crate::provider_capability::{ProviderCapability, classify};
 
 /// `error.code` returned when only a Muse Code subscription could serve a
@@ -50,20 +53,18 @@ pub(crate) fn retain_client_eligible(
 }
 
 /// Drops subscriptions with an exhausted window until it resets, even when no
-/// other candidate remains.
+/// other candidate remains. Returns the pool when that leaves nothing.
 pub(crate) fn retain_quota_available(
     candidates: &mut Vec<UpstreamCandidate>,
     model: &str,
     now_unix_millis: u64,
-) {
+) -> Option<ExhaustedSubscriptionPool> {
+    let exhausted = exhausted_subscription_pool(model, candidates, now_unix_millis);
     candidates.retain(|candidate| {
         candidate.kind != UpstreamKind::MuseOauth
-            || !crate::builtin_filters::subscription_preference::subscription_hard_blocked(
-                model,
-                candidate,
-                now_unix_millis,
-            )
+            || !subscription_hard_blocked(model, candidate, now_unix_millis)
     });
+    exhausted
 }
 
 pub(crate) fn subscription_client_error_response(capability: ProviderCapability) -> Response<Body> {

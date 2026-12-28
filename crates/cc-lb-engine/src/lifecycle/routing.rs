@@ -91,6 +91,8 @@ pub(super) struct FilterPipelineResult {
     pub(super) stages: Vec<StageDecision>,
     pub(super) internal_errors: Vec<InternalError>,
     pub(super) failure: Option<FilterPipelineFailure>,
+    /// Set when the subscription filter dropped every candidate for lack of quota.
+    pub(super) exhausted_pool: Option<ExhaustedSubscriptionPool>,
 }
 
 impl FilterPipelineResult {
@@ -135,6 +137,7 @@ pub(super) fn execute_filter_pipeline(
     let mut stages = Vec::with_capacity(filters.len());
     let mut internal_errors = Vec::new();
     let mut failure: Option<FilterPipelineFailure> = None;
+    let mut exhausted_pool = None;
 
     for filter in filters {
         let stage_name = filter.plugin_name().to_owned();
@@ -183,6 +186,16 @@ pub(super) fn execute_filter_pipeline(
                     duration_us: duration_to_us(stage_elapsed),
                     subscription_preference: output.subscription_preference.clone(),
                 });
+                if output.kept_upstream_ids.is_empty()
+                    && !current.is_empty()
+                    && filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID
+                {
+                    exhausted_pool = exhausted_subscription_pool(
+                        ctx.canonical_model_id.as_str(),
+                        &current,
+                        now_unix_millis,
+                    );
+                }
                 current = keep_filter_candidates(&current, &output.kept_upstream_ids);
             }
             Err(error @ FilterError::PoolSaturated { .. }) => {
@@ -243,6 +256,7 @@ pub(super) fn execute_filter_pipeline(
         stages,
         internal_errors,
         failure,
+        exhausted_pool,
     }
 }
 

@@ -185,7 +185,8 @@ use uuid::Uuid;
 use crate::attempt_rail::{AttemptIntent, Reserved, ResponseAccountingGuard, Scoped};
 use crate::body_io_timing::{BodyIoTiming, TimedBody, TimedResponseStream};
 use crate::builtin_filters::subscription_preference::{
-    subscription_hard_blocked, subscription_pool_retry_after_secs, xai_subscription_depleted,
+    ExhaustedSubscriptionPool, exhausted_subscription_pool, subscription_hard_blocked,
+    xai_subscription_depleted,
 };
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::{
@@ -196,7 +197,7 @@ use crate::error_format::anthropic_error_body;
 use crate::error_format::{
     anthropic_error_response, provider_error_body, provider_error_body_with_retry_after,
     provider_error_response, provider_error_response_with_retry_after,
-    subscription_pool_exhausted_response,
+    subscription_pool_exhausted_message, subscription_pool_exhausted_response,
 };
 use crate::hop_by_hop::{strip_hop_by_hop, strip_ingress_proxy_headers_with_extra};
 use crate::lifecycle::compat_request::{
@@ -4025,6 +4026,7 @@ impl Lifecycle {
                     internal_errors: probe_errors,
                     failure: None,
                     stages: Vec::new(),
+                    exhausted_pool: None,
                 });
             }
         }
@@ -4057,6 +4059,8 @@ impl Lifecycle {
                 });
             }
         }
+        // A peer that only cools down can serve before any quota resets.
+        let mut has_cooling_peer = false;
         if precomputed_ws_result.is_none()
             && affinity.is_none()
             && target.is_none()
@@ -4086,14 +4090,19 @@ impl Lifecycle {
                         }
                 });
             } else if !self.availability.is_fast_all_healthy() {
-                candidates = self
-                    .availability
-                    .partition_candidates_with_probe_policy(
-                        candidates,
-                        |c| c.upstream_id,
-                        !is_prewarm,
+                let partitioned = self.availability.partition_candidates_with_probe_policy(
+                    candidates,
+                    |c| c.upstream_id,
+                    !is_prewarm,
+                );
+                candidates = partitioned.selected;
+                has_cooling_peer = partitioned.degraded.iter().any(|candidate| {
+                    !subscription_hard_blocked(
+                        ctx.canonical_model_id.as_str(),
+                        candidate,
+                        now_unix_millis,
                     )
-                    .selected;
+                });
             }
         }
         let unestablished_fallback_pool =
@@ -4355,6 +4364,16 @@ impl Lifecycle {
             }
         }
         if result.candidates.is_empty() {
+            if target.is_none()
+                && !has_cooling_peer
+                && let Some(pool) = result.exhausted_pool
+            {
+                return Err(WebSocketError::subscription_pool_exhausted(
+                    capability.provider(),
+                    pool,
+                    now_unix_secs,
+                ));
+            }
             return Err(WebSocketError::new(
                 if target.is_some() { 409 } else { 503 },
                 if target.is_some() {
@@ -5986,6 +6005,7 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        let mut exhausted_pool = None;
         if request_kind.provider() == Provider::Muse {
             let subscription_owner = request_affinity.as_ref().is_some_and(|affinity| {
                 candidates.iter().any(|candidate| {
@@ -6015,7 +6035,7 @@ impl Lifecycle {
                 ));
             }
             if request_affinity.is_none() && ctx.method == Method::POST {
-                crate::muse::retain_quota_available(
+                exhausted_pool = crate::muse::retain_quota_available(
                     &mut candidates,
                     &ctx.canonical_model_id,
                     now_unix_millis,
@@ -6385,6 +6405,7 @@ impl Lifecycle {
                         internal_errors: probe_errors,
                         failure: None,
                         stages: Vec::new(),
+                        exhausted_pool: None,
                     };
                     return Ok(self.filter_pipeline_failure_response(
                         request_capability,
@@ -6405,6 +6426,7 @@ impl Lifecycle {
                     internal_errors: probe_errors,
                     failure: None,
                     stages: Vec::new(),
+                    exhausted_pool: None,
                 });
             }
         }
@@ -6795,23 +6817,6 @@ impl Lifecycle {
         let counts_for_health_recovery = request_capability.counts_for_health_recovery()
             && !(request_capability == ProviderCapability::OpenaiResponses
                 && body_view.value().is_some_and(is_openai_prewarm_request));
-        let exhausted_pool_retry_after = (has_sub_pref
-            && request_affinity.is_none()
-            && !candidates.is_empty()
-            && candidates.iter().all(|candidate| {
-                subscription_hard_blocked(
-                    ctx.canonical_model_id.as_str(),
-                    candidate,
-                    now_unix_millis,
-                )
-            }))
-        .then(|| {
-            subscription_pool_retry_after_secs(
-                ctx.canonical_model_id.as_str(),
-                &candidates,
-                now_unix_millis,
-            )
-        });
         let mut http_in_panic_mode = false;
         let mut pipeline_result = if let Some(precomputed) = precomputed_pipeline_result.take() {
             precomputed
@@ -6946,6 +6951,7 @@ impl Lifecycle {
                     model_cooldown_ms,
                 );
                 http_in_panic_mode = panic_part.panic_mode;
+                exhausted_pool = result.exhausted_pool;
                 result = run_panic_filter_pipeline(
                     filters,
                     now_unix_millis,
@@ -7199,20 +7205,27 @@ impl Lifecycle {
             route_span.record("otel.status_code", "ERROR");
             route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
             let routing_trace = Some(pipeline_result.routing_trace(terminal_decision.clone()));
-            if let Some(retry_after_secs) = exhausted_pool_retry_after {
+            if let Some(pool) =
+                ExhaustedSubscriptionPool::join(exhausted_pool, pipeline_result.exhausted_pool)
+            {
+                let reset_after_secs = pool.reset_after_secs(now_unix_secs);
                 self.emit_routing_failure_event(
                     observer.as_ref(),
                     StatusCode::TOO_MANY_REQUESTS,
+                    &subscription_pool_exhausted_message(reset_after_secs),
                     routing_trace,
                 );
-                let response =
-                    subscription_pool_exhausted_response(request_capability, retry_after_secs);
-                return Ok(response);
+                return Ok(subscription_pool_exhausted_response(
+                    request_capability,
+                    reset_after_secs,
+                    now_unix_secs,
+                ));
             }
             let message = "no upstream candidates remain after routing filters";
             self.emit_routing_failure_event(
                 observer.as_ref(),
                 StatusCode::SERVICE_UNAVAILABLE,
+                message,
                 routing_trace,
             );
             let response = provider_error_response(
@@ -11615,6 +11628,7 @@ impl Lifecycle {
         &self,
         observer: Option<&LifecycleContext>,
         status: StatusCode,
+        message: &str,
         routing_trace: Option<RoutingTrace>,
     ) {
         if let Some(o) = observer {
@@ -11629,7 +11643,7 @@ impl Lifecycle {
                 error: InternalError {
                     stage: InternalErrorStage::RouterFilter,
                     kind: InternalErrorKind::Unavailable,
-                    message: Some("no upstream candidates remain after routing filters".to_owned()),
+                    message: Some(message.to_owned()),
                 },
             });
             o.finish();
@@ -15623,11 +15637,15 @@ fn run_panic_filter_pipeline(
 ) -> crate::lifecycle::routing::FilterPipelineResult {
     let mut last_result: Option<crate::lifecycle::routing::FilterPipelineResult> = None;
     for candidate in ranked_candidates {
-        let res =
+        let mut res =
             execute_filter_pipeline(filters, now_unix_millis, ctx, principal, vec![candidate]);
         if res.failure.is_none() && !res.candidates.is_empty() {
             return res;
         }
+        res.exhausted_pool = ExhaustedSubscriptionPool::join(
+            last_result.and_then(|last| last.exhausted_pool),
+            res.exhausted_pool,
+        );
         last_result = Some(res);
     }
     last_result.unwrap_or_else(|| {

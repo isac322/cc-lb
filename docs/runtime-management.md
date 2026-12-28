@@ -12,7 +12,15 @@ Temporary window exhaustion returns `429` with `x-should-retry: true`, `Retry-Af
 
 A reduced cold allowance below a positive configured cap remains temporary and retryable if the request fits the configured cap. A configured Requests cap of zero cannot admit a request requiring one. These rules require no database migration.
 
-When every eligible subscription (OAuth) upstream for a request is known-exhausted and no API-key fallback exists, cc-lb returns HTTP `429` (`rate_limit_error`) with `x-should-retry: false` instead of `503`. When the earliest expected quota reset is known, the response also includes `Retry-After` and `error.retry_after_seconds`, and the error message includes `(reset after ...)`; request events continue to record `route_no_upstream_after_filter`. Other empty-candidate routing failures remain `503`.
+When every subscription that could serve a request has used up its quota and no API key can take over, cc-lb answers `429` instead of sending the request. The log records it as `route_no_upstream_after_filter`. The error is the one the provider's own clients stop on:
+
+- OpenAI: `usage_limit_reached` with `resets_at` (Unix seconds) and `resets_in_seconds`. On a Responses WebSocket the same error arrives as an `error` event with `status: 429`.
+- Gemini: `RESOURCE_EXHAUSTED` with a `QUOTA_EXHAUSTED` `ErrorInfo` and a `RetryInfo` delay in `details`.
+- Anthropic, xAI, and Muse: `rate_limit_error`.
+
+`Retry-After`, `error.retry_after_seconds`, and `(reset after 16h 48m)` in the message give the earliest known time at which one of the subscriptions has quota again. They are left out when no reset time is known, or when a reset has just passed and cc-lb waits for the next usage reading. A subscription whose reset time is unknown can recover earlier. HTTP responses carry `x-should-retry: false`, unlike a temporary key limit, because SDKs wait for the whole `Retry-After` before they retry.
+
+A single exhausted Anthropic, OpenAI, or Gemini subscription still receives the request, and the provider's own answer reaches the client. If another subscription has quota left but is cooling down after an error, HTTP requests try it and a Responses WebSocket turn gets `503`. A pool that is empty for any other reason, such as an inactive subscription, also gets `503`.
 
 ## Architecture
 

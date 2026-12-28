@@ -2,7 +2,7 @@ use axum::body::Body;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Response, StatusCode};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use crate::provider_capability::ProviderCapability;
 pub fn anthropic_error_body(error_type: &str, message: &str) -> Bytes {
@@ -171,11 +171,12 @@ pub(crate) fn provider_error_body_with_retry_after(
 fn format_reset_after_duration(secs: u64) -> String {
     use std::fmt::Write as _;
 
-    let hours = secs / 3_600;
-    let mins = (secs % 3_600) / 60;
-    let rem_secs = secs % 60;
     let mut out = String::with_capacity(12);
-    for (value, unit) in [(hours, 'h'), (mins, 'm'), (rem_secs, 's')] {
+    for (value, unit) in [
+        (secs / 3_600, 'h'),
+        (secs % 3_600 / 60, 'm'),
+        (secs % 60, 's'),
+    ] {
         if value > 0 {
             if !out.is_empty() {
                 out.push(' ');
@@ -183,43 +184,93 @@ fn format_reset_after_duration(secs: u64) -> String {
             let _ = write!(out, "{value}{unit}");
         }
     }
-    if out.is_empty() {
-        out.push_str("0s");
-    }
     out
+}
+
+pub(crate) fn subscription_pool_exhausted_message(reset_after_secs: Option<u64>) -> String {
+    let message = "all subscription upstreams are quota-exhausted";
+    match reset_after_secs {
+        Some(secs) => format!(
+            "{message} (reset after {})",
+            format_reset_after_duration(secs)
+        ),
+        None => message.to_owned(),
+    }
+}
+
+/// Members of `error` that make the provider's own clients report a used-up
+/// quota. Codex waits out the whole `Retry-After` of any other 429, and Gemini
+/// CLI keeps retrying one without these details.
+pub(crate) fn exhausted_quota_error_fields(
+    provider: cc_lb_domain::Provider,
+    reset_after_secs: Option<u64>,
+    now_unix_secs: u64,
+) -> Map<String, Value> {
+    let mut fields = Map::new();
+    match provider {
+        cc_lb_domain::Provider::Openai => {
+            fields.insert("type".to_owned(), json!("usage_limit_reached"));
+            fields.insert("code".to_owned(), json!("usage_limit_reached"));
+            if let Some(secs) = reset_after_secs {
+                fields.insert("resets_at".to_owned(), json!(now_unix_secs + secs));
+                fields.insert("resets_in_seconds".to_owned(), json!(secs));
+            }
+        }
+        cc_lb_domain::Provider::Gemini => {
+            let mut details = vec![json!({
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "QUOTA_EXHAUSTED",
+                "domain": "cloudcode-pa.googleapis.com",
+            })];
+            if let Some(secs) = reset_after_secs {
+                details.push(json!({
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": format!("{secs}s"),
+                }));
+            }
+            fields.insert("details".to_owned(), Value::Array(details));
+        }
+        cc_lb_domain::Provider::Anthropic
+        | cc_lb_domain::Provider::Xai
+        | cc_lb_domain::Provider::Muse => {}
+    }
+    fields
 }
 
 pub(crate) fn subscription_pool_exhausted_response(
     capability: ProviderCapability,
-    retry_after_secs: Option<u64>,
+    reset_after_secs: Option<u64>,
+    now_unix_secs: u64,
 ) -> Response<Body> {
-    let message = match retry_after_secs {
-        Some(secs) => format!(
-            "all subscription upstreams are quota-exhausted (reset after {})",
-            format_reset_after_duration(secs)
-        ),
-        None => "all subscription upstreams are quota-exhausted".to_owned(),
-    };
-    let mut response = Response::new(Body::from(provider_error_body_with_retry_after(
+    let mut body = provider_error_body_with_retry_after(
         capability,
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limit_error",
-        &message,
+        &subscription_pool_exhausted_message(reset_after_secs),
         None,
-        retry_after_secs,
-    )));
+        reset_after_secs,
+    );
+    let fields =
+        exhausted_quota_error_fields(capability.provider(), reset_after_secs, now_unix_secs);
+    if !fields.is_empty()
+        && let Ok(mut value) = serde_json::from_slice::<Value>(&body)
+        && let Some(error) = value["error"].as_object_mut()
+    {
+        error.extend(fields);
+        body = Bytes::from(value.to_string());
+    }
+    let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    response
-        .headers_mut()
-        .insert("x-should-retry", HeaderValue::from_static("false"));
-    if let Some(value) =
-        retry_after_secs.and_then(|secs| HeaderValue::from_str(&secs.to_string()).ok())
-    {
-        response.headers_mut().insert(RETRY_AFTER, value);
+    // SDKs sleep for the whole `Retry-After` before a retry, and a reset can be
+    // days away.
+    headers.insert("x-should-retry", HeaderValue::from_static("false"));
+    if let Some(secs) = reset_after_secs {
+        headers.insert(RETRY_AFTER, HeaderValue::from(secs));
     }
     response
 }
@@ -230,12 +281,7 @@ mod tests {
 
     #[test]
     fn formats_reset_after_duration_without_days() {
-        for (secs, expected) in [
-            (0, "0s"),
-            (125, "2m 5s"),
-            (3_600, "1h"),
-            (90_061, "25h 1m 1s"),
-        ] {
+        for (secs, expected) in [(125, "2m 5s"), (3_600, "1h"), (90_061, "25h 1m 1s")] {
             assert_eq!(format_reset_after_duration(secs), expected, "{secs}s");
         }
     }

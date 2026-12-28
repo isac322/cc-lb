@@ -470,61 +470,90 @@ fn stale_rejected_no_resets_at_is_hard_negative() {
     assert_eq!(output.kept_upstream_ids, vec![key.upstream_id]);
 }
 
-#[test]
-fn exhausted_pool_retry_after_picks_earliest_candidate_unblock_and_handles_unknowns() {
-    let a = oauth_at_t0(
-        "a",
-        1,
-        vec![
-            fresh(WINDOW_FIVE_HOUR)
-                .status("rejected")
-                .reset_at(T0_SECS + 3_600)
-                .build(),
-            fresh(WINDOW_SEVEN_DAY)
-                .status("rejected")
-                .reset_at(T0_SECS + 7 * 86_400)
-                .build(),
-        ],
-    );
-    let b = oauth_at_t0(
-        "b",
-        2,
-        vec![
-            fresh(WINDOW_SEVEN_DAY)
-                .status("rejected")
-                .reset_at(T0_SECS + 3 * 86_400)
-                .build(),
-        ],
-    );
-    // Candidate `a` needs its 7d window to reset (7d), so `b` (3d) unblocks first.
-    assert_eq!(
-        subscription_pool_retry_after_secs(MODEL_AGNOSTIC, &[a, b.clone()], T0_MILLIS),
-        Some(3 * 86_400)
-    );
+fn rejected(window: &'static str, reset: Option<u64>) -> SubscriptionQuotaCandidateSnapshot {
+    let snapshot = fresh(window).status("rejected");
+    match reset {
+        Some(reset) => snapshot.reset_at(reset).build(),
+        None => snapshot.build(),
+    }
+}
 
-    let missing_reset = oauth_at_t0(
-        "missing-reset",
-        3,
-        vec![fresh(WINDOW_SEVEN_DAY).status("rejected").build()],
+#[test]
+fn exhausted_pool_recovers_with_its_first_account_and_an_account_with_its_last_window() {
+    const DAY: u64 = 86_400;
+    let account = |windows: &[(&'static str, Option<u64>)]| {
+        oauth_at_t0(
+            "account",
+            1,
+            windows
+                .iter()
+                .map(|(window, reset)| rejected(window, *reset))
+                .collect(),
+        )
+    };
+    let week = account(&[
+        (WINDOW_FIVE_HOUR, Some(T0_SECS + 3_600)),
+        (WINDOW_SEVEN_DAY, Some(T0_SECS + 7 * DAY)),
+    ]);
+    let three_days = account(&[(WINDOW_SEVEN_DAY, Some(T0_SECS + 3 * DAY))]);
+    let unknown = account(&[(WINDOW_SEVEN_DAY, None)]);
+    let partly_unknown = account(&[
+        (WINDOW_FIVE_HOUR, None),
+        (WINDOW_SEVEN_DAY, Some(T0_SECS + DAY)),
+    ]);
+    let due = account(&[(WINDOW_SEVEN_DAY, Some(T0_SECS - 1))]);
+    let five_hour_due = account(&[
+        (WINDOW_FIVE_HOUR, Some(T0_SECS - 1)),
+        (WINDOW_SEVEN_DAY, Some(T0_SECS + 5 * DAY)),
+    ]);
+
+    for (label, pool, expected) in [
+        (
+            "earliest account",
+            vec![week, three_days.clone()],
+            Some(3 * DAY),
+        ),
+        (
+            "unknown reset next to a known one",
+            vec![unknown.clone(), three_days.clone()],
+            Some(3 * DAY),
+        ),
+        ("one of two resets unknown", vec![partly_unknown], None),
+        ("no known reset", vec![unknown], None),
+        ("a due reset hides later ones", vec![three_days, due], None),
+        (
+            "a later window outlasts a due one",
+            vec![five_hour_due],
+            Some(5 * DAY),
+        ),
+    ] {
+        let pool = exhausted_subscription_pool(MODEL_AGNOSTIC, &pool, T0_MILLIS)
+            .unwrap_or_else(|| panic!("{label}: the pool is exhausted"));
+        assert_eq!(pool.reset_after_secs(T0_SECS), expected, "{label}");
+    }
+}
+
+#[test]
+fn only_used_up_quota_makes_a_pool_exhausted() {
+    let exhausted = oauth_at_t0(
+        "exhausted",
+        1,
+        vec![rejected(WINDOW_SEVEN_DAY, Some(T0_SECS + 60))],
     );
-    let past_reset = oauth_at_t0(
-        "past-reset",
-        4,
-        vec![
-            fresh(WINDOW_SEVEN_DAY)
-                .status("rejected")
-                .reset_at(T0_SECS - 1)
-                .build(),
-        ],
+    let disabled = oauth_at_t0(
+        "disabled",
+        2,
+        vec![fresh(WINDOW_SEVEN_DAY).disabled("inactive").build()],
     );
-    assert_eq!(
-        subscription_pool_retry_after_secs(MODEL_AGNOSTIC, &[missing_reset.clone(), b], T0_MILLIS),
-        Some(3 * 86_400)
-    );
-    assert_eq!(
-        subscription_pool_retry_after_secs(MODEL_AGNOSTIC, &[missing_reset, past_reset], T0_MILLIS),
-        None
-    );
+    let usable = healthy_oauth_candidate("usable", 3);
+    let is_exhausted = |pool: &[UpstreamCandidate]| {
+        exhausted_subscription_pool(MODEL_AGNOSTIC, pool, T0_MILLIS).is_some()
+    };
+
+    assert!(is_exhausted(&[disabled.clone(), exhausted.clone()]));
+    assert!(!is_exhausted(&[disabled]));
+    assert!(!is_exhausted(&[exhausted, usable]));
+    assert!(!is_exhausted(&[]));
 }
 
 // =============================================================================
