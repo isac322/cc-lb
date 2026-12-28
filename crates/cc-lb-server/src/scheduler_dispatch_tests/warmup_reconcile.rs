@@ -260,6 +260,45 @@ async fn refused_warmup_waits_five_hours_before_the_next_request() {
 }
 
 #[tokio::test]
+async fn refused_warmup_keeps_a_job_scheduled_while_it_ran() {
+    let (origin, requests) = refusing_provider(StatusCode::FORBIDDEN).await;
+    let now = now_unix_secs();
+    let fixture = Fixture::new().await;
+    let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
+    dispatch.clock = Arc::new(TestClock::new_at_secs(now));
+    let id = create_oauth_upstream_at(
+        &fixture,
+        UpstreamKind::AnthropicOauth,
+        GeminiOAuthProfile::GeminiCli,
+        origin,
+    )
+    .await;
+    // A reconnect seeds an immediate job for the new credential.
+    let job = UpstreamWarmupJob::new_for_lane(id, now, WarmupLane::Primary);
+    let key = format!("adaptive:warmup:{id}:bootstrap:{now}");
+    fixture
+        .backend
+        .backend
+        .push_adaptive_task(SchedulerPushTask {
+            args: AdaptiveJob::Warmup(job),
+            idempotency_key: Some(key.clone()),
+            run_at_unix_secs: Some(now),
+            max_attempts: None,
+        })
+        .await
+        .expect("push bootstrap");
+
+    // The request of the old credential is refused only now.
+    dispatch.dispatch_warmup(job).await.expect("dispatch");
+
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        pending_warmup_rows(&fixture, id).await,
+        [(WarmupLane::Primary, key, now)]
+    );
+}
+
+#[tokio::test]
 async fn muse_schedule_follows_the_cached_five_hour_and_weekly_windows() {
     use cc_lb_scheduler::retry::JobOutcome;
 

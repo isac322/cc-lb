@@ -386,11 +386,11 @@ impl SchedulerDispatch {
                 Ok(JobOutcome::Retry { delay: None })
             }
             WarmupAttemptOutcome::PermanentFailure(reason) => {
-                let now_unix_secs = now_unix_secs_i64(&*self.clock)?;
-                let next_evaluation = if matches!(
+                if matches!(
                     window_check.as_ref(),
                     Some(cc_lb_control::WarmupWindowCheck::NotStarted { .. })
                 ) {
+                    let now_unix_secs = now_unix_secs_i64(&*self.clock)?;
                     let view = self.dynamic_view.load();
                     let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
                     drop(view);
@@ -400,21 +400,19 @@ impl SchedulerDispatch {
                         now_unix_millis(&*self.clock),
                         max_staleness_secs,
                     );
-                    next_warmup_evaluation_after_success(
+                    let next_evaluation = next_warmup_evaluation_after_success(
                         upstream.kind,
                         job.lane,
                         &snapshots,
                         &[],
                         now_unix_secs,
-                    )
-                } else {
-                    tracing::warn!(upstream_id = %upstream.id, ?reason, "warmup cycle abandoned");
-                    now_unix_secs.saturating_add(RECHECK_SECS)
-                };
-                // Without a successor the watchdog seeds an immediate job on
-                // its next tick, which repeats a request the provider may
-                // refuse for good.
-                self.write_next_warmup_after_quota_skip(upstream.id, job.lane, next_evaluation)
+                    );
+                    self.write_next_warmup_after_quota_skip(upstream.id, job.lane, next_evaluation)
+                        .await?;
+                    return Ok(JobOutcome::Done);
+                }
+                tracing::warn!(upstream_id = %upstream.id, ?reason, "warmup cycle abandoned");
+                self.schedule_recheck_after_failure(upstream.id, job.lane)
                     .await?;
                 Ok(JobOutcome::Done)
             }
@@ -494,6 +492,35 @@ impl SchedulerDispatch {
             )
             .await
             .map(|_| ())
+    }
+
+    /// Without a successor the watchdog seeds an immediate job on its next
+    /// tick, which repeats a request the provider may refuse for good.
+    ///
+    /// Keeps a job that was scheduled while the failed request ran, because a
+    /// reconnect or a manual warm-up is newer than this result.
+    async fn schedule_recheck_after_failure(
+        &self,
+        upstream_id: uuid::Uuid,
+        lane: WarmupLane,
+    ) -> SchedulerResult<()> {
+        let prefix =
+            cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob::lane_key_prefix(upstream_id, lane);
+        let scheduled = self
+            .backend
+            .list_active_adaptive_task_summaries_by_prefix(&prefix)
+            .await?
+            .iter()
+            .any(|task| task.status == cc_lb_scheduler::worker::TaskStatus::Pending);
+        if scheduled {
+            return Ok(());
+        }
+        let recheck_at = unix_secs(self.clock.now()).saturating_add(RECHECK_SECS.unsigned_abs());
+        let task = next_warmup_task(upstream_id, recheck_at, lane);
+        match self.backend.push_adaptive_task(task).await {
+            Ok(()) | Err(SchedulerError::Conflict(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) async fn dispatch_manual_warmup(
