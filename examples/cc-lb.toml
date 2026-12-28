@@ -84,7 +84,7 @@ window_secs = 10
 half_open_after_secs = 30
 
 # Concurrency and HTTP connection pooling limits:
-# - `max_conns_per_upstream` limits idle HTTP connections per host in the shared pool.
+# - `max_conns_per_upstream` limits idle HTTP connections in each upstream's own pool, per host.
 # - `semaphore_per_upstream` limits concurrent in-flight HTTP requests and WebSocket connections
 #   per upstream UUID in separate registries.
 [bulkhead]

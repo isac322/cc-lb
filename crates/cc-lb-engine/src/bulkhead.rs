@@ -15,7 +15,7 @@ use http_body_util::Full;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::Connect;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use metrics::Unit;
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -28,6 +28,12 @@ use crate::instrumented_connector::InstrumentedHttpsConnector;
 use crate::lifecycle::{Body, DispatchError, UpstreamDispatch};
 
 const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Interval plus timeout stays below `DEFAULT_POOL_IDLE_TIMEOUT`, so a dead
+/// connection leaves the pool while the pool would still hand it out.
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// A missed PING also ends the streams on that connection. The PING can wait
+/// behind a large upload on a slow link, so this is hyper's default, not less.
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 static REGISTER_BULKHEAD_METRICS: Once = Once::new();
 
@@ -408,16 +414,15 @@ impl UpstreamDispatch for Arc<Bulkhead> {
 pub fn make_default_dispatcher(max_idle_per_host: usize) -> Arc<dyn UpstreamDispatch> {
     let resolver =
         MetricDnsResolver::new(&DnsResolverConfig::default()).expect("default DNS resolver builds");
-    make_shared_dispatcher(resolver, None, max_idle_per_host)
+    make_dispatcher_factory(resolver, None)(max_idle_per_host)
 }
 
-/// Builds a dispatcher sharing an existing DNS resolver cache and applying a
-/// bounded TCP connect timeout.
-pub fn make_shared_dispatcher(
+/// Returns a factory whose dispatchers each own a connection pool. They share
+/// the DNS cache, the TLS configuration, and the bounded TCP connect timeout.
+pub fn make_dispatcher_factory(
     dns_resolver: MetricDnsResolver,
     connect_timeout: Option<Duration>,
-    max_idle_per_host: usize,
-) -> Arc<dyn UpstreamDispatch> {
+) -> impl Fn(usize) -> Arc<dyn UpstreamDispatch> + Send + Sync + 'static {
     let caching_http = CachingDnsConnector::from_metric_resolver(dns_resolver, connect_timeout);
     let connector = HttpsConnectorBuilder::new()
         .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
@@ -428,9 +433,11 @@ pub fn make_shared_dispatcher(
         .wrap_connector(caching_http);
     let connector = InstrumentedHttpsConnector::new(connector);
     tracing::info!("dispatcher built with caching DNS + instrumented HTTPS connector");
-    Arc::new(HttpsHyperDispatcher {
-        client: build_client(connector, max_idle_per_host),
-    })
+    move |max_idle_per_host| {
+        Arc::new(HttpsHyperDispatcher {
+            client: build_client(connector.clone(), max_idle_per_host),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -455,6 +462,15 @@ where
     let mut builder = Client::builder(TokioExecutor::new());
     builder.pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT);
     builder.pool_max_idle_per_host(max_idle_per_host);
+    // Closes expired connections without waiting for the next request; idle
+    // PINGs would otherwise keep them open indefinitely.
+    builder.pool_timer(TokioTimer::new());
+    builder.timer(TokioTimer::new());
+    builder.http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL);
+    builder.http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
+    // hyper also counts a connection as idle once the pool has retired it, even
+    // while its last response is still streaming.
+    builder.http2_keep_alive_while_idle(true);
     builder.build(connector)
 }
 
@@ -696,8 +712,10 @@ pub(crate) fn transport_error_chain(error: &(dyn StdError + 'static)) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
     use std::time::Duration;
 
     use async_trait::async_trait;
@@ -715,7 +733,7 @@ mod tests {
     };
     use http_body_util::BodyExt;
     use hyper::{server::conn::http1, service::service_fn};
-    use hyper_util::client::legacy::connect::HttpConnector;
+    use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
     use url::Url;
@@ -1443,6 +1461,229 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+        Ok(())
+    }
+
+    /// Client end of an in-memory connection that negotiated HTTP/2.
+    struct H2Io(TokioIo<tokio::io::DuplexStream>);
+
+    impl hyper::rt::Read for H2Io {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl hyper::rt::Write for H2Io {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl Connection for H2Io {
+        fn connected(&self) -> Connected {
+            Connected::new().negotiated_h2()
+        }
+    }
+
+    /// HTTP/2 upstream on in-memory connections, so paused Tokio time drives
+    /// every connection timer.
+    struct H2Upstream {
+        requests: tokio::sync::mpsc::UnboundedReceiver<h2::server::SendResponse<Bytes>>,
+        opened: Arc<AtomicUsize>,
+        closed: Arc<tokio::sync::Notify>,
+        /// Makes the current connection stop reading and writing without closing,
+        /// like a path that drops every packet.
+        go_dark: Arc<tokio::sync::Notify>,
+    }
+
+    impl H2Upstream {
+        fn start() -> (
+            Client<impl Connect + Clone + Send + Sync + 'static, Full<Bytes>>,
+            Self,
+        ) {
+            let (requests_tx, requests) = tokio::sync::mpsc::unbounded_channel();
+            let upstream = Self {
+                requests,
+                opened: Arc::default(),
+                closed: Arc::default(),
+                go_dark: Arc::default(),
+            };
+            let opened = Arc::clone(&upstream.opened);
+            let closed = Arc::clone(&upstream.closed);
+            let go_dark = Arc::clone(&upstream.go_dark);
+            let connector = tower::service_fn(move |_: http::Uri| {
+                opened.fetch_add(1, Ordering::Relaxed);
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let requests_tx = requests_tx.clone();
+                let closed = Arc::clone(&closed);
+                let go_dark = Arc::clone(&go_dark);
+                tokio::spawn(async move {
+                    let mut connection = h2::server::handshake(server_io)
+                        .await
+                        .expect("HTTP/2 handshake");
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = go_dark.notified() => std::future::pending().await,
+                            accepted = connection.accept() => {
+                                let Some(Ok((_, respond))) = accepted else { break };
+                                requests_tx.send(respond).expect("test receives requests");
+                            }
+                        }
+                    }
+                    closed.notify_one();
+                });
+                std::future::ready(Ok::<_, std::io::Error>(H2Io(TokioIo::new(client_io))))
+            });
+            (build_client(connector, 1), upstream)
+        }
+
+        async fn next_request(&mut self) -> h2::server::SendResponse<Bytes> {
+            self.requests.recv().await.expect("upstream is running")
+        }
+    }
+
+    async fn dispatch_h2(
+        client: &Client<impl Connect + Clone + Send + Sync + 'static, Full<Bytes>>,
+    ) -> Result<Response<Body>, DispatchError> {
+        let url = Url::parse("http://upstream.test/v1/messages").expect("URL parses");
+        dispatch_with_client(client, signed_request_for_url(url).await).await
+    }
+
+    async fn complete_h2_request(
+        client: &Client<impl Connect + Clone + Send + Sync + 'static, Full<Bytes>>,
+        upstream: &mut H2Upstream,
+    ) -> TestResult {
+        let (response, ()) = tokio::join!(dispatch_h2(client), async {
+            upstream
+                .next_request()
+                .await
+                .send_response(Response::new(()), true)
+                .expect("response headers are sent");
+        });
+        assert_eq!(response?.version(), http::Version::HTTP_2);
+        Ok(())
+    }
+
+    const H2_TEST_DEADLINE: Duration = Duration::from_secs(600);
+    /// A dead connection closes 50 seconds after its last frame. The extra second
+    /// absorbs timer rounding.
+    const H2_DEAD_WITHIN: Duration = Duration::from_secs(51);
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_idle_http2_connection_is_replaced_before_the_pool_expires_it() -> TestResult {
+        let (client, mut upstream) = H2Upstream::start();
+        complete_h2_request(&client, &mut upstream).await?;
+
+        upstream.go_dark.notify_one();
+        tokio::time::sleep(H2_DEAD_WITHIN).await;
+
+        tokio::time::timeout(
+            H2_TEST_DEADLINE,
+            complete_h2_request(&client, &mut upstream),
+        )
+        .await??;
+        assert_eq!(upstream.opened.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_on_a_dead_http2_connection_fails_as_a_timeout_without_a_replay() -> TestResult
+    {
+        let (client, mut upstream) = H2Upstream::start();
+        complete_h2_request(&client, &mut upstream).await?;
+
+        upstream.go_dark.notify_one();
+        let sent = Instant::now();
+        let error = tokio::time::timeout(H2_TEST_DEADLINE, dispatch_h2(&client))
+            .await?
+            .expect_err("nothing answers on the dead connection");
+        let waited = sent.elapsed();
+        assert!(
+            (Duration::from_secs(50)..=H2_DEAD_WITHIN).contains(&waited),
+            "{waited:?}"
+        );
+
+        // `Connect` would let the lifecycle resend a request the upstream may
+        // already have accepted.
+        assert!(
+            matches!(error, DispatchError::Transport { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            classify_transport_error(&error),
+            TransportFailureKind::Timeout
+        );
+        assert_eq!(upstream.opened.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_http2_response_ends_only_when_the_upstream_stops_answering() -> TestResult {
+        let (client, mut upstream) = H2Upstream::start();
+        let (response, mut stream) = tokio::join!(dispatch_h2(&client), async {
+            upstream
+                .next_request()
+                .await
+                .send_response(Response::new(()), false)
+                .expect("response headers are sent")
+        });
+        let mut body = response?.into_body();
+
+        // Longer than the pool keeps the connection, so this also covers a
+        // stream that outlives its pool entry.
+        tokio::time::sleep(2 * DEFAULT_POOL_IDLE_TIMEOUT + H2_TEST_DEADLINE).await;
+        stream.send_data(Bytes::from_static(b"late"), false)?;
+        let frame = body.frame().await.ok_or("stream ended early")??;
+        assert_eq!(frame.into_data().ok(), Some(Bytes::from_static(b"late")));
+
+        upstream.go_dark.notify_one();
+        let went_dark = Instant::now();
+        let ended = tokio::time::timeout(H2_TEST_DEADLINE, body.frame()).await?;
+        assert!(matches!(ended, Some(Err(_))), "{ended:?}");
+        let waited = went_dark.elapsed();
+        assert!(waited <= H2_DEAD_WITHIN, "{waited:?}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_http2_connection_is_reused_then_closes_without_another_request() -> TestResult {
+        // The pool sweeps every 90 seconds, so these gaps put the last use just
+        // after one sweep and just before the next.
+        for gap_secs in [1, 89] {
+            let (client, mut upstream) = H2Upstream::start();
+            complete_h2_request(&client, &mut upstream).await?;
+            tokio::time::sleep(Duration::from_secs(gap_secs)).await;
+            complete_h2_request(&client, &mut upstream).await?;
+            assert_eq!(upstream.opened.load(Ordering::Relaxed), 1);
+
+            let last_used = Instant::now();
+            tokio::time::timeout(H2_TEST_DEADLINE, upstream.closed.notified()).await?;
+            let idle = last_used.elapsed();
+            assert!(
+                (Duration::from_secs(90)..=Duration::from_secs(180)).contains(&idle),
+                "gap={gap_secs}s idle={idle:?}"
+            );
+        }
         Ok(())
     }
 }
