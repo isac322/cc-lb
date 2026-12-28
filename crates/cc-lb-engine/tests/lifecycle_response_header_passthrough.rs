@@ -1,12 +1,17 @@
 use crate::common;
 
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE};
-use http::{HeaderMap, HeaderValue, StatusCode};
+use cc_lb_engine::{Body, DispatchError, LifecycleConfig, UpstreamDispatch};
+use cc_lb_upstream::SignedRequest;
+use http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue, Response, StatusCode};
 
 use common::{
-    DispatchMode, MockDispatch, TestAuthn, TestState, collect_body, lifecycle_with,
-    messages_request,
+    DispatchMode, MockDispatch, TestAuthn, TestLifecycleBus, TestState, collect_body,
+    lifecycle_with, lifecycle_with_parts, messages_request,
 };
 
 #[tokio::test]
@@ -149,4 +154,156 @@ fn gzipped_anthropic_error_body() -> Bytes {
         194, 210, 212, 226, 146, 120, 152, 186, 220, 212, 226, 226, 196, 116, 144, 138, 194, 210,
         252, 146, 68, 165, 218, 90, 0, 74, 93, 250, 125, 75, 0, 0, 0,
     ])
+}
+
+#[derive(Clone)]
+struct RecordingHeaderDispatch {
+    captured: Arc<Mutex<Vec<HeaderMap>>>,
+    response_headers: HeaderMap,
+    response_body: Bytes,
+}
+
+#[async_trait::async_trait]
+impl UpstreamDispatch for RecordingHeaderDispatch {
+    async fn dispatch(&self, request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+        self.captured
+            .lock()
+            .expect("captured headers lock")
+            .push(request.headers().clone());
+        let mut response = Response::new(Body::from(self.response_body.clone()));
+        *response.status_mut() = StatusCode::OK;
+        *response.headers_mut() = self.response_headers.clone();
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn non_streaming_request_preserves_client_accept_encoding() {
+    for body in [
+        Bytes::from_static(br#"{"model":"claude-test","stream":false,"messages":[]}"#),
+        Bytes::from_static(br#"{"model":"claude-test","messages":[]}"#),
+    ] {
+        let state = TestState::default();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let lifecycle = lifecycle_with_parts(
+            TestAuthn::new(state),
+            Arc::new(RecordingHeaderDispatch {
+                captured: Arc::clone(&captured),
+                response_headers,
+                response_body: Bytes::from_static(
+                    br#"{"type":"message","usage":{"input_tokens":1,"output_tokens":1}}"#,
+                ),
+            }),
+            LifecycleConfig::default(),
+        );
+
+        let mut request = messages_request(body);
+        request.headers_mut().insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("test request authenticates");
+        let response = lifecycle
+            .handle(request, &auth)
+            .await
+            .expect("lifecycle handles non-streaming request");
+        let (status, _, _) = collect_body(response).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let sent = captured.lock().expect("captured headers lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip, deflate, br")
+        );
+    }
+}
+
+#[tokio::test]
+async fn streaming_request_sets_identity_and_relays_gzip_response_with_usage() {
+    let sse_plaintext = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(sse_plaintext.as_bytes())
+        .expect("gzip write");
+    let compressed = Bytes::from(encoder.finish().expect("gzip finish"));
+
+    let state = TestState::default();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    let test_bus = TestLifecycleBus::new();
+    let mut lifecycle_rx = test_bus.bus.attach_lifecycle_assembler(64);
+    let lifecycle = lifecycle_with_parts(
+        TestAuthn::new(state),
+        Arc::new(RecordingHeaderDispatch {
+            captured: Arc::clone(&captured),
+            response_headers,
+            response_body: compressed.clone(),
+        }),
+        LifecycleConfig::default(),
+    )
+    .with_event_bus(test_bus.bus_arc());
+
+    let mut request = messages_request(Bytes::from_static(
+        br#"{"model":"claude-test","stream":true,"messages":[]}"#,
+    ));
+    request.headers_mut().insert(
+        ACCEPT_ENCODING,
+        HeaderValue::from_static("gzip, deflate, br"),
+    );
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("test request authenticates");
+    let response = lifecycle
+        .handle(request, &auth)
+        .await
+        .expect("lifecycle handles gzipped streaming request");
+    let (status, actual_headers, actual_body) = collect_body(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        actual_headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(actual_body, compressed);
+
+    let sent = captured.lock().expect("captured headers lock");
+    assert_eq!(sent.len(), 1);
+    let values: Vec<_> = sent[0]
+        .get_all(ACCEPT_ENCODING)
+        .iter()
+        .map(|v| v.to_str().expect("header value is valid ASCII"))
+        .collect();
+    assert_eq!(values, vec!["identity"]);
+
+    let mut saw_input_tokens = None;
+    let mut saw_output_tokens = None;
+    while let Ok(event) = lifecycle_rx.try_recv() {
+        if let cc_lb_lifecycle::LifecycleEvent::UsageObserved { usage, .. } = event {
+            if usage.input_tokens > 0 {
+                saw_input_tokens = Some(usage.input_tokens);
+            }
+            if usage.output_tokens > 0 {
+                saw_output_tokens = Some(usage.output_tokens);
+            }
+        }
+    }
+    assert_eq!(saw_input_tokens, Some(12));
+    assert_eq!(saw_output_tokens, Some(7));
 }

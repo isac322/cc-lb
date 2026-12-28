@@ -316,6 +316,7 @@ All notable changes to this project will be documented in this file.
 - Request logs display positive costs below one ten-thousandth of a dollar as `<$0.0001` instead of zero. Unrouted events without enough information to identify a provider no longer show the Anthropic logo by default. ([#1383](https://github.com/isac322/cc-lb/pull/1383))
 - Recreating a keep-alive session no longer drops renewal history or request events that reuse a generation number. A refresh that rebuilds part of the protected prefix ends the cycle as a cache miss and retains its spend; a refresh that runs out of time before dispatch is not sent. ([#1236](https://github.com/isac322/cc-lb/pull/1236))
 - A streaming client disconnect before any usage report leaves usage and cost unknown instead of recording zero. Observed usage, including an explicit zero, is still used for settlement.
+- Streaming SSE requests now explicitly send `Accept-Encoding: identity` upstream so edge proxies do not gzip-buffer compressed blocks across many SSE events and stall mid-stream delivery. Non-streaming requests keep the client's `Accept-Encoding`, and upstreams that still return `Content-Encoding: gzip` continue to relay bytes and record usage normally.
 
 ### Security
 
