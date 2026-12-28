@@ -928,8 +928,8 @@ fn flatten_tools<'a>(
 /// Whether the whole entry stays out of the initial prompt.
 ///
 /// Toolsets set `defer_loading` on their members. A toolset with any member that
-/// may load up front stays in the prefix, because the request does not list the
-/// members of an MCP server.
+/// may load up front stays in the prefix. An MCP toolset lists its members only
+/// when it pins `tools`; otherwise unlisted members follow `default_config`.
 fn is_deferred_tool(tool: &Map<String, Value>) -> bool {
     let flag = |config: &Value, key: &str| config.get(key).and_then(Value::as_bool);
     let mut members = tool
@@ -942,11 +942,18 @@ fn is_deferred_tool(tool: &Map<String, Value>) -> bool {
         let defaults = tool.get("default_config").unwrap_or(&Value::Null);
         let enabled = flag(defaults, "enabled").unwrap_or(true);
         let deferred = flag(defaults, "defer_loading").unwrap_or(false);
-        (!enabled || deferred)
-            && members.all(|config| {
-                !flag(config, "enabled").unwrap_or(enabled)
-                    || flag(config, "defer_loading").unwrap_or(deferred)
-            })
+        let stays_out = |config: &Value| {
+            !flag(config, "enabled").unwrap_or(enabled)
+                || flag(config, "defer_loading").unwrap_or(deferred)
+        };
+        match tool.get("tools").and_then(Value::as_array) {
+            Some(pinned) => pinned.iter().all(|member| {
+                let name = member.get("name").and_then(Value::as_str);
+                let config = name.and_then(|name| tool.get("configs")?.get(name));
+                stays_out(config.unwrap_or(&Value::Null))
+            }),
+            None => stays_out(&Value::Null) && members.all(stays_out),
+        }
     } else if client_toolset_name(tool).is_some() {
         // The API requires every enabled member to resolve to the same value.
         members.any(|config| {
@@ -2527,6 +2534,11 @@ mod tests {
                 "configs":{"echo":{"enabled":true,"defer_loading":true}}}),
             json!({"type":"mcp_toolset","default_config":{"enabled":false,"defer_loading":true},
                 "configs":{"a":{"defer_loading":false},"b":{"enabled":true}}}),
+            json!({"type":"mcp_toolset","tools":[{"name":"echo"}],
+                "configs":{"echo":{"defer_loading":true}}}),
+            json!({"type":"mcp_toolset","tools":[{"name":"echo"}],
+                "default_config":{"defer_loading":true},
+                "configs":{"unpinned":{"defer_loading":false}}}),
             json!({"type":"computer_toolset_20260801",
                 "configs":{"screenshot":{"defer_loading":true},"wait":{"enabled":false}}}),
         ] {
@@ -2535,6 +2547,8 @@ mod tests {
         for loaded in [
             json!({"type":"mcp_toolset"}),
             json!({"type":"mcp_toolset","configs":{"a":{"defer_loading":true}}}),
+            json!({"type":"mcp_toolset","tools":[{"name":"echo"},{"name":"add"}],
+                "configs":{"echo":{"defer_loading":true}}}),
             json!({"type":"mcp_toolset","default_config":{"enabled":false},
                 "configs":{"a":{"enabled":true,"defer_loading":true},"b":{"enabled":true}}}),
             json!({"type":"mcp_toolset","default_config":{"defer_loading":true},
