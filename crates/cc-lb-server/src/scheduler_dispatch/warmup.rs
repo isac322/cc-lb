@@ -23,8 +23,9 @@ mod scheduling;
 mod support;
 mod verify;
 
-/// Re-check delay for a lane whose quota group is reported absent.
-const QUOTA_GROUP_ABSENT_RECHECK_SECS: i64 = 5 * 60 * 60;
+/// Delay before a lane is tried again after a permanent failure, or checked
+/// again when its quota group is reported absent.
+const RECHECK_SECS: i64 = 5 * 60 * 60;
 
 use quota::{
     WarmupPreflightReject, WarmupQuotaPreflightDecision, next_warmup_evaluation_after_success,
@@ -135,8 +136,8 @@ impl SchedulerDispatch {
                     Some("every target quota window is reported absent or disabled"),
                 )
                 .await;
-                let recheck_at_unix_secs = now_unix_secs_i64(&*self.clock)?
-                    .saturating_add(QUOTA_GROUP_ABSENT_RECHECK_SECS);
+                let recheck_at_unix_secs =
+                    now_unix_secs_i64(&*self.clock)?.saturating_add(RECHECK_SECS);
                 self.write_next_warmup_after_quota_skip(
                     upstream.id,
                     job.lane,
@@ -385,15 +386,11 @@ impl SchedulerDispatch {
                 Ok(JobOutcome::Retry { delay: None })
             }
             WarmupAttemptOutcome::PermanentFailure(reason) => {
-                // Without a successor the watchdog seeds an immediate job on
-                // its next tick. Meta may refuse these requests for good, so a
-                // refused Muse warm-up waits a full window as well.
-                if matches!(
+                let now_unix_secs = now_unix_secs_i64(&*self.clock)?;
+                let next_evaluation = if matches!(
                     window_check.as_ref(),
                     Some(cc_lb_control::WarmupWindowCheck::NotStarted { .. })
-                ) || upstream.kind == cc_lb_storage_api::upstream::UpstreamKind::MuseOauth
-                {
-                    let now_unix_secs = now_unix_secs_i64(&*self.clock)?;
+                ) {
                     let view = self.dynamic_view.load();
                     let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
                     drop(view);
@@ -403,18 +400,22 @@ impl SchedulerDispatch {
                         now_unix_millis(&*self.clock),
                         max_staleness_secs,
                     );
-                    let next_evaluation = next_warmup_evaluation_after_success(
+                    next_warmup_evaluation_after_success(
                         upstream.kind,
                         job.lane,
                         &snapshots,
                         &[],
                         now_unix_secs,
-                    );
-                    self.write_next_warmup_after_quota_skip(upstream.id, job.lane, next_evaluation)
-                        .await?;
-                    return Ok(JobOutcome::Done);
-                }
-                tracing::warn!(upstream_id = %upstream.id, ?reason, "warmup cycle abandoned");
+                    )
+                } else {
+                    tracing::warn!(upstream_id = %upstream.id, ?reason, "warmup cycle abandoned");
+                    now_unix_secs.saturating_add(RECHECK_SECS)
+                };
+                // Without a successor the watchdog seeds an immediate job on
+                // its next tick, which repeats a request the provider may
+                // refuse for good.
+                self.write_next_warmup_after_quota_skip(upstream.id, job.lane, next_evaluation)
+                    .await?;
                 Ok(JobOutcome::Done)
             }
             WarmupAttemptOutcome::Skipped(WarmupSkipReason::SevenDayQuotaExhausted) => {

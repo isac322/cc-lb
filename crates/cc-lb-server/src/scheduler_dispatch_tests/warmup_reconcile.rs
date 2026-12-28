@@ -1,25 +1,31 @@
 //! End-to-end closed-loop warm-up schedule reconciliation tests.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cc_lb_aead::{AeadService, EncryptedOAuthTokens, GeminiOAuthProfile, OAuthTokenBundle};
+use cc_lb_aead::{
+    AeadService, EncryptedOAuthTokens, GeminiOAuthProfile, MuseMintedKey, OAuthTokenBundle,
+};
 use cc_lb_clock::{Clock, TestClock, unix_secs};
 use cc_lb_scheduler::jobs::warmup::{UpstreamWarmupJob, next_warmup_task};
-use cc_lb_scheduler::worker::{AdaptiveJob, Filter, SchedulerPushTask, TaskStatus};
+use cc_lb_scheduler::jobs::watchdog::WarmupWatchdogJob;
+use cc_lb_scheduler::worker::{AdaptiveJob, CronJob, Filter, SchedulerPushTask, TaskStatus};
 use cc_lb_storage_api::upstream::{UpstreamCreate, UpstreamKind};
 use cc_lb_storage_api::{
     OAuthTokensCreate, SubscriptionQuotaSample, SubscriptionQuotaSampleKind,
     SubscriptionQuotaSource, SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamStore,
-    UpstreamWarmupAttemptStore, WarmupAttemptOutcome, WarmupAttemptRecord, WarmupAttemptTrigger,
-    WarmupDispatchKind, WarmupLane, WarmupSkipReason,
+    UpstreamWarmupAttemptStore, WarmupAttemptListFilters, WarmupAttemptOutcome,
+    WarmupAttemptRecord, WarmupAttemptTrigger, WarmupDispatchKind, WarmupLane, WarmupSkipReason,
 };
+use http::StatusCode;
 use uuid::Uuid;
 
 use super::support::{FailingPusher, Fixture};
 
 const FIVE_HOURS_SECS: u64 = 5 * 60 * 60;
 const SEVEN_DAYS_SECS: u64 = 7 * 24 * 60 * 60;
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(6_000);
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -33,6 +39,16 @@ async fn create_oauth_upstream(
     kind: UpstreamKind,
     profile: GeminiOAuthProfile,
 ) -> Uuid {
+    let unreachable = url::Url::parse("http://127.0.0.1:9/").expect("base URL parses");
+    create_oauth_upstream_at(fixture, kind, profile, unreachable).await
+}
+
+async fn create_oauth_upstream_at(
+    fixture: &Fixture,
+    kind: UpstreamKind,
+    profile: GeminiOAuthProfile,
+    origin: url::Url,
+) -> Uuid {
     let aead = AeadService::from_master_key([9; 32]);
     let id = Uuid::new_v4();
     let bundle = OAuthTokenBundle {
@@ -45,7 +61,11 @@ async fn create_oauth_upstream(
         oauth_profile: profile,
         scopes: Vec::new(),
         never_refresh: false,
-        muse: None,
+        muse: (kind == UpstreamKind::MuseOauth).then(|| MuseMintedKey {
+            api_key: "LLM_1_test".to_owned(),
+            minted_at_unix_secs: 1,
+            api_origin: origin.as_str().trim_end_matches('/').to_owned(),
+        }),
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),
@@ -56,7 +76,7 @@ async fn create_oauth_upstream(
             id,
             name: format!("reconcile-{id}"),
             kind,
-            base_url: Some(url::Url::parse("http://127.0.0.1:9/").expect("base URL parses")),
+            base_url: Some(origin),
             api_key_ciphertext: None,
             oauth_tokens: Some(OAuthTokensCreate {
                 tokens: EncryptedOAuthTokens::encrypt(&aead, &bundle, id.as_bytes())
@@ -140,116 +160,108 @@ async fn pending_warmup_rows(
         .collect()
 }
 
-#[tokio::test]
-async fn refused_muse_warmup_waits_a_window_before_the_next_request() {
-    use cc_lb_storage_api::WarmupAttemptListFilters;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+/// Answers every request with `status` and counts them.
+async fn refusing_provider(status: StatusCode) -> (url::Url, Arc<AtomicUsize>) {
     let requests = Arc::new(AtomicUsize::new(0));
     let served = requests.clone();
     let app = axum::Router::new().fallback(move || {
         served.fetch_add(1, Ordering::SeqCst);
-        async { (http::StatusCode::FORBIDDEN, "{}") }
+        async move { (status, "{}") }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let origin = format!("http://{}/", listener.local_addr().expect("address"));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    (url::Url::parse(&origin).expect("origin parses"), requests)
+}
 
-    let now = now_unix_secs();
-    let fixture = Fixture::new().await;
-    let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
-    dispatch.clock = Arc::new(TestClock::new_at_secs(now));
-    let id = Uuid::new_v4();
-    let bundle = OAuthTokenBundle {
-        access_token: "muse-oauth-token".to_owned(),
-        refresh_token: String::new(),
-        expires_at_unix_secs: OAuthTokenBundle::EXPIRY_UNKNOWN,
-        refresh_token_expires_at_unix_secs: None,
-        account_id: Some("owner@example.test".to_owned()),
-        project_id: None,
-        oauth_profile: Default::default(),
-        scopes: Vec::new(),
-        never_refresh: true,
-        muse: Some(cc_lb_aead::MuseMintedKey {
-            api_key: "LLM_1_test".to_owned(),
-            minted_at_unix_secs: 1,
-            api_origin: origin.trim_end_matches('/').to_owned(),
-        }),
-    };
-    UpstreamStore::create(
-        fixture.storage.as_ref(),
-        UpstreamCreate {
-            vertex: None,
-            vertex_credential_type: None,
-            vertex_quota_project_id: None,
-            id,
-            name: "muse-refused".to_owned(),
-            kind: UpstreamKind::MuseOauth,
-            base_url: Some(url::Url::parse(&origin).expect("base URL parses")),
-            api_key_ciphertext: None,
-            oauth_tokens: Some(OAuthTokensCreate {
-                tokens: EncryptedOAuthTokens::encrypt(
-                    &AeadService::from_master_key([9; 32]),
-                    &bundle,
-                    id.as_bytes(),
-                )
-                .expect("encrypt credentials"),
-                never_refresh: true,
-            }),
-            warmup_enabled: true,
-            warmup_dialect_plugin: None,
-            workspace_id: None,
-            api_key_access: None,
-        },
-    )
-    .await
-    .expect("create upstream");
-    dispatch.subscription_quota_cache.upsert_observation(
-        id,
-        &sample(
-            id,
-            SubscriptionQuotaWindow::MuseFiveHour,
-            SubscriptionQuotaSampleKind::Sample,
-            now * 1_000,
-            Some(0.0),
-            None,
+#[tokio::test]
+async fn refused_warmup_waits_five_hours_before_the_next_request() {
+    use SubscriptionQuotaSampleKind::{Absent, Sample};
+
+    for (kind, status, five_hour) in [
+        (UpstreamKind::AnthropicOauth, StatusCode::FORBIDDEN, Sample),
+        // A plan without a five-hour window does not wait for the weekly one.
+        (
+            UpstreamKind::AnthropicOauth,
+            StatusCode::UNAUTHORIZED,
+            Absent,
         ),
-    );
+        (UpstreamKind::OpenaiOauth, StatusCode::BAD_REQUEST, Sample),
+        (UpstreamKind::GeminiOauth, StatusCode::NOT_FOUND, Sample),
+        (UpstreamKind::MuseOauth, StatusCode::FORBIDDEN, Sample),
+    ] {
+        let case = format!("{kind:?} {status}");
+        let (origin, requests) = refusing_provider(status).await;
+        let now = now_unix_secs();
+        let clock = Arc::new(TestClock::new_at_secs(now));
+        let fixture = Fixture::new().await;
+        let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
+        dispatch.clock = clock.clone();
+        let id =
+            create_oauth_upstream_at(&fixture, kind, GeminiOAuthProfile::GeminiCli, origin).await;
+        let report_idle_windows = |at_unix_secs: u64| {
+            for (index, window) in WarmupLane::Primary.target_windows(kind).iter().enumerate() {
+                let sample_kind = if index == 0 { five_hour } else { Sample };
+                dispatch.subscription_quota_cache.upsert_observation(
+                    id,
+                    &sample(
+                        id,
+                        *window,
+                        sample_kind,
+                        at_unix_secs * 1_000,
+                        (sample_kind == Sample).then_some(0.0),
+                        None,
+                    ),
+                );
+            }
+        };
+        report_idle_windows(now);
 
-    dispatch
-        .dispatch_warmup(UpstreamWarmupJob::new_for_lane(
-            id,
-            now,
-            WarmupLane::Primary,
-        ))
-        .await
-        .expect("dispatch");
-    // Reconciliation still sees an idle window and must not bring it forward.
-    dispatch
-        .reconcile_warmup_schedules_batch(&[id], false)
-        .await
-        .expect("reconcile");
+        dispatch
+            .dispatch_warmup(UpstreamWarmupJob::new_for_lane(
+                id,
+                now,
+                WarmupLane::Primary,
+            ))
+            .await
+            .expect("dispatch");
 
-    let attempts = fixture
-        .storage
-        .list_warmup_attempts_for_upstream(id, WarmupAttemptListFilters::default())
-        .await
-        .expect("attempts");
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].http_status, Some(403), "{attempts:?}");
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
-    let pending = pending_warmup_rows(&fixture, id).await;
-    assert_eq!(pending.len(), 1, "{pending:?}");
-    assert!(pending[0].2 >= now + FIVE_HOURS_SECS, "{pending:?}");
-    server.abort();
+        let attempts = fixture
+            .storage
+            .list_warmup_attempts_for_upstream(id, WarmupAttemptListFilters::default())
+            .await
+            .expect("attempts");
+        assert_eq!(attempts.len(), 1, "{case}: {attempts:?}");
+        assert_eq!(
+            attempts[0].http_status,
+            Some(i32::from(status.as_u16())),
+            "{case}"
+        );
+
+        // The next tick still sees idle windows and must not send again.
+        let tick = now + WATCHDOG_INTERVAL.as_secs();
+        clock.advance(WATCHDOG_INTERVAL);
+        report_idle_windows(tick);
+        dispatch
+            .dispatch_singleton(CronJob::WarmupWatchdog(WarmupWatchdogJob::new(tick)))
+            .await
+            .expect("watchdog");
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{case}");
+        let pending = pending_warmup_rows(&fixture, id).await;
+        assert_eq!(pending.len(), 1, "{case}: {pending:?}");
+        assert!(
+            (now + FIVE_HOURS_SECS..now + FIVE_HOURS_SECS + 60).contains(&pending[0].2),
+            "{case}: {pending:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn muse_schedule_follows_the_cached_five_hour_and_weekly_windows() {
     use cc_lb_scheduler::retry::JobOutcome;
-    use cc_lb_storage_api::WarmupAttemptListFilters;
 
     let now = now_unix_secs();
     let weekly_reset = now + 86_400;
@@ -496,7 +508,7 @@ async fn gemini_lanes_reconcile_independently_for_rolling_and_resetless_idle_win
 
 #[tokio::test]
 async fn poll_between_reset_and_due_warmup_keeps_the_cycle_on_record() {
-    use cc_lb_storage_api::{WarmupAttemptListFilters, WarmupSuccessReason};
+    use cc_lb_storage_api::WarmupSuccessReason;
 
     let reset = now_unix_secs();
     let next_reset = reset + SEVEN_DAYS_SECS;
