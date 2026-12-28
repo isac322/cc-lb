@@ -87,7 +87,7 @@ use self::streaming::{
     unsolicited_anthropic_sse_affinity_keys, upstream_end_after_message_stop_is_acceptable,
 };
 pub(crate) use self::streaming::{
-    abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal,
+    abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal, query_sets_stream,
     sse_event_completes_response,
 };
 use self::types::{

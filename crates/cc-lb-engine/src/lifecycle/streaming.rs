@@ -1429,8 +1429,14 @@ pub(super) fn requests_streamed_response(
         .and_then(|body| body.get("stream"))
         .and_then(Value::as_bool)
         == Some(true)
-        || query.is_some_and(|query| query.split('&').any(|pair| pair == "stream=true"))
         || path.ends_with(":streamGenerateContent")
+        || query.is_some_and(query_sets_stream)
+}
+
+/// Whether a form-encoded query has `stream=true`.
+pub(crate) fn query_sets_stream(query: &str) -> bool {
+    url::form_urlencoded::parse(query.as_bytes())
+        .any(|(name, value)| name == "stream" && value == "true")
 }
 
 pub(super) fn is_sse_response(
@@ -1479,6 +1485,7 @@ mod streamed_response_request_tests {
                 Some("starting_after=4&stream=true"),
                 true,
             ),
+            (None, "/v1/responses/resp_1", Some("stream=%74rue"), true),
             (None, "/v1/responses/resp_1", Some("stream=false"), false),
             (None, "/v1/responses/resp_1", None, false),
             (
