@@ -554,7 +554,7 @@ async fn codex_and_public_models_endpoints_return_principal_scoped_union_without
     // 1. Native Codex /models returns merged models + service_tiers filtered by allowlist.
     let mut codex_req = Request::builder()
         .method("GET")
-        .uri("/v1/models?client_version=0.171.0")
+        .uri("/v1/models?client_version=0.180.0")
         .header("x-api-key", managed_api_key())
         .body(Bytes::new())
         .expect("codex models req");
@@ -636,7 +636,7 @@ async fn cold_start_models_request_forwards_to_pro_plan_first() {
 
     let mut req = Request::builder()
         .method("GET")
-        .uri("/v1/models?client_version=0.171.0")
+        .uri("/v1/models?client_version=0.180.0")
         .header("x-api-key", managed_api_key())
         .body(Bytes::new())
         .expect("req");
@@ -696,7 +696,7 @@ async fn mixed_warm_and_cold_models_request_warms_cold_upstream_and_returns_unio
     // 1. First request forwards to the cold Pro 200, warms it, and returns the union of BOTH.
     let mut req1 = Request::builder()
         .method("GET")
-        .uri("/v1/models?client_version=0.171.0")
+        .uri("/v1/models?client_version=0.180.0")
         .header("x-api-key", managed_api_key())
         .body(Bytes::new())
         .expect("req1");
@@ -753,7 +753,7 @@ async fn unauthenticated_models_request_rejects_before_catalog_union() {
 
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/models?client_version=0.171.0")
+        .uri("/v1/models?client_version=0.180.0")
         .body(Bytes::new())
         .expect("req");
     let auth_result = lifecycle.authenticate(req.headers()).await;
