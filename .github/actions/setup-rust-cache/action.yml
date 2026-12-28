@@ -37,6 +37,13 @@ runs:
       run: |
         echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
         echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+        # The sccache server runs `rustc +stable` to detect rustup. By default
+        # rustup answers by installing all of `stable`, once per parallel
+        # probe, and every compile waits for it. Fail the probe instead, and
+        # pin the toolchain so no other checkout needs an install either.
+        rustup_toolchain="$(cd /tmp && rustup default | cut -d' ' -f1)"
+        echo "RUSTUP_TOOLCHAIN=${rustup_toolchain}" >> "$GITHUB_ENV"
+        echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
         if [ "${{ inputs.stable-build-metadata }}" = "true" ]; then
           echo "GIT_SHA=0000000" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=0" >> "$GITHUB_ENV"
