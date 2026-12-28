@@ -20,6 +20,9 @@ pub const DEFAULT_FILES_CAP_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_MAX_BUFFERED_RESPONSE_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_UPSTREAM_CONNECT_SECS: u64 = 30;
+/// Upper bound of both upstream keep-alive settings. hyper adds them to an
+/// `Instant`, which panics on overflow.
+pub(crate) const MAX_UPSTREAM_KEEPALIVE_SECS: u64 = 3_600;
 pub const DEFAULT_OAUTH_AEAD_KEY_ENV: &str = "CC_LB_MASTER_KEY";
 pub const DEFAULT_ADMIN_TOKEN_ENV: &str = "CC_LB_ADMIN_TOKEN";
 pub const ADMIN_AUTH_PROVIDERS_JSON_ENV: &str = "CC_LB_ADMIN_AUTH_PROVIDERS_JSON";
@@ -416,6 +419,19 @@ pub struct TimeoutsConfig {
     pub upstream_total_secs: u64,
     #[schemars(range(min = 1), default = "default_upstream_connect_secs")]
     pub upstream_connect_secs: u64,
+    /// Seconds without data on an upstream HTTP/2 connection before cc-lb sends
+    /// a PING. Zero sends none.
+    #[schemars(
+        range(max = 3_600),
+        default = "default_upstream_keepalive_interval_secs"
+    )]
+    pub upstream_keepalive_interval_secs: u64,
+    /// Seconds to wait for the answer to that PING before closing the connection.
+    #[schemars(
+        range(min = 1, max = 3_600),
+        default = "default_upstream_keepalive_timeout_secs"
+    )]
+    pub upstream_keepalive_timeout_secs: u64,
     #[schemars(default = "default_drain_secs")]
     pub drain_secs: u64,
 }
@@ -425,6 +441,12 @@ impl Default for TimeoutsConfig {
         Self {
             upstream_total_secs: 600,
             upstream_connect_secs: DEFAULT_UPSTREAM_CONNECT_SECS,
+            // Together below the 90 s the pool keeps an idle connection, so a
+            // dead one leaves the pool while it could still be reused.
+            upstream_keepalive_interval_secs: 30,
+            // hyper's default. A PING can wait behind a large upload on a slow
+            // link, and missing it ends every stream on the connection.
+            upstream_keepalive_timeout_secs: 20,
             drain_secs: 60,
         }
     }
@@ -440,6 +462,8 @@ impl<'de> Deserialize<'de> for TimeoutsConfig {
         struct RawTimeoutsConfig {
             upstream_total_secs: Option<u64>,
             upstream_connect_secs: Option<u64>,
+            upstream_keepalive_interval_secs: Option<u64>,
+            upstream_keepalive_timeout_secs: Option<u64>,
             drain_secs: Option<u64>,
         }
 
@@ -459,6 +483,12 @@ impl<'de> Deserialize<'de> for TimeoutsConfig {
         Ok(Self {
             upstream_total_secs,
             upstream_connect_secs,
+            upstream_keepalive_interval_secs: raw
+                .upstream_keepalive_interval_secs
+                .unwrap_or(defaults.upstream_keepalive_interval_secs),
+            upstream_keepalive_timeout_secs: raw
+                .upstream_keepalive_timeout_secs
+                .unwrap_or(defaults.upstream_keepalive_timeout_secs),
             drain_secs,
         })
     }
@@ -1377,6 +1407,14 @@ fn default_upstream_total_secs() -> u64 {
 
 fn default_upstream_connect_secs() -> u64 {
     DEFAULT_UPSTREAM_CONNECT_SECS
+}
+
+fn default_upstream_keepalive_interval_secs() -> u64 {
+    TimeoutsConfig::default().upstream_keepalive_interval_secs
+}
+
+fn default_upstream_keepalive_timeout_secs() -> u64 {
+    TimeoutsConfig::default().upstream_keepalive_timeout_secs
 }
 
 fn default_drain_secs() -> u64 {

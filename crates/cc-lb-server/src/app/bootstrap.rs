@@ -24,8 +24,8 @@ use cc_lb_control::{
 use cc_lb_engine::{
     BreakerRuntimeConfig, BulkheadDispatch, BulkheadRegistry, BulkheadRuntimeConfig,
     DrainController, Lifecycle, LifecycleConfig, MetricDnsResolver, SubscriptionQuotaSink,
-    UpstreamDispatch, cache_keepalive::AnthropicKeepaliveDispatcher, dns_cache::DnsResolverConfig,
-    make_shared_dispatcher,
+    UpstreamDispatch, UpstreamKeepAlive, cache_keepalive::AnthropicKeepaliveDispatcher,
+    dns_cache::DnsResolverConfig, make_shared_dispatcher,
 };
 use cc_lb_event_pipeline::{
     SubscriptionQuotaWriterConfig, UpstreamRateLimitSink, start_subscription_quota_writer,
@@ -2386,6 +2386,7 @@ pub(super) fn dispatcher(config: &Config, _clock: ClockHandle) -> DispatcherPart
     let base = make_shared_dispatcher(
         dns_resolver.clone(),
         Some(upstream_connect_timeout),
+        UpstreamKeepAlive::from(&config.timeouts),
         bulkhead_config.max_conns_per_upstream as usize,
     );
     let base = Arc::new(input_tokens_ws::InputTokensWebsocketDispatch::new(

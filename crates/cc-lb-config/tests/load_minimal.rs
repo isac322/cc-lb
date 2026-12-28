@@ -29,6 +29,8 @@ fn load_minimal_toml_applies_plan_defaults() {
         config.timeouts.upstream_connect_secs,
         DEFAULT_UPSTREAM_CONNECT_SECS
     );
+    assert_eq!(config.timeouts.upstream_keepalive_interval_secs, 30);
+    assert_eq!(config.timeouts.upstream_keepalive_timeout_secs, 20);
     assert_eq!(
         config.storage,
         StorageConfig::Sqlite {
@@ -95,6 +97,20 @@ upstream_total_secs = 0
         serde_json::from_str(r#"{"timeouts":{"upstream_total_secs":0}}"#).expect("JSON decodes");
     zero_json.validate().expect("zero JSON validates");
     assert_eq!(zero_json.timeouts.upstream_connect_secs, 1);
+}
+
+#[test]
+fn upstream_keepalive_loads_and_zero_interval_turns_it_off() {
+    let (_dir, path) = crate::common::temp_config(
+        r#"[timeouts]
+upstream_keepalive_interval_secs = 0
+upstream_keepalive_timeout_secs = 45
+"#,
+    );
+
+    let config = Config::load(&path).expect("zero interval is valid");
+    assert_eq!(config.timeouts.upstream_keepalive_interval_secs, 0);
+    assert_eq!(config.timeouts.upstream_keepalive_timeout_secs, 45);
 }
 
 #[test]
