@@ -2380,8 +2380,12 @@ fn bounded_upstream_error(
 ///
 /// A nested `cache_creation` object is authoritative. Anthropic's streaming
 /// `message_delta` restates the flat cumulative total without that object, so
-/// a flat-only update keeps the 1h tokens already observed on the stream
-/// (`prior_1h`) and defaults only the remainder to 5m.
+/// a flat-only update keeps the 1h tokens already reported for this response
+/// (`prior_1h`). The rest is 5m: Anthropic caches server-tool results mid-response
+/// with the 5-minute TTL, whatever TTL the request uses.
+///
+/// `usage.iterations` is not a substitute for the split. It also lists
+/// compaction, advisor and declined-fallback calls, which the flat total omits.
 fn parse_cache_creation_split(usage: &Value, prior_1h: u64) -> (u64, u64, u64) {
     let flat = usage
         .get("cache_creation_input_tokens")
@@ -3014,8 +3018,6 @@ mod tests {
 
     #[test]
     fn anthropic_sse_flat_cache_creation_update_keeps_ttl_split() {
-        // message_start and message_delta shapes observed on a production
-        // stream: only message_start carries the nested TTL split.
         let start_1h = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":86638,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":86638},"output_tokens":1}}}"#;
         let start_small = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000},"output_tokens":1}}}"#;
         for (frames, expected) in [
@@ -3033,14 +3035,29 @@ mod tests {
                 ],
                 (86638, 0, 86638),
             ),
-            // A grown flat total keeps the known 1h tokens and books only
-            // the growth as 5m.
+            // Totals are cumulative, so a repeated one must not add 5m again.
             (
                 vec![
                     start_small,
                     r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":1500,"output_tokens":9}}"#,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":1500,"output_tokens":12}}"#,
                 ],
                 (1500, 500, 1000),
+            ),
+            // The 1h bucket never exceeds the latest total.
+            (
+                vec![
+                    start_small,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":400,"output_tokens":9}}"#,
+                ],
+                (400, 0, 400),
+            ),
+            (
+                vec![
+                    start_small,
+                    r#"{"type":"message_delta","usage":{"cache_creation_input_tokens":0,"output_tokens":9}}"#,
+                ],
+                (0, 0, 0),
             ),
             // An explicit nested split on message_delta stays authoritative.
             (
