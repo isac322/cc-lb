@@ -319,6 +319,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- Anthropic subscription upstreams no longer receive the caller's cc-lb key when a client sends it in `x-goog-api-key`, or any value a client sends in `api-key`. If clients used `x-goog-api-key` with these upstreams, consider rotating those cc-lb keys. API-key upstreams and other providers were not affected. ([#1016](https://github.com/isac322/cc-lb/issues/1016))
 - Provider routes reject ambiguous request paths. Gemini requests, key checks, and warm-up now validate model references more consistently.
 - Set `[proxy_keys].disabled = true` (or `CC_LB_PROXY_KEYS__DISABLED=true`) to block static proxy-key authentication and new key issuance without revoking stored keys. Federated token and trusted proxy-header authentication remain available. The setting defaults to `false`. ([#1506](https://github.com/isac322/cc-lb/pull/1506))
 - After authentication, cc-lb strips inbound CDN and reverse-proxy headers and Cloudflare Access cookies before forwarding HTTP requests and WebSocket handshakes. Unrelated cookies are preserved, and upstream providers no longer receive the caller's Cloudflare Access credentials. ([#1431](https://github.com/isac322/cc-lb/pull/1431))
