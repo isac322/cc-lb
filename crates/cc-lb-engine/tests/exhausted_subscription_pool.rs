@@ -206,6 +206,10 @@ impl Fixture {
             "model": "gpt-5-codex", "max_tokens": 1, "input": "hi", "messages": [],
             "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
         });
+        self.post_body(path, body).await
+    }
+
+    async fn post_body(&self, path: &str, body: Value) -> (StatusCode, HeaderMap, Value) {
         let mut request = Request::builder()
             .method(Method::POST)
             .uri(path)
@@ -275,12 +279,16 @@ impl Fixture {
     }
 
     async fn open_responses_turn(&self) -> WebSocketError {
-        let mut gateway = self.gateway().await;
-        let auth = gateway.authenticate().await.expect("turn authenticates");
         let frame = json!({
             "type": "response.create", "model": "gpt-5-codex", "store": false,
             "input": [{"role": "user", "content": "hi"}],
         });
+        self.open_turn(frame).await
+    }
+
+    async fn open_turn(&self, frame: Value) -> WebSocketError {
+        let mut gateway = self.gateway().await;
+        let auth = gateway.authenticate().await.expect("turn authenticates");
         let error = gateway
             .client_message(auth, Bytes::from(frame.to_string()))
             .await
@@ -569,6 +577,63 @@ async fn muse_reports_an_exhausted_pool_even_with_one_subscription() {
         .await;
     assert_eq!(error.status, 429);
     assert_eq!(frame(&error)["headers"]["retry-after"], "7200");
+    assert!(fixture.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn muse_account_that_cannot_take_the_input_is_not_an_exhausted_quota() {
+    let image = json!({"model": "muse-spark-1.3", "input": [{
+        "role": "user",
+        "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+    }]});
+    let accepts = |fixture: &Fixture, number: usize, input: &[&str]| {
+        let holder = fixture.lifecycle.dynamic_view();
+        let view = holder.load();
+        let record = view.upstream_by_id(id(number)).expect("upstream exists");
+        let catalog = json!({"data": [{
+            "id": "muse-spark-1.3",
+            "metadata": {"muse-code": {"modalities": {"input": input, "output": ["text"]}}},
+        }]});
+        view.model_support.observe_catalog(record, &catalog, NOW);
+    };
+
+    // Alone, it is refused the same way with and without quota.
+    let fixture = fixture(UpstreamKind::MuseOauth, Provider::Muse, "muse_5h", 2);
+    accepts(&fixture, 0, &["text"]);
+    accepts(&fixture, 1, &["text"]);
+    let with_quota = fixture.post_body("/v1/responses", image.clone()).await;
+    assert_eq!(with_quota.0, StatusCode::SERVICE_UNAVAILABLE);
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.exhaust(1, Some(NOW + 5 * HOUR));
+    let exhausted = fixture.post_body("/v1/responses", image.clone()).await;
+    assert_eq!(exhausted.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(exhausted.2, with_quota.2);
+
+    // Next to an account that takes images, only the reset of that one counts.
+    accepts(&fixture, 1, &["text", "image"]);
+    let (status, headers, _) = fixture.post_body("/v1/responses", image).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers["retry-after"], "18000");
+    assert!(fixture.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn request_no_chatgpt_subscription_accepts_is_not_an_exhausted_quota() {
+    let http = json!({"model": "gpt-5-codex", "input": "hi", "prompt": {"id": "pmpt_1"}});
+    let ws = json!({
+        "type": "response.create", "model": "gpt-5-codex", "input": "hi", "store": false,
+        "service_tier": "scale",
+    });
+
+    let fixture = codex(2);
+    let (status, _, body) = fixture.post_body("/v1/responses", http.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "with quota: {body}");
+
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.exhaust(1, Some(NOW + HOUR));
+    let (status, _, body) = fixture.post_body("/v1/responses", http).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(fixture.open_turn(ws).await.status, 503);
     assert!(fixture.dispatched().is_empty());
 }
 

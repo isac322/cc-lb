@@ -200,10 +200,12 @@ use crate::error_format::{
 };
 use crate::hop_by_hop::{strip_hop_by_hop, strip_ingress_proxy_headers_with_extra};
 use crate::lifecycle::compat_request::{
-    CompatResponseKind, effective_policy, prepare_request, retain_api_key_candidates,
+    CompatResponseKind, PreparedCompatRequest, effective_policy, prepare_request,
+    retain_api_key_candidates,
 };
 use crate::limit_input_estimate::estimate_anthropic_input;
 use crate::model_resolution::{cache_threshold_tokens, canonical_model_id};
+use crate::openai_compat::CompatReject;
 #[cfg(test)]
 use crate::prompt_cache_simulator::cacheable_breakpoint_prefix_keys;
 use crate::prompt_cache_simulator::{
@@ -4360,11 +4362,18 @@ impl Lifecycle {
                 && let Some(mut pool) = result.out_of_quota.take()
             {
                 pool.append(&mut set_aside);
-                if let Some(pool) = exhausted_subscription_pool(
-                    ctx.canonical_model_id.as_str(),
-                    &pool,
-                    now_unix_millis,
-                ) {
+                let accepted = !is_openai
+                    || codex_backend
+                    || self
+                        .normalize_oauth_websocket_frame(cached, ingress.frame, Cow::Borrowed(body))
+                        .is_ok();
+                if accepted
+                    && let Some(pool) = exhausted_subscription_pool(
+                        ctx.canonical_model_id.as_str(),
+                        &pool,
+                        now_unix_millis,
+                    )
+                {
                     return Err(WebSocketError::subscription_pool_exhausted(
                         capability.provider(),
                         pool,
@@ -6003,7 +6012,6 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
-        let mut exhausted_muse_pool = None;
         if request_kind.provider() == Provider::Muse {
             let subscription_owner = request_affinity.as_ref().is_some_and(|affinity| {
                 candidates.iter().any(|candidate| {
@@ -6032,13 +6040,6 @@ impl Lifecycle {
                     request_capability,
                 ));
             }
-            if request_affinity.is_none() && ctx.method == Method::POST {
-                exhausted_muse_pool = crate::muse::retain_quota_available(
-                    &mut candidates,
-                    &ctx.canonical_model_id,
-                    now_unix_millis,
-                );
-            }
         }
         let eligibility = model_support::Eligibility::filter(
             &view,
@@ -6047,6 +6048,18 @@ impl Lifecycle {
             &mut candidates,
             now_unix_secs,
         );
+        // Only accounts that could take this request can be out of quota for it.
+        let mut exhausted_muse_pool = None;
+        if request_kind.provider() == Provider::Muse
+            && request_affinity.is_none()
+            && ctx.method == Method::POST
+        {
+            exhausted_muse_pool = crate::muse::retain_quota_available(
+                &mut candidates,
+                &ctx.canonical_model_id,
+                now_unix_millis,
+            );
+        }
         let grok_owner_id = request_affinity
             .as_ref()
             .filter(|affinity| {
@@ -7213,6 +7226,9 @@ impl Lifecycle {
                     pipeline_result.out_of_quota.as_deref()?,
                     now_unix_millis,
                 )
+                .filter(|_| {
+                    self.subscription_accepts(auth, &ctx, body_view.value(), request_capability)
+                })
             });
             if let Some(pool) = exhausted_pool {
                 self.emit_routing_failure_event(
@@ -11630,6 +11646,56 @@ impl Lifecycle {
         response
     }
 
+    /// Applies the public API compatibility rules of ChatGPT subscriptions.
+    async fn prepare_for_chatgpt_subscription(
+        &self,
+        authenticated: &crate::Authenticated,
+        ctx: &RequestContext,
+        parsed_body: Option<&Value>,
+        capability: ProviderCapability,
+    ) -> Result<PreparedCompatRequest, CompatReject> {
+        if capability == ProviderCapability::OpenaiRealtimeCall {
+            return compat_realtime::prepare_realtime_call(ctx).await;
+        }
+        prepare_request(
+            authenticated,
+            ctx,
+            parsed_body,
+            capability,
+            StorageUpstreamKind::OpenaiOauth,
+            ctx.openai_oauth_compat
+                .as_ref()
+                .unwrap_or(&self.config.openai_oauth_compat),
+            self.config.files_body_cap_bytes,
+        )
+        .await
+    }
+
+    /// Whether a subscription with quota left would take this request.
+    fn subscription_accepts(
+        &self,
+        authenticated: &crate::Authenticated,
+        ctx: &RequestContext,
+        parsed_body: Option<&Value>,
+        capability: ProviderCapability,
+    ) -> bool {
+        if ctx.codex_backend || capability.provider() != Provider::Openai {
+            return true;
+        }
+        let prepared = std::pin::pin!(self.prepare_for_chatgpt_subscription(
+            authenticated,
+            ctx,
+            parsed_body,
+            capability
+        ));
+        // The body is already in memory, so one poll completes the preparation.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        !matches!(
+            std::future::Future::poll(prepared, &mut context),
+            std::task::Poll::Ready(Err(_))
+        )
+    }
+
     fn emit_routing_failure_event(
         &self,
         observer: Option<&LifecycleContext>,
@@ -11844,25 +11910,10 @@ impl Lifecycle {
             && let Some(capability) =
                 classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope)
         {
-            let prepared = if capability == ProviderCapability::OpenaiRealtimeCall {
-                compat_realtime::prepare_realtime_call(ctx)
-                    .await
-                    .map_err(AttemptFailure::CompatReject)?
-            } else {
-                prepare_request(
-                    authenticated,
-                    ctx,
-                    parsed_body,
-                    capability,
-                    upstream_kind,
-                    ctx.openai_oauth_compat
-                        .as_ref()
-                        .unwrap_or(&self.config.openai_oauth_compat),
-                    self.config.files_body_cap_bytes,
-                )
+            let prepared = self
+                .prepare_for_chatgpt_subscription(authenticated, ctx, parsed_body, capability)
                 .await
-                .map_err(AttemptFailure::CompatReject)?
-            };
+                .map_err(AttemptFailure::CompatReject)?;
             let realtime_conversion = capability == ProviderCapability::OpenaiRealtimeCall
                 && prepared.query.as_deref()
                     == Some(crate::openai_compat::realtime::REALTIME_CALL_QUERY);
