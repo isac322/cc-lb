@@ -10,6 +10,7 @@
 //! and tool choice enter at `messages`. Earlier prefix tiers remain stable.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -891,7 +892,9 @@ type DeferredTools<'a> = HashMap<&'a str, &'a Value>;
 /// Flattens the tools rendered at the start of the prompt and returns the rest.
 ///
 /// Anthropic leaves a deferred tool out of the prefix until a message refers to
-/// it, so its position and definition must not reach any earlier block.
+/// it, so its position and definition must not reach any earlier block. A deferred
+/// definition that no reference could claim stays in the prefix: that can predict
+/// a false miss, while dropping it would hide an edit behind a false hit.
 fn flatten_tools<'a>(
     value: Option<&'a Value>,
     blocks: &mut Vec<CacheBlockRef<'a>>,
@@ -905,11 +908,14 @@ fn flatten_tools<'a>(
         let Value::Object(map) = tool else {
             continue;
         };
-        if is_deferred_tool(map) {
-            let name = map.get("name").and_then(Value::as_str);
-            if let Some(name) = name.or_else(|| client_toolset_name(map)) {
-                deferred.insert(name, tool);
-            }
+        if is_deferred_unpinned_mcp_toolset(map) {
+            continue;
+        }
+        if map.get("defer_loading") == Some(&Value::Bool(true))
+            && let Some(name) = map.get("name").and_then(Value::as_str)
+            && let Entry::Vacant(entry) = deferred.entry(name)
+        {
+            entry.insert(tool);
             continue;
         }
         blocks.push(CacheBlockRef {
@@ -925,49 +931,32 @@ fn flatten_tools<'a>(
     deferred
 }
 
-/// Whether the whole entry stays out of the initial prompt.
+/// Whether no tool of an MCP server that the request does not list can load up front.
 ///
-/// Toolsets set `defer_loading` on their members. A toolset with any member that
-/// may load up front stays in the prefix. An MCP toolset lists its members only
-/// when it pins `tools`; otherwise unlisted members follow `default_config`.
-fn is_deferred_tool(tool: &Map<String, Value>) -> bool {
-    let flag = |config: &Value, key: &str| config.get(key).and_then(Value::as_bool);
-    let mut members = tool
-        .get("configs")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(Map::values);
-    if tool.get("type").and_then(Value::as_str) == Some("mcp_toolset") {
-        // `configs` overrides `default_config`, which overrides the API defaults.
-        let defaults = tool.get("default_config").unwrap_or(&Value::Null);
-        let enabled = flag(defaults, "enabled").unwrap_or(true);
-        let deferred = flag(defaults, "defer_loading").unwrap_or(false);
-        let stays_out = |config: &Value| {
-            !flag(config, "enabled").unwrap_or(enabled)
-                || flag(config, "defer_loading").unwrap_or(deferred)
-        };
-        match tool.get("tools").and_then(Value::as_array) {
-            Some(pinned) => pinned.iter().all(|member| {
-                let name = member.get("name").and_then(Value::as_str);
-                let config = name.and_then(|name| tool.get("configs")?.get(name));
-                stays_out(config.unwrap_or(&Value::Null))
-            }),
-            None => stays_out(&Value::Null) && members.all(stays_out),
-        }
-    } else if client_toolset_name(tool).is_some() {
-        // The API requires every enabled member to resolve to the same value.
-        members.any(|config| {
-            flag(config, "enabled") != Some(false) && flag(config, "defer_loading") == Some(true)
-        })
-    } else {
-        tool.get("defer_loading") == Some(&Value::Bool(true))
+/// A pinned `tools` list carries definitions, and Anthropic does not document how
+/// a `tool_reference` names a connector tool, so a pinned toolset is not deferred.
+fn is_deferred_unpinned_mcp_toolset(tool: &Map<String, Value>) -> bool {
+    if tool.get("type").and_then(Value::as_str) != Some("mcp_toolset")
+        || tool.get("tools").is_some_and(|tools| !tools.is_null())
+    {
+        return false;
     }
-}
-
-/// `computer` for `computer_toolset_20260801`; such entries carry no `name`.
-fn client_toolset_name(tool: &Map<String, Value>) -> Option<&str> {
-    let (name, _version) = tool.get("type")?.as_str()?.split_once("_toolset_")?;
-    Some(name)
+    // `configs` overrides `default_config`, which overrides the API defaults.
+    let flag = |config: &Value, key: &str| config.get(key).and_then(Value::as_bool);
+    let defaults = tool.get("default_config").unwrap_or(&Value::Null);
+    let enabled = flag(defaults, "enabled").unwrap_or(true);
+    let deferred = flag(defaults, "defer_loading").unwrap_or(false);
+    let stays_out = |config: &Value| {
+        !flag(config, "enabled").unwrap_or(enabled)
+            || flag(config, "defer_loading").unwrap_or(deferred)
+    };
+    stays_out(&Value::Null)
+        && tool
+            .get("configs")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Map::values)
+            .all(stays_out)
 }
 
 /// Takes the definitions of the deferred tools that `block` is the first to reference.
@@ -2464,6 +2453,69 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_no_reference_can_claim_stays_in_the_prefix() {
+        let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
+        let key = |tools: &Value| {
+            let request = json!({
+                "model": "claude-sonnet-4-5",
+                "tools": tools,
+                "messages": [{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"t","content":[
+                        {"type":"tool_reference","tool_name":"echo"}
+                    ]},
+                    {"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}
+                ]}]
+            });
+            analyze_v3_prompt_cache(&request, model).breakpoints[0]
+                .prefix_key
+                .clone()
+        };
+        let cases = [
+            (
+                "pinned MCP toolset",
+                json!([{"type":"mcp_toolset","mcp_server_name":"s",
+                    "tools":[{"name":"echo","description":"one"}],
+                    "default_config":{"defer_loading":true}}]),
+                "/0/tools/0/description",
+            ),
+            (
+                "client toolset",
+                json!([{"type":"computer_toolset_20260801","configs":{
+                    "screenshot":{"defer_loading":true},
+                    "wait":{"enabled":true,"defer_loading":true}}}]),
+                "/0/configs/wait/enabled",
+            ),
+            (
+                "first of two tools with one name",
+                json!([{"name":"echo","description":"one","defer_loading":true},
+                    {"name":"echo","description":"two","defer_loading":true}]),
+                "/0/description",
+            ),
+            (
+                "second of two tools with one name",
+                json!([{"name":"echo","description":"one","defer_loading":true},
+                    {"name":"echo","description":"two","defer_loading":true}]),
+                "/1/description",
+            ),
+            (
+                "tool without a name",
+                json!([{"description":"one","defer_loading":true}]),
+                "/0/description",
+            ),
+        ];
+        let missed = cases
+            .iter()
+            .filter(|(_, tools, edited_field)| {
+                let mut edited = tools.clone();
+                *edited.pointer_mut(edited_field).expect("edited field") = json!(false);
+                key(tools) == key(&edited)
+            })
+            .map(|(name, ..)| *name)
+            .collect::<Vec<_>>();
+        assert!(missed.is_empty(), "edits that kept the key: {missed:?}");
+    }
+
+    #[test]
     fn repeated_references_add_the_definition_once() {
         let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
         let request = |description: &str| {
@@ -2516,7 +2568,7 @@ mod tests {
     }
 
     #[test]
-    fn toolset_is_excluded_only_when_every_enabled_member_defers() {
+    fn mcp_toolset_is_excluded_only_when_unpinned_and_fully_deferred() {
         let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
         let has_toolset_block = |toolset: Value| {
             let request = json!({
@@ -2534,28 +2586,21 @@ mod tests {
                 "configs":{"echo":{"enabled":true,"defer_loading":true}}}),
             json!({"type":"mcp_toolset","default_config":{"enabled":false,"defer_loading":true},
                 "configs":{"a":{"defer_loading":false},"b":{"enabled":true}}}),
-            json!({"type":"mcp_toolset","tools":[{"name":"echo"}],
-                "configs":{"echo":{"defer_loading":true}}}),
-            json!({"type":"mcp_toolset","tools":[{"name":"echo"}],
-                "default_config":{"defer_loading":true},
-                "configs":{"unpinned":{"defer_loading":false}}}),
-            json!({"type":"computer_toolset_20260801",
-                "configs":{"screenshot":{"defer_loading":true},"wait":{"enabled":false}}}),
+            json!({"type":"mcp_toolset","tools":null,"default_config":{"defer_loading":true}}),
         ] {
             assert!(!has_toolset_block(deferred.clone()), "{deferred}");
         }
         for loaded in [
             json!({"type":"mcp_toolset"}),
             json!({"type":"mcp_toolset","configs":{"a":{"defer_loading":true}}}),
-            json!({"type":"mcp_toolset","tools":[{"name":"echo"},{"name":"add"}],
-                "configs":{"echo":{"defer_loading":true}}}),
+            json!({"type":"mcp_toolset","tools":[{"name":"echo"}],
+                "default_config":{"defer_loading":true}}),
             json!({"type":"mcp_toolset","default_config":{"enabled":false},
                 "configs":{"a":{"enabled":true,"defer_loading":true},"b":{"enabled":true}}}),
             json!({"type":"mcp_toolset","default_config":{"defer_loading":true},
                 "configs":{"a":{"defer_loading":false}}}),
-            json!({"type":"computer_toolset_20260801"}),
-            json!({"type":"browser_toolset_20260801",
-                "configs":{"javascript_exec":{"enabled":false,"defer_loading":true}}}),
+            json!({"type":"computer_toolset_20260801",
+                "configs":{"screenshot":{"defer_loading":true}}}),
         ] {
             assert!(has_toolset_block(loaded.clone()), "{loaded}");
         }
