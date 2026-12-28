@@ -7,7 +7,7 @@ import {
   providersForRequestEventKind,
 } from '../../lib/providers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
-import { explainErrorCode } from '../../lib/requestErrorCodes';
+import { explainErrorCode, isExhaustedPool } from '../../lib/requestErrorCodes';
 
 export type RequestResultKind =
   | 'ok'
@@ -241,9 +241,11 @@ export function requestResult(
       ? event.status === 401
         ? ['Key expired or revoked', 'Key not valid']
         : ['Refused by cc-lb', 'cc-lb refused']
-      : errorCode
-        ? OWN_RESULTS[errorCode]
-        : undefined;
+      : errorCode && isExhaustedPool(errorCode, event.status)
+        ? ['All subscriptions used up', 'No quota left']
+        : errorCode
+          ? OWN_RESULTS[errorCode]
+          : undefined;
   if (own) {
     const [label, short = label] = own;
     return { kind: 'error', label, short, tone: 'bad', ...codes, fix };

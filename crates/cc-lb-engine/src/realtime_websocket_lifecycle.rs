@@ -436,10 +436,33 @@ impl Lifecycle {
                     &mut candidates,
                     &sanitized_headers,
                 )?;
+            }
+            let filters = pipeline.filters_for(kind.provider());
+            let now_unix_millis = unix_now_ms(&*self.clock);
+            // The upgrade is a GET, but a session always generates.
+            if pinned_upstream_id.is_none()
+                && let Some(pool) = exhausted_pool(
+                    filters,
+                    &http::Method::POST,
+                    &ctx.canonical_model_id,
+                    &candidates,
+                    now_unix_millis,
+                )
+            {
+                return Err(WebSocketError::subscription_pool_exhausted(
+                    kind.provider(),
+                    pool,
+                    now_unix_millis / 1_000,
+                ));
+            }
+            if matches!(
+                kind,
+                RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice
+            ) {
                 crate::muse::retain_quota_available(
                     &mut candidates,
                     &ctx.canonical_model_id,
-                    unix_now_ms(&*self.clock),
+                    now_unix_millis,
                 );
             }
             let fallback = if pinned_upstream_id.is_none() {
@@ -448,8 +471,6 @@ impl Lifecycle {
                 None
             };
             let started = Instant::now();
-            let filters = pipeline.filters_for(kind.provider());
-            let now_unix_millis = unix_now_ms(&*self.clock);
             let mut filtered =
                 execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates);
             if filtered.failure.is_none()

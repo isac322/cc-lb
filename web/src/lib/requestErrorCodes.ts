@@ -179,6 +179,19 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
 
 export const REQUEST_ERROR_CODES = Object.keys(KNOWN);
 
+const EXHAUSTED_POOL: ErrorCodeCopy = {
+  summary:
+    'Every subscription that could serve this request has used up its quota.',
+  nextStep:
+    'Wait for a limit to reset, or allow another subscription or an API key on the principal’s router.',
+  target: 'principal-router',
+};
+
+/** Whether cc-lb refused because every matching subscription ran out of quota. */
+export function isExhaustedPool(code: string, status?: number | null): boolean {
+  return code === 'route_no_upstream_after_filter' && status === 429;
+}
+
 // Older events used limit_rejected for several distinct admission failures.
 const LEGACY_LIMIT_REJECTIONS: Partial<Record<number, ErrorCodeCopy>> = {
   400: {
@@ -208,11 +221,12 @@ export function explainErrorCode(
   code: string,
   status?: number | null,
 ): ErrorCodeExplanation {
-  const legacy =
-    code === 'limit_rejected' && status != null
+  const byStatus = isExhaustedPool(code, status)
+    ? EXHAUSTED_POOL
+    : code === 'limit_rejected' && status != null
       ? LEGACY_LIMIT_REJECTIONS[status]
       : undefined;
-  const known = legacy ?? KNOWN[code];
+  const known = byStatus ?? KNOWN[code];
   if (known) return { ...known, known: true };
   return {
     summary:

@@ -14,6 +14,16 @@ Temporary window exhaustion returns `429` with `x-should-retry: true`, `Retry-Af
 
 A reduced cold allowance below a positive configured cap remains temporary and retryable if the request fits the configured cap. A configured Requests cap of zero cannot admit a request requiring one. These rules require no database migration.
 
+When every subscription that could serve a request has used up its quota and no API key can take over, cc-lb answers `429` instead of sending the request. The log records it as `route_no_upstream_after_filter`. The error is the one the provider's own clients stop on:
+
+- OpenAI: `usage_limit_reached` with `resets_at` (Unix seconds) and `resets_in_seconds`. On a Responses WebSocket the same error arrives as an `error` event with `status: 429`.
+- Gemini: `RESOURCE_EXHAUSTED` with a `QUOTA_EXHAUSTED` `ErrorInfo` and a `RetryInfo` delay in `details`.
+- Anthropic, xAI, and Muse: `rate_limit_error`.
+
+`Retry-After`, `error.retry_after_seconds`, and `(reset after 16h 48m)` in the message give the earliest known time at which one of the subscriptions has quota again. They are left out when no reset time is known, or when a reset has just passed and cc-lb waits for the next usage reading. A subscription whose reset time is unknown can recover earlier. HTTP responses carry `x-should-retry: false`, unlike a temporary key limit, because SDKs wait for the whole `Retry-After` before they retry.
+
+cc-lb decides this before router plugins run, over every subscription that could serve the request, including those cooling down after an error. It applies only when the router chain contains the built-in subscription preference filter. If the only such subscription is an exhausted Anthropic, OpenAI, or Gemini one, it still receives the request, and the provider's own answer reaches the client. As soon as one subscription has quota left, even if it is cooling down or a router plugin refuses it, requests are routed as usual, and a pool that ends up empty gets `503`. Inactive subscriptions and requests that no subscription accepts do not lead to this `429` either.
+
 ## Architecture
 
 The runtime architecture relies on a lock-free `DynamicView` snapshot managed via an `ArcSwap` primitive. When configuration changes occur in the database, the server builds a new immutable `DynamicView` snapshot and swaps it atomically. This design ensures that active request-handling threads never block on configuration updates.

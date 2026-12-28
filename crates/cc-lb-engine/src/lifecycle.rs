@@ -58,7 +58,7 @@ pub(crate) use self::limits::{INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES
 use self::routing::{
     FailoverReason, FailoverRouter, FilterPipelineFailure, FilterPipelineResult, RoutedUpstream,
     announce_attempt, default_base_url, emit_route_completed, execute_filter_pipeline,
-    filter_codex_models_catalog, route_for_record, route_info_for_routed,
+    exhausted_pool, filter_codex_models_catalog, route_for_record, route_info_for_routed,
     storage_upstream_kind_label, terminal_candidates, upstream_for_record,
     upstream_kind_for_candidate,
 };
@@ -185,7 +185,8 @@ use uuid::Uuid;
 use crate::attempt_rail::{AttemptIntent, Reserved, ResponseAccountingGuard, Scoped};
 use crate::body_io_timing::{BodyIoTiming, TimedBody, TimedResponseStream};
 use crate::builtin_filters::subscription_preference::{
-    subscription_hard_blocked, xai_subscription_depleted,
+    ExhaustedSubscriptionPool, exhausted_subscription_pool, subscription_hard_blocked,
+    xai_subscription_depleted,
 };
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::{
@@ -196,13 +197,16 @@ use crate::error_format::anthropic_error_body;
 use crate::error_format::{
     anthropic_error_response, provider_error_body, provider_error_body_with_retry_after,
     provider_error_response, provider_error_response_with_retry_after,
+    subscription_pool_exhausted_message, subscription_pool_exhausted_response,
 };
 use crate::hop_by_hop::{strip_hop_by_hop, strip_ingress_proxy_headers_with_extra};
 use crate::lifecycle::compat_request::{
-    CompatResponseKind, effective_policy, prepare_request, retain_api_key_candidates,
+    CompatResponseKind, PreparedCompatRequest, effective_policy, prepare_request,
+    retain_api_key_candidates,
 };
 use crate::limit_input_estimate::estimate_anthropic_input;
 use crate::model_resolution::{cache_threshold_tokens, canonical_model_id};
+use crate::openai_compat::CompatReject;
 #[cfg(test)]
 use crate::prompt_cache_simulator::cacheable_breakpoint_prefix_keys;
 use crate::prompt_cache_simulator::{
@@ -4031,6 +4035,32 @@ impl Lifecycle {
             .as_ref()
             .map(|(stripped, _)| Arc::clone(stripped));
         let active_body: &Value = active_body_arc.as_deref().unwrap_or(body);
+        // A shape plugin may still rewrite what a subscription refuses.
+        if precomputed_ws_result.is_none()
+            && affinity.is_none()
+            && !has_connection_owner
+            && let Some(pool) = exhausted_pool(
+                filters,
+                &ctx.method,
+                &ctx.canonical_model_id,
+                &candidates,
+                now_unix_millis,
+            )
+            && (!is_openai
+                || codex_backend
+                || candidates
+                    .iter()
+                    .any(|candidate| cached.resolved_dialect(candidate.upstream_id).is_some())
+                || self
+                    .normalize_oauth_websocket_frame(cached, ingress.frame, Cow::Borrowed(body))
+                    .is_ok())
+        {
+            return Err(WebSocketError::subscription_pool_exhausted(
+                capability.provider(),
+                pool,
+                now_unix_secs,
+            ));
+        }
         // Unchained session hints exist to keep an OAuth WS connection warm,
         // not as hard state affinity; yield onto a healthy replacement when
         // the hinted upstream is unavailable, rate-limited, or quota-exhausted.
@@ -6013,13 +6043,6 @@ impl Lifecycle {
                     request_capability,
                 ));
             }
-            if request_affinity.is_none() && ctx.method == Method::POST {
-                crate::muse::retain_quota_available(
-                    &mut candidates,
-                    &ctx.canonical_model_id,
-                    now_unix_millis,
-                );
-            }
         }
         let eligibility = model_support::Eligibility::filter(
             &view,
@@ -6791,6 +6814,52 @@ impl Lifecycle {
         {
             candidates.retain(|candidate| candidate.upstream_id == cursor.upstream_id);
         }
+        if precomputed_pipeline_result.is_none()
+            && request_affinity.is_none()
+            && let Some(pool) = exhausted_pool(
+                filters,
+                &ctx.method,
+                &ctx.canonical_model_id,
+                &candidates,
+                now_unix_millis,
+            )
+            && (ctx.codex_backend
+                || request_capability.provider() != Provider::Openai
+                || self
+                    .prepare_for_chatgpt_subscription(
+                        auth,
+                        &ctx,
+                        body_view.value(),
+                        request_capability,
+                    )
+                    .await
+                    .is_ok())
+        {
+            route_span.record("cc_lb.route.outcome", "error");
+            route_span.record("otel.status_code", "ERROR");
+            route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
+            self.emit_routing_failure_event(
+                observer.as_ref(),
+                StatusCode::TOO_MANY_REQUESTS,
+                &subscription_pool_exhausted_message(pool.reset_after_secs),
+                None,
+            );
+            return Ok(subscription_pool_exhausted_response(
+                request_capability,
+                pool,
+                now_unix_secs,
+            ));
+        }
+        if request_kind.provider() == Provider::Muse
+            && request_affinity.is_none()
+            && ctx.method == Method::POST
+        {
+            crate::muse::retain_quota_available(
+                &mut candidates,
+                &ctx.canonical_model_id,
+                now_unix_millis,
+            );
+        }
         let counts_for_health_recovery = request_capability.counts_for_health_recovery()
             && !(request_capability == ProviderCapability::OpenaiResponses
                 && body_view.value().is_some_and(is_openai_prewarm_request));
@@ -7184,6 +7253,7 @@ impl Lifecycle {
             self.emit_routing_failure_event(
                 observer.as_ref(),
                 StatusCode::SERVICE_UNAVAILABLE,
+                message,
                 Some(pipeline_result.routing_trace(terminal_decision.clone())),
             );
             let response = provider_error_response(
@@ -11582,10 +11652,36 @@ impl Lifecycle {
         response
     }
 
+    /// Applies the public API compatibility rules of ChatGPT subscriptions.
+    async fn prepare_for_chatgpt_subscription(
+        &self,
+        authenticated: &crate::Authenticated,
+        ctx: &RequestContext,
+        parsed_body: Option<&Value>,
+        capability: ProviderCapability,
+    ) -> Result<PreparedCompatRequest, CompatReject> {
+        if capability == ProviderCapability::OpenaiRealtimeCall {
+            return compat_realtime::prepare_realtime_call(ctx).await;
+        }
+        prepare_request(
+            authenticated,
+            ctx,
+            parsed_body,
+            capability,
+            StorageUpstreamKind::OpenaiOauth,
+            ctx.openai_oauth_compat
+                .as_ref()
+                .unwrap_or(&self.config.openai_oauth_compat),
+            self.config.files_body_cap_bytes,
+        )
+        .await
+    }
+
     fn emit_routing_failure_event(
         &self,
         observer: Option<&LifecycleContext>,
         status: StatusCode,
+        message: &str,
         routing_trace: Option<RoutingTrace>,
     ) {
         if let Some(o) = observer {
@@ -11600,7 +11696,7 @@ impl Lifecycle {
                 error: InternalError {
                     stage: InternalErrorStage::RouterFilter,
                     kind: InternalErrorKind::Unavailable,
-                    message: Some("no upstream candidates remain after routing filters".to_owned()),
+                    message: Some(message.to_owned()),
                 },
             });
             o.finish();
@@ -11795,25 +11891,10 @@ impl Lifecycle {
             && let Some(capability) =
                 classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope)
         {
-            let prepared = if capability == ProviderCapability::OpenaiRealtimeCall {
-                compat_realtime::prepare_realtime_call(ctx)
-                    .await
-                    .map_err(AttemptFailure::CompatReject)?
-            } else {
-                prepare_request(
-                    authenticated,
-                    ctx,
-                    parsed_body,
-                    capability,
-                    upstream_kind,
-                    ctx.openai_oauth_compat
-                        .as_ref()
-                        .unwrap_or(&self.config.openai_oauth_compat),
-                    self.config.files_body_cap_bytes,
-                )
+            let prepared = self
+                .prepare_for_chatgpt_subscription(authenticated, ctx, parsed_body, capability)
                 .await
-                .map_err(AttemptFailure::CompatReject)?
-            };
+                .map_err(AttemptFailure::CompatReject)?;
             let realtime_conversion = capability == ProviderCapability::OpenaiRealtimeCall
                 && prepared.query.as_deref()
                     == Some(crate::openai_compat::realtime::REALTIME_CALL_QUERY);

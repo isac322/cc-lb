@@ -402,10 +402,7 @@ fn evaluate(
             subscription_preference: None,
         }
     } else if let [only] = candidates
-        && only.kind != UpstreamKind::XaiOauth
-        // An exhausted Muse subscription serves no new generation before its
-        // reset. Resource reads and deletes still reach the account that owns them.
-        && (only.kind != UpstreamKind::MuseOauth || ctx.method != http::Method::POST)
+        && kept_without_quota(only, &ctx.method)
     {
         // A set already reduced to one upstream (e.g. by hard upstream affinity) has no other
         // account to prefer; dropping it would only turn a pinned request into a local failure.
@@ -423,6 +420,14 @@ fn evaluate(
             subscription_preference: None,
         }
     }
+}
+
+/// Whether the filter keeps this subscription without quota if it is the only one.
+fn kept_without_quota(only: &UpstreamCandidate, method: &http::Method) -> bool {
+    only.kind != UpstreamKind::XaiOauth
+        // An exhausted Muse subscription serves no new generation before its
+        // reset. Resource reads and deletes still reach the account that owns them.
+        && (only.kind != UpstreamKind::MuseOauth || method != http::Method::POST)
 }
 
 const BASE_WINDOWS: [&str; 2] = [WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY];
@@ -491,6 +496,81 @@ pub fn subscription_hard_blocked(
             now_unix_millis,
         )
         .is_none()
+}
+
+/// Subscriptions that all ran out of quota.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExhaustedSubscriptionPool {
+    /// Seconds until the first account is known to have quota again. `None` when
+    /// no reset is known, or when one is due and only the next quota reading is
+    /// missing.
+    pub reset_after_secs: Option<u64>,
+}
+
+/// Reports whether quota is what keeps `candidates` from serving: every one is
+/// hard-blocked, and at least one gets its quota back at a reset. A disabled
+/// subscription never does, so it does not count as exhausted. Neither does a
+/// single account that the filter keeps.
+pub fn exhausted_subscription_pool(
+    method: &http::Method,
+    canonical_model: &str,
+    candidates: &[UpstreamCandidate],
+    now_unix_millis: u64,
+) -> Option<ExhaustedSubscriptionPool> {
+    if !candidates
+        .iter()
+        .all(|candidate| subscription_hard_blocked(canonical_model, candidate, now_unix_millis))
+    {
+        return None;
+    }
+    if let [only] = candidates
+        && kept_without_quota(only, method)
+    {
+        return None;
+    }
+    let now_secs = now_unix_millis / 1_000;
+    let mut resets = candidates
+        .iter()
+        .filter_map(|candidate| quota_reset_unix_secs(canonical_model, candidate, now_secs))
+        .peekable();
+    resets.peek()?;
+    Some(ExhaustedSubscriptionPool {
+        reset_after_secs: resets
+            .flatten()
+            .min()
+            .and_then(|reset| reset.checked_sub(now_secs))
+            .filter(|secs| *secs > 0),
+    })
+}
+
+/// When a hard-blocked account has quota again: `Some(None)` if that is unknown,
+/// `None` if the account is disabled.
+fn quota_reset_unix_secs(
+    canonical_model: &str,
+    candidate: &UpstreamCandidate,
+    now_secs: u64,
+) -> Option<Option<u64>> {
+    let config = FilterConfig::default();
+    let mut blocking = subscription_base_windows(candidate.kind, canonical_model)
+        .iter()
+        .filter_map(|window| find_snapshot(candidate, window))
+        .filter(|snapshot| {
+            classify_base_snapshot(candidate.kind, Some(*snapshot), now_secs, &config)
+                == BaseSignal::HardNegative
+        })
+        .peekable();
+    // Without a blocking window the overage state blocks, which has no reset.
+    let mut reset = blocking.peek().and(Some(0));
+    for snapshot in blocking {
+        if snapshot.disabled_reason.is_some() {
+            return None;
+        }
+        // The account serves again only after its last blocking window resets.
+        reset = reset
+            .zip(snapshot.resets_at_unix_secs)
+            .map(|(latest, reset)| latest.max(reset));
+    }
+    Some(reset)
 }
 
 /// A full xAI meter lowers routing priority but the provider decides whether

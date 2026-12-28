@@ -123,6 +123,23 @@ pub(crate) fn resolved_candidate_urgency(
     })
 }
 
+/// The pool, when subscription quota is routed on and no account in it has any
+/// left. Decided on every account that could serve the request, before cooldowns
+/// and filters narrow them.
+pub(super) fn exhausted_pool(
+    filters: &[Arc<dyn FilterPlugin>],
+    method: &Method,
+    canonical_model: &str,
+    candidates: &[UpstreamCandidate],
+    now_unix_millis: u64,
+) -> Option<ExhaustedSubscriptionPool> {
+    filters
+        .iter()
+        .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+        .then(|| exhausted_subscription_pool(method, canonical_model, candidates, now_unix_millis))
+        .flatten()
+}
+
 pub(super) fn execute_filter_pipeline(
     filters: &[Arc<dyn FilterPlugin>],
     now_unix_millis: u64,

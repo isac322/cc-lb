@@ -83,6 +83,22 @@ pub fn wide_corpus() -> Vec<CorpusCase> {
             }),
         ),
         case(
+            "deferred-tool-reference",
+            json!({
+                "model": "claude-sonnet-4-5-20250929",
+                "tools": [
+                    {"name": "lookup", "input_schema": {"type": "object"}, "defer_loading": true},
+                    {"name": "search", "input_schema": {"type": "object"}, "defer_loading": false}
+                ],
+                "messages": [{"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [{"type": "tool_reference", "tool_name": "lookup"}],
+                    "cache_control": {"type": "ephemeral"}
+                }]}]
+            }),
+        ),
+        case(
             "empty-text-and-prefix-only-blocks",
             json!({
                 "model": "claude-sonnet-4-5-20250929",

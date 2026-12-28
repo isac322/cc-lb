@@ -249,7 +249,7 @@ impl MemoryAffinityStore {
     pub(crate) fn fail_bind(&self, message: &str) {
         *self.bind_failure.lock().expect("bind failure lock") = Some(message.to_owned());
     }
-    fn insert(&self, key: UpstreamAffinityKey, upstream_id: Uuid) {
+    pub(crate) fn insert(&self, key: UpstreamAffinityKey, upstream_id: Uuid) {
         self.insert_binding(UpstreamAffinityBinding {
             key,
             upstream_id,
@@ -480,7 +480,7 @@ impl UpstreamAffinityStore for MemoryAffinityStore {
     }
 }
 
-fn affinity_key(ciphertext: &str) -> UpstreamAffinityKey {
+pub(crate) fn affinity_key(ciphertext: &str) -> UpstreamAffinityKey {
     UpstreamAffinityKey {
         principal_id: "principal-test".to_owned(),
         provider: "anthropic".to_owned(),
@@ -911,7 +911,7 @@ async fn handle_authenticated(
     lifecycle.handle(request, &auth).await
 }
 
-fn opaque_request(ciphertexts: &[&str], stream: bool) -> Bytes {
+pub(crate) fn opaque_request(ciphertexts: &[&str], stream: bool) -> Bytes {
     Bytes::from(
         json!({
             "model": "claude-test",
@@ -7710,7 +7710,7 @@ fn sub_pref_view_with_terminal(
     ))
 }
 
-fn grok_key(value: &str) -> UpstreamAffinityKey {
+pub(crate) fn grok_key(value: &str) -> UpstreamAffinityKey {
     UpstreamAffinityKey {
         provider: "xai".to_owned(),
         ..ws1296_openai_key(value)
