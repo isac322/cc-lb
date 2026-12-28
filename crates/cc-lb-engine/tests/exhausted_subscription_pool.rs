@@ -7,9 +7,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use cc_lb_clock::TestClock;
-use cc_lb_control::api_keys::principal_view::{DialectCache, PrincipalView, RouterPipelineCache};
+use cc_lb_control::api_keys::principal_view::{
+    DialectCache, PrincipalView, RouterPipelineCache, ShapePluginCache,
+};
 use cc_lb_control::{
     DynamicViewBuilder, DynamicViewHolder, RequestEventBus as _, SubscriptionQuotaCacheLike,
+    parse_codex_models_snapshot,
 };
 use cc_lb_domain::{
     Principal, Provider, SubscriptionQuotaCandidateSnapshot, TerminalStrategy, UpstreamCandidate,
@@ -30,7 +33,9 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::common::{TestAuthn, TestLifecycleBus, TestState, collect_body, managed_api_key};
+use crate::common::{
+    PassthroughDialect, TestAuthn, TestLifecycleBus, TestState, collect_body, managed_api_key,
+};
 
 const NOW: u64 = 1_800_000_000;
 const HOUR: u64 = 3_600;
@@ -119,6 +124,16 @@ fn id(number: usize) -> Uuid {
 }
 
 fn fixture(kind: UpstreamKind, provider: Provider, window: &'static str, count: usize) -> Fixture {
+    fixture_with_dialect(kind, provider, window, count, DialectCache::Inherit)
+}
+
+fn fixture_with_dialect(
+    kind: UpstreamKind,
+    provider: Provider,
+    window: &'static str,
+    count: usize,
+    dialect: DialectCache,
+) -> Fixture {
     let clock = Arc::new(TestClock::new_at_secs(NOW));
     let plugin = Arc::new(Refuse::default());
     let principal_view = Arc::new(PrincipalView::for_tests(
@@ -138,7 +153,7 @@ fn fixture(kind: UpstreamKind, provider: Provider, window: &'static str, count: 
                     instantiation_error: None,
                     provider_filters: None,
                 })),
-                DialectCache::Inherit,
+                dialect,
             ),
         )]),
     ));
@@ -236,9 +251,13 @@ impl Fixture {
 
     /// Rate-limits an account for 30 seconds in every session.
     async fn cool_down(&self, number: usize) {
+        self.cool_down_for(number, 30).await;
+    }
+
+    async fn cool_down_for(&self, number: usize, secs: u64) {
         self.gateway()
             .await
-            .record_session_rate_limited_with_retry_after(id(number), Some(30));
+            .record_session_rate_limited_with_retry_after(id(number), Some(secs));
     }
 
     async fn open_realtime(&self, kind: RealtimeWebSocketKind) -> WebSocketError {
@@ -279,22 +298,35 @@ impl Fixture {
     }
 
     async fn open_responses_turn(&self) -> WebSocketError {
-        let frame = json!({
-            "type": "response.create", "model": "gpt-5-codex", "store": false,
-            "input": [{"role": "user", "content": "hi"}],
-        });
-        self.open_turn(frame).await
+        self.open_turn(responses_turn()).await
     }
 
     async fn open_turn(&self, frame: Value) -> WebSocketError {
         let mut gateway = self.gateway().await;
-        let auth = gateway.authenticate().await.expect("turn authenticates");
-        let error = gateway
-            .client_message(auth, Bytes::from(frame.to_string()))
-            .await
-            .expect_err("no subscription can serve the turn");
+        let error = Self::refused_turn(&mut gateway, frame).await;
         gateway.close();
         error
+    }
+
+    /// The account that the first turn of a new session is sent to.
+    async fn dispatched_turn(&self) -> Uuid {
+        let mut gateway = self.gateway().await;
+        let auth = gateway.authenticate().await.expect("turn authenticates");
+        let turn = gateway
+            .client_message(auth, Bytes::from(responses_turn().to_string()))
+            .await
+            .expect("an account can serve the turn")
+            .expect("turn dispatches");
+        gateway.close();
+        turn.candidates[0].upstream_id
+    }
+
+    async fn refused_turn(gateway: &mut ResponsesWebSocketGateway, frame: Value) -> WebSocketError {
+        let auth = gateway.authenticate().await.expect("turn authenticates");
+        gateway
+            .client_message(auth, Bytes::from(frame.to_string()))
+            .await
+            .expect_err("no subscription can serve the turn")
     }
 
     /// Status and error code of the one request that ended since `events` began.
@@ -328,6 +360,35 @@ fn client_headers() -> HeaderMap {
     headers.insert("x-client-id", HeaderValue::from_static("tbh:test"));
     headers
 }
+
+fn responses_turn() -> Value {
+    json!({
+        "type": "response.create", "model": "gpt-5-codex", "store": false,
+        "input": [{"role": "user", "content": "hi"}],
+    })
+}
+
+/// Subscriptions that the router keeps when only one is left, with a route each.
+const KEPT_ALONE: [(UpstreamKind, Provider, &str, &str); 3] = [
+    (
+        UpstreamKind::OpenaiOauth,
+        Provider::Openai,
+        "7d",
+        "/v1/responses",
+    ),
+    (
+        UpstreamKind::AnthropicOauth,
+        Provider::Anthropic,
+        "7d",
+        "/v1/messages",
+    ),
+    (
+        UpstreamKind::GeminiOauth,
+        Provider::Gemini,
+        "gemini_7d",
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+    ),
+];
 
 fn frame(error: &WebSocketError) -> Value {
     serde_json::from_slice(&error.to_bytes()).expect("error frame is JSON")
@@ -475,6 +536,205 @@ async fn websocket_counts_an_exhausted_account_that_is_also_cooling_down() {
     assert_eq!(frame["status"], 429);
     assert_eq!(frame["error"]["resets_in_seconds"], 3600);
     assert_eq!(frame["headers"]["retry-after"], "3600");
+}
+
+#[tokio::test]
+async fn exhausted_pool_is_not_sent_upstream_while_accounts_cool_down() {
+    for (kind, provider, window, path) in KEPT_ALONE {
+        for cooling in 0..=3 {
+            let fixture = fixture(kind, provider, window, 3);
+            for number in 0..3 {
+                fixture.exhaust(number, Some(NOW + (number as u64 + 1) * HOUR));
+            }
+            for number in 0..cooling {
+                fixture.cool_down(number).await;
+            }
+
+            let (status, headers, body) = fixture.post(path).await;
+
+            let case = format!("{kind:?}, {cooling} of 3 cooling: {body}");
+            assert!(fixture.dispatched().is_empty(), "{case}");
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{case}");
+            assert_eq!(headers["retry-after"], "3600", "{case}");
+            if provider == Provider::Openai {
+                let frame = frame(&fixture.open_responses_turn().await);
+                assert_eq!(frame["status"], 429, "{case}");
+                assert_eq!(frame["error"]["resets_in_seconds"], 3600, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_exhausted_account_is_still_sent_upstream() {
+    for (kind, provider, window, path) in KEPT_ALONE {
+        for cooling in [false, true] {
+            let fixture = fixture(kind, provider, window, 1);
+            fixture.exhaust(0, Some(NOW + HOUR));
+            if cooling {
+                fixture.cool_down(0).await;
+            }
+            assert_eq!(
+                fixture.post(path).await.2["error"]["message"],
+                "from the provider"
+            );
+            assert_eq!(fixture.dispatched(), ["sub-0.test"], "{kind:?}, {cooling}");
+            if provider == Provider::Openai {
+                assert_eq!(fixture.dispatched_turn().await, id(0), "{cooling}");
+            }
+        }
+
+        // A plugin that refuses the others leaves a pool of one as well.
+        for cooling in 0..=3 {
+            let fixture = fixture(kind, provider, window, 3);
+            for number in 0..3 {
+                fixture.exhaust(number, Some(NOW + HOUR));
+            }
+            fixture.plugin.0.lock().extend([id(1), id(2)]);
+            for number in 0..cooling {
+                fixture.cool_down(number).await;
+            }
+            fixture.post(path).await;
+            assert_eq!(fixture.dispatched(), ["sub-0.test"], "{kind:?}, {cooling}");
+            if provider == Provider::Openai {
+                assert_eq!(fixture.dispatched_turn().await, id(0), "{cooling}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cooling_account_with_quota_is_tried_before_exhausted_ones() {
+    for (kind, provider, window, path) in KEPT_ALONE {
+        for (count, cooling) in [(2, 1), (3, 1), (3, 2), (3, 3)] {
+            let fixture = fixture(kind, provider, window, count);
+            for number in 1..count {
+                fixture.exhaust(number, Some(NOW + HOUR));
+            }
+            // Exhausted accounts end their cooldown first, so they rank first.
+            for number in (0..cooling).rev() {
+                fixture.cool_down_for(number, 40 - number as u64).await;
+            }
+            fixture.post(path).await;
+            assert_eq!(
+                fixture.dispatched(),
+                ["sub-0.test"],
+                "{kind:?}, {cooling} of {count} cooling"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cooling_pool_with_a_plugin_refusal_is_neither_exhausted_nor_sent_upstream() {
+    for (kind, provider, window, path) in KEPT_ALONE {
+        for cooling in 0..=3 {
+            let fixture = fixture(kind, provider, window, 3);
+            fixture.exhaust(0, Some(NOW + HOUR));
+            fixture.exhaust(1, Some(NOW + HOUR));
+            fixture.plugin.0.lock().push(id(2));
+            for number in 0..cooling {
+                fixture.cool_down(number).await;
+            }
+            let (status, _, body) = fixture.post(path).await;
+            let case = format!("{kind:?}, {cooling} of 3 cooling: {body}");
+            assert!(fixture.dispatched().is_empty(), "{case}");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            if provider == Provider::Openai {
+                assert_eq!(fixture.open_responses_turn().await.status, 503, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn account_left_out_for_its_model_catalog_counts_as_exhausted_too() {
+    let fixture = codex(3);
+    let view = fixture.lifecycle.dynamic_view().load();
+    for (number, model) in [(0, "gpt-5-codex"), (1, "gpt-5-codex"), (2, "other")] {
+        view.codex_model_catalog_cache.write().upsert_snapshot(
+            parse_codex_models_snapshot(
+                id(number),
+                None,
+                format!("https://sub-{number}.test/"),
+                NOW,
+                &json!({"models": [{"slug": model}]}),
+            )
+            .expect("catalog parses"),
+        );
+    }
+    fixture.exhaust(1, Some(NOW + HOUR));
+    fixture.exhaust(2, Some(NOW + HOUR));
+    fixture.plugin.0.lock().push(id(0));
+
+    let (status, _, body) = fixture.post("/v1/responses").await;
+
+    assert!(fixture.dispatched().is_empty(), "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(fixture.open_responses_turn().await.status, 503);
+}
+
+#[tokio::test]
+async fn open_websocket_session_reports_an_exhausted_pool() {
+    let fixture = codex(2);
+    let mut gateway = fixture.gateway().await;
+    let auth = gateway.authenticate().await.expect("turn authenticates");
+    let turn = gateway
+        .client_message(auth, Bytes::from(responses_turn().to_string()))
+        .await
+        .expect("accounts have quota")
+        .expect("turn dispatches");
+    let owner = turn.candidates[0].clone();
+    gateway.assign_connection(turn.turn_id, 1, owner.upstream_id, &owner.upstream_name);
+    gateway
+        .validate_send(turn.turn_id)
+        .await
+        .expect("account is eligible");
+    assert!(gateway.sent(turn.turn_id).is_empty());
+    for kind in ["response.created", "response.completed"] {
+        let event = json!({"type": kind, "response": {
+            "id": "resp_1", "object": "response", "model": "gpt-5-codex",
+            "status": if kind == "response.created" { "in_progress" } else { "completed" },
+            "store": false, "output": [], "usage": null,
+        }});
+        gateway
+            .provider_message(1, &Bytes::from(event.to_string()))
+            .await
+            .expect("provider event is accepted");
+    }
+    assert_eq!(gateway.session_upstream(), Some(owner.upstream_id));
+
+    // The account of the open connection resets last.
+    let owner = usize::from(owner.upstream_id == id(1));
+    fixture.exhaust(owner, Some(NOW + 50 * HOUR));
+    fixture.exhaust(1 - owner, Some(NOW + HOUR));
+
+    let error = Fixture::refused_turn(&mut gateway, responses_turn()).await;
+    assert_eq!(error.status, 429);
+    assert_eq!(frame(&error)["error"]["resets_in_seconds"], 3600);
+    gateway.close();
+}
+
+#[tokio::test]
+async fn plugin_that_can_reshape_a_websocket_turn_keeps_the_usage_limit() {
+    let dialect = DialectCache::Explicit(ShapePluginCache {
+        dialect: Arc::new(PassthroughDialect {
+            base_url: Url::parse("https://sub-0.test/").unwrap(),
+        }),
+    });
+    let fixture = fixture_with_dialect(
+        UpstreamKind::OpenaiOauth,
+        Provider::Openai,
+        "7d",
+        2,
+        dialect,
+    );
+    fixture.exhaust(0, Some(NOW + HOUR));
+    fixture.exhaust(1, Some(NOW + HOUR));
+    let mut turn = responses_turn();
+    turn["service_tier"] = json!("scale");
+
+    assert_eq!(fixture.open_turn(turn).await.status, 429);
 }
 
 #[tokio::test]

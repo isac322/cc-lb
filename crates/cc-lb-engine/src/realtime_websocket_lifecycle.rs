@@ -453,9 +453,8 @@ impl Lifecycle {
             let now_unix_millis = unix_now_ms(&*self.clock);
             let mut filtered =
                 execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates);
-            if filtered.failure.is_none()
-                && filtered.candidates.is_empty()
-                && let Some(pool) = fallback
+            if let Some(pool) = fallback
+                && filtered.needs_wider_pool(filters, &ctx, now_unix_millis)
             {
                 filtered =
                     execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, pool);
@@ -494,13 +493,9 @@ impl Lifecycle {
             let first_id = terminal.upstream_id.ok_or_else(|| {
                 if pinned_upstream_id.is_some() {
                     owner_unavailable()
-                } else if let Some(pool) = exhausted_muse_pool.or_else(|| {
-                    exhausted_subscription_pool(
-                        &ctx.canonical_model_id,
-                        filtered.out_of_quota.as_deref()?,
-                        now_unix_millis,
-                    )
-                }) {
+                } else if let Some(pool) =
+                    exhausted_muse_pool.or_else(|| filtered.exhausted_pool(&ctx, now_unix_millis))
+                {
                     WebSocketError::subscription_pool_exhausted(
                         kind.provider(),
                         pool,

@@ -91,20 +91,51 @@ pub(super) struct FilterPipelineResult {
     pub(super) stages: Vec<StageDecision>,
     pub(super) internal_errors: Vec<InternalError>,
     pub(super) failure: Option<FilterPipelineFailure>,
-    /// All candidates of the run, when the subscription filter alone left none.
-    pub(super) out_of_quota: Option<Vec<UpstreamCandidate>>,
+    /// Accounts the subscription filter dropped when it left none.
+    pub(super) out_of_quota: Vec<UpstreamCandidate>,
+    /// Whether another filter refused a candidate.
+    pub(super) refused: bool,
 }
 
 impl FilterPipelineResult {
-    /// Adds an earlier run for the same request. Lack of quota explains the
-    /// outcome only when it explains both.
-    pub(super) fn join_out_of_quota(&mut self, earlier: Option<Vec<UpstreamCandidate>>) {
-        self.out_of_quota = earlier
-            .zip(self.out_of_quota.take())
-            .map(|(mut pool, candidates)| {
-                pool.extend(candidates);
-                pool
-            });
+    /// Whether the subscription filter kept an account without quota because it
+    /// saw no other. This is right only while no other account could serve.
+    pub(super) fn keeps_exhausted_account(
+        &self,
+        filters: &[Arc<dyn FilterPlugin>],
+        ctx: &RequestContext,
+        now_unix_millis: u64,
+    ) -> bool {
+        matches!(
+            self.candidates.as_slice(),
+            [only] if subscription_hard_blocked(&ctx.canonical_model_id, only, now_unix_millis)
+        ) && filters
+            .iter()
+            .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+    }
+
+    /// Whether candidates left out of this run should be considered too.
+    pub(super) fn needs_wider_pool(
+        &self,
+        filters: &[Arc<dyn FilterPlugin>],
+        ctx: &RequestContext,
+        now_unix_millis: u64,
+    ) -> bool {
+        self.failure.is_none()
+            && (self.candidates.is_empty()
+                || self.keeps_exhausted_account(filters, ctx, now_unix_millis))
+    }
+
+    /// The pool, when lack of quota alone explains that no candidate is left.
+    pub(super) fn exhausted_pool(
+        &self,
+        ctx: &RequestContext,
+        now_unix_millis: u64,
+    ) -> Option<ExhaustedSubscriptionPool> {
+        if self.refused {
+            return None;
+        }
+        exhausted_subscription_pool(&ctx.canonical_model_id, &self.out_of_quota, now_unix_millis)
     }
 
     pub(super) fn routing_trace(&self, terminal_decision: TerminalDecision) -> RoutingTrace {
@@ -144,12 +175,12 @@ pub(super) fn execute_filter_pipeline(
     candidates: Vec<UpstreamCandidate>,
 ) -> FilterPipelineResult {
     let routing_context = ctx.routing_context(now_unix_millis);
-    let input_len = candidates.len();
     let mut current = candidates;
     let mut stages = Vec::with_capacity(filters.len());
     let mut internal_errors = Vec::new();
     let mut failure: Option<FilterPipelineFailure> = None;
-    let mut out_of_quota = None;
+    let mut out_of_quota = Vec::new();
+    let mut refused = false;
 
     for filter in filters {
         let stage_name = filter.plugin_name().to_owned();
@@ -198,12 +229,10 @@ pub(super) fn execute_filter_pipeline(
                     duration_us: duration_to_us(stage_elapsed),
                     subscription_preference: output.subscription_preference.clone(),
                 });
-                if output.kept_upstream_ids.is_empty()
-                    && !current.is_empty()
-                    && current.len() == input_len
-                    && filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID
-                {
-                    out_of_quota = Some(std::mem::take(&mut current));
+                if filter.plugin_id() != BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+                    refused |= output.kept_upstream_ids.len() < current.len();
+                } else if output.kept_upstream_ids.is_empty() {
+                    out_of_quota = std::mem::take(&mut current);
                 }
                 current = keep_filter_candidates(&current, &output.kept_upstream_ids);
             }
@@ -266,6 +295,7 @@ pub(super) fn execute_filter_pipeline(
         internal_errors,
         failure,
         out_of_quota,
+        refused,
     }
 }
 
