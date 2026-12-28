@@ -153,6 +153,12 @@ fn fixture_with(
             clock.clone(),
         )));
     }
+    // xAI keeps account resources behind its API host only.
+    let domain = if kind == UpstreamKind::XaiOauth {
+        "api.x.ai"
+    } else {
+        "test"
+    };
     let principal_view = Arc::new(PrincipalView::for_tests(
         "principal-test",
         true,
@@ -185,7 +191,7 @@ fn fixture_with(
                     name: format!("sub-{number}"),
                     kind,
                     credential_mode: kind.default_credential_mode(),
-                    base_url: Some(Url::parse(&format!("https://sub-{number}.test/")).unwrap()),
+                    base_url: Some(Url::parse(&format!("https://sub-{number}.{domain}/")).unwrap()),
                     enabled: true,
                     revision: 1,
                     ..UpstreamRecord::default()
@@ -657,6 +663,38 @@ async fn owned_request_does_not_get_the_answer_for_the_pool() {
 
     assert_eq!(fixture.post_body("/v1/responses", body).await.0, 409);
     assert!(fixture.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn only_account_that_can_hold_xai_resources_reports_its_reset() {
+    let fixture = fixture(UpstreamKind::XaiOauth, Provider::Xai, "xai_weekly", 1);
+    fixture.exhaust(0, Some(NOW + HOUR));
+    let mut body = json!({
+        "model": "grok-4", "store": false, "input": "hi",
+        "tools": [{"type": "collections_search", "collection_ids": ["col_1"]}],
+    });
+
+    let (status, headers, _) = fixture.post_body("/v1/responses", body.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers["retry-after"], "3600");
+    assert!(fixture.dispatched().is_empty());
+
+    body["type"] = json!("response.create");
+    let mut gateway = fixture.gateway().await.with_provider(Some(Provider::Xai));
+    let error = Fixture::refused_turn(&mut gateway, body.clone()).await;
+    assert_eq!(error.status, 429);
+    assert_eq!(frame(&error)["headers"]["retry-after"], "3600");
+
+    // The refused turn leaves the session usable once the account has quota.
+    fixture.quotas.0.lock().clear();
+    let auth = gateway.authenticate().await.expect("turn authenticates");
+    let turn = gateway
+        .client_message(auth, Bytes::from(body.to_string()))
+        .await
+        .expect("the account has quota")
+        .expect("turn dispatches");
+    assert_eq!(turn.candidates[0].upstream_id, id(0));
+    gateway.close();
 }
 
 #[tokio::test]
