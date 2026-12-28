@@ -53,6 +53,70 @@ async fn ws1296_legacy_openai_reasoning_digest_keeps_its_owner() -> TestResult<(
 
 #[tokio::test]
 #[ignore = "requires CI_POSTGRES_URL; run with --ignored"]
+async fn upstream_affinity_schema_accepts_every_kind() -> TestResult<()> {
+    let Some(fixture) = Fixture::create().await? else {
+        return Ok(());
+    };
+    let storage = fixture.store();
+    storage.initialize().await?;
+    let owner = create_upstream_kind(
+        &storage,
+        "kinds-gemini",
+        UpstreamKind::GeminiApiKey,
+        Some(b"test-key".to_vec()),
+    )
+    .await?;
+    for (index, kind) in UpstreamAffinityKind::ALL.into_iter().enumerate() {
+        let key = UpstreamAffinityKey {
+            principal_id: "principal-kinds".to_owned(),
+            provider: "gemini".to_owned(),
+            kind,
+            value_sha256: [index as u8; 32],
+        };
+        let expected = binding(key, owner, 10, Some(500));
+        storage
+            .bind_upstream_affinities(std::slice::from_ref(&expected), 10, TTL_SECS)
+            .await
+            .unwrap_or_else(|error| panic!("bind {kind:?}: {error}"));
+        let stored = storage
+            .resolve_upstream_affinities(std::slice::from_ref(&expected.key), 11, TTL_SECS)
+            .await?;
+        assert_eq!(stored, [expected]);
+    }
+
+    // The engine tells a Live handle whose owner changed identity from an
+    // unknown one, so the binding stays visible with its old epoch.
+    let current = storage.get_by_id(owner).await?.expect("owner");
+    storage
+        .update(
+            owner,
+            current.revision,
+            UpstreamUpdate {
+                base_url: Some(Some("https://gemini.example/v2".parse().expect("url"))),
+                ..UpstreamUpdate::default()
+            },
+        )
+        .await?;
+    let handle = UpstreamAffinityKind::ALL
+        .iter()
+        .position(|kind| *kind == UpstreamAffinityKind::GeminiLiveHandle)
+        .expect("Live handle kind");
+    let key = UpstreamAffinityKey {
+        principal_id: "principal-kinds".to_owned(),
+        provider: "gemini".to_owned(),
+        kind: UpstreamAffinityKind::GeminiLiveHandle,
+        value_sha256: [handle as u8; 32],
+    };
+    let stored = storage
+        .resolve_upstream_affinities(&[key], 12, TTL_SECS)
+        .await?;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].owner_epoch, 0);
+    fixture.drop_schema().await
+}
+
+#[tokio::test]
+#[ignore = "requires CI_POSTGRES_URL; run with --ignored"]
 async fn upstream_affinity_bind_is_idempotent_conflict_atomic_and_expiry_aware() -> TestResult<()> {
     let Some(fixture) = Fixture::create().await? else {
         return Ok(());

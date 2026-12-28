@@ -58,6 +58,8 @@ pub enum WireInference {
     OkLimited,
     Denied,
     Unverified,
+    /// The provider accepted the key but serves it only to its own client.
+    SubscriptionOnly,
 }
 
 /// One workspace from Anthropic's org Admin API.
@@ -399,6 +401,7 @@ mod tests {
             BillingStopKind::GeminiFailedPrecondition,
             BillingStopKind::XaiSpendingLimit,
             BillingStopKind::XaiZeroRpm,
+            BillingStopKind::MuseBillingError,
         ];
         let serialized = serde_json::to_value(kinds).expect("billing kinds serialize");
         assert_eq!(
@@ -419,6 +422,7 @@ mod tests {
                 "gemini_failed_precondition",
                 "xai_spending_limit",
                 "xai_zero_rpm",
+                "muse_billing_error",
             ])
         );
     }

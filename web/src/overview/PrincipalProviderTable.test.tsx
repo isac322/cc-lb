@@ -5,14 +5,15 @@ import {
   screen,
   within,
 } from '@testing-library/react';
-import type { ReactNode } from 'react';
+import { type ComponentProps, type ReactNode, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   DashboardUsageResponse,
   PricingCompleteness,
   UsageBucket,
 } from '../lib/api';
-import { PrincipalProviderTable } from './PrincipalProviderTable';
+import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../lib/providers';
+import { PrincipalProviderTable as Table } from './PrincipalProviderTable';
 import {
   type MergedPrincipalUsage,
   mergePrincipalProviderUsage,
@@ -22,9 +23,27 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children, to }: { children: ReactNode; to: string }) => (
     <a href={to}>{children}</a>
   ),
-  useNavigate: () => vi.fn(),
+  useRouter: () => ({
+    navigate: vi.fn(),
+    buildLocation: ({ to }: { to: string }) => ({ publicHref: to }),
+    history: { createHref: (href: string) => href },
+  }),
 }));
 afterEach(cleanup);
+
+/** The table with the order that its section keeps in the address. */
+function PrincipalProviderTable(
+  props: Omit<ComponentProps<typeof Table>, 'ascending' | 'onSort'>,
+) {
+  const [ascending, setAscending] = useState(false);
+  return (
+    <Table
+      {...props}
+      ascending={ascending}
+      onSort={() => setAscending(!ascending)}
+    />
+  );
+}
 
 function row(
   name: string,
@@ -58,6 +77,7 @@ function row(
         requests: pricing.request_count,
         tokens: 100,
         promptTokens: 100,
+        costComponents: null,
       },
     },
   };
@@ -68,7 +88,6 @@ function show(rows: MergedPrincipalUsage[]) {
       rows={rows}
       providers={['anthropic']}
       loading={false}
-      error={false}
     />,
   );
 }
@@ -77,12 +96,12 @@ describe('PrincipalProviderTable pricing truth', () => {
   it('qualifies shares only when the cost denominator is incomplete', () => {
     const view = show([row('Priced', 'priced', 2_500_000)]);
     expect(
-      screen.getByRole('columnheader', { name: 'Provider share' }),
+      screen.getByRole('columnheader', { name: 'Share of cost' }),
     ).toBeDefined();
     view.unmount();
     show([row('Priced', 'priced', 2_500_000), row('Legacy', 'unknown')]);
     expect(
-      screen.getByRole('columnheader', { name: 'Known-cost share' }),
+      screen.getByRole('columnheader', { name: 'Share of known cost' }),
     ).toBeDefined();
   });
 
@@ -96,7 +115,6 @@ describe('PrincipalProviderTable pricing truth', () => {
           ]}
           providers={['anthropic', 'openai']}
           loading={false}
-          error={false}
         />,
       );
       const principal = screen.getByTestId('multi-provider-principal-row');
@@ -199,4 +217,86 @@ describe('PrincipalProviderTable pricing truth', () => {
       '$0.00',
     );
   });
+});
+
+describe('PrincipalProviderTable with every provider', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    { width: 744, count: 4, columns: true },
+    { width: 744, count: 5, columns: false },
+    { width: 1160, count: 5, columns: true },
+  ])(
+    'keeps the figures of $count providers in $width px',
+    ({ width, count, columns }) => {
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, width, 0),
+      );
+      const providers = PROVIDER_FAMILIES.slice(0, count);
+      const last = providers[count - 1]!;
+      const base = row('Ada', 'priced', 2_500_000);
+      render(
+        <PrincipalProviderTable
+          rows={[{ ...base, providers: { [last]: base.providers.anthropic } }]}
+          providers={providers}
+          loading={false}
+        />,
+      );
+      const label = PROVIDER_LABELS[last];
+      expect(
+        screen.queryAllByRole('columnheader', { name: label }),
+      ).toHaveLength(columns ? 1 : 0);
+      // Without a column the row and the total name the provider themselves.
+      expect(screen.getAllByText(label)).toHaveLength(columns ? 1 : 2);
+    },
+  );
+
+  it('stacks cost and share under the name where no column fits', () => {
+    // 326 px at 200% text.
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 326, 0),
+    );
+    document.documentElement.style.fontSize = '32px';
+    try {
+      show([row('Ada', 'priced', 2_500_000), row('Bob', 'priced', 7_500_000)]);
+      expect(screen.queryByRole('table')).toBeNull();
+      const names = () =>
+        screen
+          .getAllByTestId('multi-provider-principal-row')
+          .map((item) => within(item).getByRole('link').textContent);
+      expect(names()).toEqual(['Bob', 'Ada']);
+      expect(
+        screen.getAllByTestId('multi-provider-principal-row')[0]?.textContent,
+      ).toContain('$7.50');
+      fireEvent.click(screen.getByRole('button', { name: 'Total cost' }));
+      expect(names()).toEqual(['Ada', 'Bob']);
+    } finally {
+      document.documentElement.style.fontSize = '';
+    }
+  });
+
+  it.each([1200, 326])(
+    'blames the filter, without a total, at %d px',
+    (width) => {
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, width, 0),
+      );
+      const clear = vi.fn();
+      render(
+        <PrincipalProviderTable
+          rows={[row('Ada', 'priced', 2_500_000)]}
+          providers={['anthropic']}
+          loading={false}
+          filter="zzzz"
+          onClearFilter={clear}
+        />,
+      );
+      expect(
+        screen.getByRole('heading', { name: /^No principals match .zzzz.$/ }),
+      ).toBeDefined();
+      expect(screen.queryByText('Total')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+      expect(clear).toHaveBeenCalledOnce();
+    },
+  );
 });

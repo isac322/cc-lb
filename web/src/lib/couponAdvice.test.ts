@@ -354,7 +354,7 @@ describe('coupon advice scenario matrix', () => {
       fable({ weeklyUsed: 100, fableUsed: 0 }),
     );
     expect(zeroOnFull?.kind).toBe('scope');
-    expect(zeroOnFull?.message).toContain('Weekly (Fable) is at 0%');
+    expect(zeroOnFull?.message).toContain('none of');
 
     expect(
       deriveCouponAdvice(
@@ -371,18 +371,18 @@ describe('coupon advice scenario matrix', () => {
       deriveCouponAdvice(
         fable({ weeklyUsed: 100, fableUsed: 41, weeklyState: 'stale' }),
       )?.message,
-    ).toContain('stale');
+    ).toContain('old');
     expect(
       deriveCouponAdvice(
         fable({ weeklyUsed: 100, fableUsed: 41, fableState: 'stale' }),
       )?.message,
-    ).toContain('stale');
+    ).toContain('old');
     // Fresh 0% Weekly (Fable) must not emit nothing_to_restore when Weekly is stale or unobserved.
     const staleWeeklyZeroBucket = deriveCouponAdvice(
       fable({ weeklyUsed: 100, fableUsed: 0, weeklyState: 'stale' }),
     );
     expect(staleWeeklyZeroBucket?.kind).toBe('unknown');
-    expect(staleWeeklyZeroBucket?.message).toContain('stale');
+    expect(staleWeeklyZeroBucket?.message).toContain('old');
     const unobservedWeeklyZeroBucket = deriveCouponAdvice(
       fable({ weeklyUsed: 74, fableUsed: 0, weeklyState: 'unobserved' }),
     );
@@ -392,11 +392,11 @@ describe('coupon advice scenario matrix', () => {
 
   it('distinguishes stale usage from missing expiry in neutral guidance', () => {
     expect(deriveCouponAdvice(scenario({ state: 'stale' }))?.message).toContain(
-      'stale',
+      'old',
     );
     expect(
       deriveCouponAdvice(scenario({ expiresIn: null }))?.message,
-    ).toContain('expiry');
+    ).toContain('Expiry');
   });
 
   it('warns at 24h even without observed usage or reset coverage', () => {
@@ -405,7 +405,7 @@ describe('coupon advice scenario matrix', () => {
     input.effects.rows = [];
     expect(deriveCouponAdvice(input)).toEqual({
       kind: 'expiry',
-      message: 'This coupon expires within 24 hours.',
+      message: 'This limit reset expires within 24 hours.',
     });
     input.grant.ends_at = new Date(NOW + (DAY + 1) * 1000).toISOString();
     expect(deriveCouponAdvice(input)?.kind).toBe('unknown');

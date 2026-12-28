@@ -12,6 +12,7 @@ pub mod app;
 pub mod build_meta;
 pub(crate) mod cache_keepalive_enqueuer;
 pub(crate) mod cache_keepalive_payload;
+pub(crate) mod cache_keepalive_writer;
 pub mod chaos;
 pub mod cli;
 pub mod dynamic_view_builder;

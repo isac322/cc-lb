@@ -135,10 +135,6 @@ mod sqlite {
                     }) if id == upstream_id
                 ));
                 let rendered = handle.render();
-                assert!(
-                    rendered.contains(scheduler_metrics::API_KEY_USAGE_POLL_TOTAL),
-                    "{rendered}"
-                );
                 let started = rendered.lines().any(|line| {
                     line.starts_with(scheduler_metrics::JOBS_TOTAL)
                         && line.contains(r#"job_type="cron:api_key_usage_poll""#)

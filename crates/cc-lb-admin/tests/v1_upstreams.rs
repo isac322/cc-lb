@@ -1082,6 +1082,7 @@ async fn oauth_patch_combines_spec_fields_without_replacing_the_token() {
             oauth_profile: Default::default(),
             scopes: Vec::new(),
             never_refresh: false,
+            muse: None,
         },
         id.as_bytes(),
     )

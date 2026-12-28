@@ -130,6 +130,7 @@ async fn successful_keepalive_publishes_observation_before_reschedule_cap() {
             oauth_profile: Default::default(),
             scopes: vec!["messages".to_owned()],
             never_refresh: true,
+            muse: None,
         };
         let encrypted = cc_lb_aead::EncryptedOAuthTokens::encrypt(
             &AeadService::from_master_key([0; 32]),

@@ -545,16 +545,19 @@ pub const DEFAULT_PGBOUNCER_STATEMENT_CACHE_CAPACITY: usize = 100;
 #[serde(default, deny_unknown_fields)]
 pub struct PostgresPoolConfig {
     #[serde(default = "default_max_connections")]
+    #[schemars(range(min = 1))]
     pub max_connections: u32,
     #[serde(default = "default_min_connections")]
     pub min_connections: u32,
     #[serde(default = "default_acquire_timeout_secs")]
+    #[schemars(range(min = 1))]
     pub acquire_timeout_secs: u64,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     #[serde(default = "default_max_lifetime_secs")]
     pub max_lifetime_secs: u64,
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(range(max = 2_147_483))]
     pub statement_timeout_secs: u64,
     #[serde(default = "default_test_before_acquire")]
     pub test_before_acquire: bool,
@@ -617,6 +620,8 @@ pub struct WarmupConfig {
     pub gemini_antigravity_model: String,
     /// Model for the Antigravity-only third-party lane.
     pub gemini_third_party_model: String,
+    /// Model for Muse Code subscriptions that opt in to warm-up.
+    pub muse_model: String,
 }
 
 impl Default for WarmupConfig {
@@ -626,6 +631,7 @@ impl Default for WarmupConfig {
             gemini_model: "gemini-2.5-flash-lite".to_owned(),
             gemini_antigravity_model: "gemini-3.8-flash-tiered".to_owned(),
             gemini_third_party_model: "claude-sonnet-5-5-low".to_owned(),
+            muse_model: "muse-spark-1.3".to_owned(),
         }
     }
 }
@@ -657,6 +663,12 @@ pub struct SchedulerConfig {
     #[serde(default = "default_scheduler_keepalive_dispatch_timeout_secs")]
     #[schemars(range(min = 1, max = 59))]
     pub keepalive_dispatch_timeout_secs: u64,
+    /// Longest time a replica keeps a keep-alive request snapshot in memory
+    /// before storing it. A new request in the session discards the snapshot
+    /// unwritten. A crash loses held snapshots, and their sessions stop renewing
+    /// until the next request. `0` stores every snapshot immediately.
+    #[serde(default = "default_scheduler_keepalive_snapshot_hold_secs")]
+    pub keepalive_snapshot_hold_secs: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -669,6 +681,7 @@ impl Default for SchedulerConfig {
             singleton_concurrency: 2,
             keepalive_concurrency: 4,
             keepalive_dispatch_timeout_secs: 30,
+            keepalive_snapshot_hold_secs: 120,
         }
     }
 }
@@ -681,6 +694,7 @@ pub struct SchedulerPoolConfig {
     #[serde(default = "default_scheduler_pool_min_connections")]
     pub min_connections: u32,
     #[serde(default = "default_acquire_timeout_secs")]
+    #[schemars(range(min = 1))]
     pub acquire_timeout_secs: u64,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
@@ -1542,6 +1556,10 @@ fn default_scheduler_keepalive_concurrency() -> usize {
 
 fn default_scheduler_keepalive_dispatch_timeout_secs() -> u64 {
     SchedulerConfig::default().keepalive_dispatch_timeout_secs
+}
+
+fn default_scheduler_keepalive_snapshot_hold_secs() -> u64 {
+    SchedulerConfig::default().keepalive_snapshot_hold_secs
 }
 
 fn default_tracing_level() -> String {

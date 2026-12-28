@@ -36,7 +36,7 @@ Or via environment variable: `CC_LB_PROXY_KEYS__DISABLED=true`. When set back to
 
 ## Subscription OAuth providers
 
-The optional `[oauth.anthropic]`, `[oauth.openai]`, and `[oauth.gemini]` sections override provider endpoints and installed-app client settings for authenticated subscription login. Defaults target the real provider endpoints; use local mock URLs only for tests or isolated development.
+The optional `[oauth.anthropic]`, `[oauth.openai]`, and `[oauth.gemini]` sections override provider endpoints and installed-app client settings for authenticated subscription login. Defaults target the real provider endpoints; use local mock URLs only for tests or isolated development. Muse Code sign-in uses fixed Meta endpoints and has no `[oauth.muse]` section.
 
 ```toml
 [oauth.openai]
@@ -90,11 +90,14 @@ openai_model = "gpt-6.1-sol"
 gemini_model = "gemini-2.5-flash-lite"
 gemini_antigravity_model = "gemini-3.8-flash-tiered"
 gemini_third_party_model = "claude-sonnet-5-5-low"
+muse_model = "muse-spark-1.3"
 ```
 
 `openai_model` defaults to `gpt-6.1-sol`. `gemini_model` defaults to `gemini-2.5-flash-lite` and is used only for the primary lane of Gemini CLI credentials. `gemini_antigravity_model` defaults to `gemini-3.8-flash-tiered` and is used for the primary lane of Antigravity credentials. Each primary-lane model must belong to its profile's Gemini models quota group; a model outside that group, such as `gemini-2.5-flash-lite` on Antigravity, returns 200 but does not start the five-hour or weekly window. Antigravity model IDs carry a variant suffix such as `-tiered` or `-high`. Google retires IDs without notice, and a retired ID fails every warm-up with 404 `not_found`.
 
 `gemini_third_party_model` defaults to `claude-sonnet-5-5-low`. Gemini upstreams on the Antigravity profile use it to warm the Claude and GPT quota group (`third_party_5h`, `third_party_7d`). The model must belong to that group, which Google lists in the quota response (currently Claude Opus 5.5 and Claude Sonnet 5.5); an older model such as `claude-sonnet-4-6` returns 200 but does not start either window. The value must start with `claude-` or `gpt-oss-`; any other value fails at config load.
+
+`muse_model` defaults to `muse-spark-1.3`. Muse Code subscriptions use it only when you turn on their warm-up.
 
 ## Cache keepalive
 
@@ -134,7 +137,7 @@ After upgrading, a strict URL mode takes effect wherever the pool setting is omi
 
 ## Upstream affinity
 
-Learned upstream affinity bindings are retained for 7 days from their last successful binding by default. Ordinary replay reads do not refresh the timestamp, so bindings older than `ttl_days` become unavailable on lookup (and are periodically purged): most affinity-pinned operations then fail closed with `409` (`upstream_affinity_unavailable`), while reasoning-only requests may still enter `unknown_openai_reasoning = "hybrid"` recovery and unrecorded `GET/DELETE /v1/responses/{id}` lookups may fall back to the single-account rule when unambiguous. Anthropic code-execution containers, stored OpenAI and xAI response IDs, and OpenAI conversations stay bound for at least 30 days, the providers' documented retention, even when `ttl_days` is shorter. Gemini `cachedContent` bindings follow the provider `expireTime`.
+Learned upstream affinity bindings are retained for 7 days from their last successful binding by default. Ordinary replay reads do not refresh the timestamp, so bindings older than `ttl_days` become unavailable on lookup (and are periodically purged): most affinity-pinned operations then fail closed with `409` (`upstream_affinity_unavailable`), while reasoning-only requests may still enter `unknown_openai_reasoning = "hybrid"` recovery and unrecorded `GET/DELETE /v1/responses/{id}` lookups may fall back to the single-account rule when unambiguous. Anthropic code-execution containers, stored OpenAI and xAI response IDs, and OpenAI conversations stay bound for at least 30 days, the providers' documented retention, even when `ttl_days` is shorter. Gemini `cachedContent` bindings follow the provider `expireTime`, and Gemini Live resumption handles stay bound for 25 hours. Muse response IDs also last at least 30 days, videos last 30 days after completion, containers last 12 hours, and files follow `expires_after`. Muse files without an expiry and 3D jobs have bindings that do not expire.
 
 When an OpenAI Responses request contains unowned `reasoning.encrypted_content` items (with `previous_response_id` and `conversation` absent or empty and no `compaction`/`compaction_summary` items), `unknown_openai_reasoning` selects `"hybrid"` (default) or `"fail_closed"`. Under `"hybrid"`, multiple eligible OpenAI upstreams strip unknown `reasoning` items upfront, while a single eligible upstream (or a resolved owner carrying unmatched pending `reasoning` items) tries verbatim first and retries once on the same upstream with only unowned `reasoning` items stripped when `400 invalid_encrypted_content` occurs before any response frame is emitted. `"fail_closed"` rejects unknown `reasoning.encrypted_content` with `409 upstream_affinity_unavailable`.
 
@@ -177,6 +180,9 @@ sampling = "drop"
 logprobs = "drop"
 truncation_auto = "emulate"
 prompt_cache_in_memory = "drop"
+prompt_cache_breakpoint = "drop"
+prompt_cache_options = "drop"
+system_message_type = "drop"
 service_tier = "coerce"
 web_search_preview = "coerce"
 metadata = "drop_echo"
@@ -189,6 +195,8 @@ chat_stop = "emulate"
 chat_seed_penalties = "drop"
 transcription = "disabled"
 ```
+
+For `prompt_cache_breakpoint`, `prompt_cache_options` and `system_message_type`, choose `drop` to omit the field, `reject` to return a local 400, or `passthrough` to send it to Codex for validation. These settings apply independently. The cache settings cover only plain breakpoints under automatic caching and empty or implicit-only options. Explicit mode, custom lifetimes and unknown options keep their original meaning.
 
 The alternatives are `coerce`/`reject` for `store_true`, `service_tier`, and `web_search_preview`; `drop`/`reject` for `sampling`, `logprobs`, `prompt_cache_in_memory`, `max_tool_calls`, `background`, and `chat_seed_penalties`; `emulate`/`drop`/`reject` for `truncation_auto` and `chat_stop`; `drop_echo`/`drop`/`reject` for `metadata`; `drop_tool`/`reject` for `hosted_tools`; `emulate`/`reject` for `compact` and `chat_n`; and `enabled`/`disabled` for `transcription`. Transcription is disabled by default because the upstream retains submitted audio for 30 days.
 

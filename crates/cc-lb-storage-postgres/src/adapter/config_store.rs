@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use cc_lb_storage_api::{ConfigDraftState, ConfigStore, HistoryEntry, StorageResult};
+use cc_lb_storage_api::{
+    ConfigDraftState, ConfigStore, ConfigVersion, HistoryEntry, StorageResult,
+};
 use serde_json::Value;
 use sqlx::Row;
 
@@ -108,14 +110,16 @@ impl ConfigStore for PostgresStorage {
         &self,
         revision: u64,
         applied_at_unix_secs: u64,
+        redacted_config: &Value,
     ) -> StorageResult<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
 
         sqlx::query(
-            "INSERT INTO config_history_v1 (revision, applied_at_unix_secs, created_at)              VALUES ($1, $2, NOW())",
+            "INSERT INTO config_history_v1 (revision, applied_at_unix_secs, config, created_at) VALUES ($1, $2, $3, NOW())",
         )
         .bind(u64_to_i64(revision, "history revision")?)
         .bind(u64_to_i64(applied_at_unix_secs, "history applied_at_unix_secs")?)
+        .bind(redacted_config)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
@@ -135,8 +139,8 @@ impl ConfigStore for PostgresStorage {
             return Ok(Vec::new());
         }
 
-        let rows = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT revision, applied_at_unix_secs FROM config_history_v1 ORDER BY revision DESC LIMIT $1",
+        let rows = sqlx::query_as::<_, (i64, i64, bool)>(
+            "SELECT revision, applied_at_unix_secs, config IS NOT NULL FROM config_history_v1 ORDER BY revision DESC LIMIT $1",
         )
         .bind(u64_to_i64(limit as u64, "history limit")?)
         .fetch_all(&self.pool)
@@ -144,15 +148,42 @@ impl ConfigStore for PostgresStorage {
         .map_err(map_sqlx_error)?;
 
         rows.into_iter()
-            .map(|(revision, applied_at_unix_secs)| {
+            .map(|(revision, applied_at_unix_secs, has_config)| {
                 Ok(HistoryEntry {
                     revision: i64_to_u64(revision, "history revision")?,
                     applied_at_unix_secs: i64_to_u64(
                         applied_at_unix_secs,
                         "history applied_at_unix_secs",
                     )?,
+                    has_config,
                 })
             })
             .collect()
+    }
+
+    async fn get_config_version(&self, revision: u64) -> StorageResult<Option<ConfigVersion>> {
+        // No stored revision is larger than a BIGINT.
+        let Ok(stored_revision) = i64::try_from(revision) else {
+            return Ok(None);
+        };
+        let row = sqlx::query_as::<_, (i64, Option<Value>)>(
+            "SELECT applied_at_unix_secs, config FROM config_history_v1 WHERE revision = $1",
+        )
+        .bind(stored_revision)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        row.map(|(applied_at_unix_secs, config)| {
+            Ok(ConfigVersion {
+                revision,
+                applied_at_unix_secs: i64_to_u64(
+                    applied_at_unix_secs,
+                    "history applied_at_unix_secs",
+                )?,
+                config,
+            })
+        })
+        .transpose()
     }
 }

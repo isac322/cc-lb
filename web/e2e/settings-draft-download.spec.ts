@@ -99,24 +99,21 @@ async function mockSettingsApi(page: Page) {
 }
 
 for (const activation of ['first mouse click', 'keyboard activation', 'SDK activation'] as const) {
-  test(`Settings downloads the validated draft on ${activation}`, async ({ page }) => {
+  test(`Settings checks and downloads the stored draft on ${activation}`, async ({ page }) => {
     await mockSettingsApi(page);
     await page.goto('/settings?field=timeouts.upstream_total_secs');
+    await page.getByRole('textbox', { name: 'Upstream total timeout' }).fill('601');
+    await page.getByRole('combobox', { name: 'Upstream total timeout, unit' }).click();
+    await page.getByRole('option', { name: 'seconds' }).click();
+    await page.getByRole('button', { name: 'More ways to save' }).click();
+    await page.getByRole('menuitem', { name: /^Save draft only/ }).click();
+    await expect(page.getByText('Draft saved')).toBeVisible();
+
+    await page.getByRole('link', { name: 'History and backup' }).click();
     const download = page.getByRole('button', { name: 'Download TOML' });
-    await page.getByRole('spinbutton', { name: 'Upstream total timeout' }).fill('601');
-    await expect(download).toBeDisabled();
-    await page.getByRole('button', { name: 'Save draft' }).click();
-    const validate = page.getByRole('button', { name: 'Validate', exact: true });
-    await expect(validate).toBeEnabled();
-    await expect(download).toBeDisabled();
+    await expect(download).toBeEnabled();
     const sdk = uiSdkFor(page);
     const downloadButton = { component: 'button', label: 'Download TOML' };
-    await expect.poll(() => sdk.read({
-      ...downloadButton,
-      state: { disabled: true },
-    })).toHaveLength(1);
-    await validate.click();
-    await expect(download).toBeEnabled();
     await expect.poll(async () =>
       (await sdk.read(downloadButton)).map(({ actions }) => actions.includes('press')),
     ).toEqual([true]);

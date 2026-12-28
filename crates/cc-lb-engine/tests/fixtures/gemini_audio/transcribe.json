@@ -1,0 +1,39 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "Hello, this is a live transcription test for the United States region.",
+            "audioTranscription": {
+              "text": "Hello, this is a live transcription test for the United States region."
+            }
+          }
+        ]
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 107,
+    "candidatesTokenCount": 14,
+    "totalTokenCount": 121,
+    "trafficType": "ON_DEMAND",
+    "promptTokensDetails": [
+      {
+        "modality": "AUDIO",
+        "tokenCount": 107
+      }
+    ],
+    "candidatesTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 14
+      }
+    ]
+  },
+  "modelVersion": "gemini-3.5-transcribe",
+  "createTime": "2026-12-23T14:55:43.175787Z",
+  "responseId": "7-Ara6vdCuOaotQPp8rm0Qc"
+}

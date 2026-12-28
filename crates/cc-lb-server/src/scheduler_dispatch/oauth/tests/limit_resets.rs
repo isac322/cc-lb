@@ -223,6 +223,7 @@ fn selected(fixture: &DispatchFixture, upstream: &UpstreamRecord) -> Uuid {
         .snapshot_for_upstream(upstream.id, 1_700_000_000_000, 1_800);
     let context = RoutingContext {
         request_id: "after-coupon".to_owned(),
+        now_unix_millis: 1_700_000_000_000,
         thread_id: None,
         requested_service_tier: None,
         downstream_headers: Default::default(),

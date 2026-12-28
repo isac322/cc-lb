@@ -32,7 +32,7 @@ pub enum RequestEventKind {
     Embeddings,
     /// OpenAI moderation requests.
     Moderations,
-    /// Stateless audio generation and transcription operations.
+    /// Audio generation and transcription, and Muse voice WebSockets.
     Audio,
     /// Stateless image generation, editing, and variation operations.
     Images,
@@ -53,6 +53,27 @@ pub enum RequestEventKind {
 }
 
 impl RequestEventKind {
+    pub const ALL: [Self; 18] = [
+        Self::Messages,
+        Self::CountTokens,
+        Self::OpenaiResponses,
+        Self::GeminiGenerateContent,
+        Self::GeminiCountTokens,
+        Self::ChatCompletions,
+        Self::Completions,
+        Self::Embeddings,
+        Self::Moderations,
+        Self::Audio,
+        Self::Images,
+        Self::CodexAuxiliary,
+        Self::GeminiPredict,
+        Self::Models,
+        Self::Files,
+        Self::Other,
+        Self::Renewal,
+        Self::Unclassified,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Messages => "messages",
@@ -79,7 +100,7 @@ impl RequestEventKind {
     /// Classify endpoint families without model ids or other high-cardinality
     /// values. Provider prefixes are normalized to the engine's canonical path.
     pub fn from_path(path: &str) -> Self {
-        let path = ["/anthropic", "/openai", "/gemini", "/xai"]
+        let path = ["/anthropic", "/openai", "/gemini", "/xai", "/muse"]
             .iter()
             .find_map(|prefix| {
                 path.strip_prefix(prefix)
@@ -94,7 +115,9 @@ impl RequestEventKind {
             }
             p if p.starts_with("/v1/live/") => Self::OpenaiResponses,
             "/v1/realtime/calls" => Self::Other,
-            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" => {
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            | "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+            | "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent" => {
                 Self::GeminiGenerateContent
             }
             "/v1/chat/completions" | "/v1beta/openai/chat/completions" => Self::ChatCompletions,
@@ -104,7 +127,10 @@ impl RequestEventKind {
             "/v1/audio/speech"
             | "/v1/audio/transcriptions"
             | "/v1/audio/translations"
-            | "/v1/tts" => Self::Audio,
+            | "/v1/tts"
+            | "/v1/asr/transcribe"
+            | "/v1/asr/realtime"
+            | "/v1/voice/realtime" => Self::Audio,
             "/v1/images/generations"
             | "/v1/images/edits"
             | "/v1/images/variations"
@@ -128,6 +154,7 @@ impl RequestEventKind {
                 .strip_prefix("/v1/models/")
                 .and_then(Self::gemini_model_action)
                 .unwrap_or(Self::Models),
+            "/muse-code/models" => Self::Models,
             p if p == "/v1/models"
                 || p == "/v1/image-generation-models"
                 || p.starts_with("/v1/image-generation-models/") =>
@@ -249,6 +276,14 @@ mod tests {
             ("/openai/v1/live/rtc_123", RequestEventKind::OpenaiResponses),
             (
                 "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
+                "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
+                "/gemini/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
                 RequestEventKind::GeminiGenerateContent,
             ),
             (
@@ -381,6 +416,8 @@ mod tests {
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent/",
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent/extra",
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContents",
+            "/ws/google.cloud.aiplatform.v1alpha.LlmBidiService/BidiGenerateContent",
+            "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent/",
             "/openai/v1/realtime?model=gpt-realtime",
             "/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?alt=json",
             "/v1/realtime/calls",
@@ -528,5 +565,48 @@ mod tests {
             RequestEventKind::from_path("/xai/v1/videos/vid_123"),
             RequestEventKind::Other
         );
+    }
+
+    #[test]
+    fn muse_paths_map_to_existing_event_kinds() {
+        for (path, expected) in [
+            ("/muse/v1/messages", RequestEventKind::Messages),
+            (
+                "/muse/v1/messages/count_tokens",
+                RequestEventKind::CountTokens,
+            ),
+            ("/muse/v1/responses", RequestEventKind::OpenaiResponses),
+            (
+                "/muse/v1/responses/input_tokens",
+                RequestEventKind::CountTokens,
+            ),
+            ("/muse/v1/responses/resp_1", RequestEventKind::Other),
+            ("/muse/v1/responses/resp_1/cancel", RequestEventKind::Other),
+            (
+                "/muse/v1/chat/completions",
+                RequestEventKind::ChatCompletions,
+            ),
+            ("/muse/v1/images/generations", RequestEventKind::Images),
+            ("/muse/v1/images/edits", RequestEventKind::Images),
+            ("/muse/v1/files", RequestEventKind::Files),
+            ("/muse/v1/files/file-1/content", RequestEventKind::Files),
+            ("/muse/v1/models", RequestEventKind::Models),
+            ("/muse/v1/asr/transcribe", RequestEventKind::Audio),
+            ("/muse/v1/asr/realtime", RequestEventKind::Audio),
+            ("/muse/v1/voice/realtime", RequestEventKind::Audio),
+            ("/v1/voice/realtime", RequestEventKind::Audio),
+            ("/muse/v1/videos", RequestEventKind::Other),
+            ("/muse/v1/videos/video_1", RequestEventKind::Other),
+            ("/muse/v1/containers/cntr_1", RequestEventKind::Other),
+            ("/muse/v1/3d/generation", RequestEventKind::Other),
+            ("/muse/v1/status", RequestEventKind::Other),
+            ("/muse-code/models", RequestEventKind::Models),
+            ("/muse/muse-code/models", RequestEventKind::Models),
+            ("/muse-code/search", RequestEventKind::Other),
+            ("/muse/muse-code/browser_open", RequestEventKind::Other),
+            ("/muse-codex/models", RequestEventKind::Other),
+        ] {
+            assert_eq!(RequestEventKind::from_path(path), expected, "{path}");
+        }
     }
 }

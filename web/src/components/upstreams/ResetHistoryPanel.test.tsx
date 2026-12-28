@@ -22,6 +22,7 @@ import {
   pendingQuery,
   successQuery,
 } from '../../lib/test-utils/hook-results';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import { makeOauthUpstream } from '../../lib/test-utils/warmup-fixtures';
 import { type CouponNudgeState, useCouponNudge } from './CouponNudge';
 import { LimitResetAction } from './LimitResetAction';
@@ -38,6 +39,10 @@ vi.mock('../../lib/limitResets', async () => {
     loadPendingLimitResetOp: vi.fn(() => null),
   };
 });
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
+
 vi.mock('./CouponNudge', async () => {
   const actual =
     await vi.importActual<Record<string, unknown>>('./CouponNudge');
@@ -101,16 +106,14 @@ describe('recorded reset activity', () => {
       has_more: false,
       limit: 100,
     });
-    render(<ResetHistoryPanel upstreamId="upstream-a" open />);
-    expect(screen.getByText(/Outcome unknown/)).toBeDefined();
-    expect(screen.queryByText('Coupon used')).toBeNull();
+    render(
+      <ResetHistoryPanel provider="anthropic" upstreamId="upstream-a" open />,
+    );
+    expect(screen.getByText('Not confirmed')).toBeDefined();
+    expect(screen.queryByText('Reset')).toBeNull();
     expect(
-      screen.queryByRole('button', { name: /Use coupon|Retry request/ }),
+      screen.queryByRole('button', { name: /limit reset|Retry/ }),
     ).toBeNull();
-    expect(screen.getByText('Attempts')).toBeDefined();
-    expect(
-      screen.getByRole('button', { name: 'Reset history scope' }),
-    ).toBeDefined();
     expect(screen.getByText('2026-11-12T12:00:00.000Z')).toBeDefined();
   });
 
@@ -120,9 +123,11 @@ describe('recorded reset activity', () => {
       has_more: false,
       limit: 100,
     });
-    render(<ResetHistoryPanel upstreamId="upstream-a" open />);
-    expect(screen.getByText('Coupon used')).toBeDefined();
-    expect(screen.queryByText(/Outcome unknown/)).toBeNull();
+    render(
+      <ResetHistoryPanel provider="anthropic" upstreamId="upstream-a" open />,
+    );
+    expect(screen.getByText('Reset')).toBeDefined();
+    expect(screen.queryByText('Not confirmed')).toBeNull();
   });
 
   it('distinguishes already-applied and not-needed outcomes from a new consumption', () => {
@@ -134,43 +139,51 @@ describe('recorded reset activity', () => {
       has_more: false,
       limit: 100,
     });
-    render(<ResetHistoryPanel upstreamId="upstream-a" open />);
+    render(
+      <ResetHistoryPanel provider="anthropic" upstreamId="upstream-a" open />,
+    );
     const rows = screen.getAllByRole('listitem');
     expect(
-      within(rows[0]).getByText(/no additional coupon used/),
+      within(rows[0]).getByText(/no other limit reset spent/),
     ).toBeDefined();
-    expect(within(rows[1]).getByText(/no coupon used/)).toBeDefined();
-    expect(screen.queryByText('Coupon used')).toBeNull();
+    expect(within(rows[1]).getByText(/no limit reset spent/)).toBeDefined();
+    expect(screen.queryByText('Reset')).toBeNull();
   });
 
   it('shows the recorded-attempt empty state instead of inventory or granted credits', () => {
-    render(<ResetHistoryPanel upstreamId="upstream-a" open />);
-    expect(
-      screen.getByText('No reset attempts recorded in cc-lb.'),
-    ).toBeDefined();
+    render(
+      <ResetHistoryPanel provider="anthropic" upstreamId="upstream-a" open />,
+    );
+    expect(screen.getByText('No reset recorded')).toBeDefined();
     expect(screen.queryByRole('list')).toBeNull();
   });
 
   it('does not enable the history query while closed', () => {
-    render(<ResetHistoryPanel upstreamId="upstream-a" open={false} />);
+    render(
+      <ResetHistoryPanel
+        provider="anthropic"
+        upstreamId="upstream-a"
+        open={false}
+      />,
+    );
     expect(useLimitResetHistory).toHaveBeenCalledWith('upstream-a', false, 100);
   });
 
   it('reports loading and permission failure without presenting an empty ledger', () => {
     setHistory(undefined);
-    const view = render(<ResetHistoryPanel upstreamId="upstream-a" open />);
+    const view = render(
+      <ResetHistoryPanel provider="anthropic" upstreamId="upstream-a" open />,
+    );
     expect(
-      screen.getByRole('status', { name: 'Loading reset activity' }),
+      screen.getByRole('status', { name: 'Loading past limit resets' }),
     ).toBeDefined();
-    expect(
-      screen.queryByText('No reset attempts recorded in cc-lb.'),
-    ).toBeNull();
+    expect(screen.queryByText('No reset recorded')).toBeNull();
     setHistory(undefined, new ApiError(403, 'forbidden', null, 'Forbidden'));
-    view.rerender(<ResetHistoryPanel upstreamId="upstream-a" open />);
+    view.rerender(
+      <ResetHistoryPanel provider="anthropic" upstreamId="upstream-a" open />,
+    );
     expect(screen.getByText('Permission required')).toBeDefined();
-    expect(
-      screen.queryByText('No reset attempts recorded in cc-lb.'),
-    ).toBeNull();
+    expect(screen.queryByText('No reset recorded')).toBeNull();
   });
 
   it('expands the real recent-history bound up to 1000, then states the limit honestly', () => {
@@ -178,10 +191,12 @@ describe('recorded reset activity', () => {
       (_upstreamId, _enabled, limit = 100) =>
         successQuery({ items: [attempt()], has_more: true, limit }),
     );
-    render(<ResetHistoryPanel upstreamId="upstream-a" open />);
+    render(
+      <ResetHistoryPanel provider="anthropic" upstreamId="upstream-a" open />,
+    );
     for (let limit = 200; limit <= 1000; limit += 100) {
       fireEvent.click(
-        screen.getByRole('button', { name: 'Load older activity' }),
+        screen.getByRole('button', { name: 'Load older resets' }),
       );
       expect(useLimitResetHistory).toHaveBeenLastCalledWith(
         'upstream-a',
@@ -190,11 +205,9 @@ describe('recorded reset activity', () => {
       );
     }
     expect(
-      screen.queryByRole('button', { name: 'Load older activity' }),
+      screen.queryByRole('button', { name: 'Load older resets' }),
     ).toBeNull();
-    expect(
-      screen.getByText(/most recent 1,000 recorded attempts/),
-    ).toBeDefined();
+    expect(screen.getByText(/latest 1,000 attempts/)).toBeDefined();
   });
 });
 
@@ -217,16 +230,14 @@ describe('reset activity entry availability', () => {
         credentialsStored={false}
       />,
     );
-    const entry = screen.getByRole('button', { name: 'Reset quota' });
+    const entry = screen.getByRole('button', { name: 'Past limit resets' });
     expect((entry as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(entry);
     expect(
-      await screen.findByRole('dialog', { name: 'Reset activity' }),
+      await screen.findByRole('dialog', { name: 'Past limit resets' }),
     ).toBeDefined();
     expect(useLimitResetHistory).toHaveBeenLastCalledWith('oauth-1', true, 100);
-    expect(
-      screen.getByText('No reset attempts recorded in cc-lb.'),
-    ).toBeDefined();
+    expect(screen.getByText('No reset recorded')).toBeDefined();
     expect(mutate).not.toHaveBeenCalled();
   });
 
@@ -259,11 +270,15 @@ describe('reset activity entry availability', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: 'Coupons' }));
     expect(
-      await screen.findByRole('dialog', { name: 'Reset activity' }),
+      await screen.findByRole('dialog', { name: 'Past limit resets' }),
     ).toBeDefined();
-    expect(screen.queryByRole('button', { name: 'View coupons' })).toBeNull();
     expect(
-      screen.queryByRole('dialog', { name: 'Use a reset coupon?' }),
+      screen.queryByRole('button', { name: 'Use a limit reset' }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole('alertdialog', {
+        name: 'Use a limit reset on my-prod-oauth?',
+      }),
     ).toBeNull();
     expect(mutate).not.toHaveBeenCalled();
   });
@@ -416,44 +431,52 @@ describe('manual native coupon availability', () => {
       );
       if (failedRefresh && sibling !== 'positive-entry') {
         expect(
-          screen.getByRole('dialog', { name: 'Reset activity' }),
+          screen.getByRole('dialog', { name: 'Past limit resets' }),
         ).toBeDefined();
         expect(
-          screen.getByText('Coupon inventory could not be loaded.'),
+          screen.getByText('Could not check whether limit resets are left.'),
         ).toBeDefined();
-        expect(screen.queryByRole('button', { name: 'Use coupon' })).toBeNull();
         expect(
-          screen.queryByRole('button', { name: 'View coupons' }),
+          screen.queryByRole('button', { name: 'Use 1 limit reset' }),
+        ).toBeNull();
+        expect(
+          screen.queryByRole('button', { name: 'Use a limit reset' }),
         ).toBeNull();
         expect(mutate).not.toHaveBeenCalled();
         return;
       }
-      const useCoupon = screen.getByRole('button', { name: 'Use coupon' });
+      const useCoupon = screen.getByRole('button', {
+        name: 'Use 1 limit reset',
+      });
       const enabled = !failedRefresh;
       expect((useCoupon as HTMLButtonElement).disabled).toBe(!enabled);
       if (!enabled) fireEvent.click(useCoupon);
       expect(mutate).not.toHaveBeenCalled();
       if (failedRefresh) {
         expect(
-          screen.getByRole('dialog', { name: 'Use a reset coupon?' }),
+          screen.getByRole('alertdialog', {
+            name: 'Use a limit reset on my-prod-oauth?',
+          }),
         ).toBeDefined();
-        expect(screen.getByText('Could not load reset status')).toBeDefined();
+        expect(
+          screen.getByText('Could not load the limit resets'),
+        ).toBeDefined();
         expect(screen.queryByText(/21% used/)).toBeNull();
       }
       if (coverageUnreported) {
-        expect(screen.queryByText('Weekly')).toBeNull();
+        expect(screen.queryByText('Weekly limit')).toBeNull();
         expect(
           screen.queryByText(/not supported by the current plan/),
         ).toBeNull();
       }
       if (sibling === 'stale') {
         expect((useCoupon as HTMLButtonElement).disabled).toBe(false);
-        expect(screen.getByText('Unknown')).toBeDefined();
-        expect(screen.getByText('5-hour')).toBeDefined();
+        expect(screen.getByText('No reading')).toBeDefined();
+        expect(screen.getByText('5-hour limit')).toBeDefined();
       }
       if (sibling === 'missing') {
         expect((useCoupon as HTMLButtonElement).disabled).toBe(false);
-        expect(screen.queryByText('5-hour')).toBeNull();
+        expect(screen.queryByText('5-hour limit')).toBeNull();
       }
     },
   );

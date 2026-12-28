@@ -14,7 +14,6 @@ import type {
   WifSubjectSource,
   WifTargetProvider,
 } from '../../lib/api';
-import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
   Field,
@@ -23,7 +22,7 @@ import {
   ToggleSwitch,
 } from '../ui/primitives';
 import { Select, type SelectOption } from '../ui/Select';
-import { CustomEndpointDisclosure } from './connect/parts';
+import { ANCHOR_CLASS, CustomEndpointDisclosure } from './connect/parts';
 
 export type WifExchangeKind = WifExchangeConfig['kind'];
 
@@ -272,14 +271,13 @@ export function buildWifConfig(
   if (!usingLegacySubjectSource && identities.length > 0 && !chosenIdentityId) {
     return {
       ok: false,
-      error: 'Select a deployment workload identity for this upstream.',
+      error: 'Choose a workload identity for this upstream.',
     };
   }
   if (!usingLegacySubjectSource && !chosenIdentityId) {
     return {
       ok: false,
-      error:
-        'Configure a deployment workload identity under [[upstream_wif.identities]] first.',
+      error: 'Add a workload identity to the server settings first.',
     };
   }
 
@@ -294,7 +292,7 @@ export function buildWifConfig(
     return {
       ok: false,
       error:
-        'Azure IMDS requires an Entra Application ID URI (api://<APP_ID>) in Expected audience.',
+        'Enter the Entra application ID URI (api://<APP_ID>) as the expected audience.',
     };
   }
   if (
@@ -304,8 +302,7 @@ export function buildWifConfig(
   ) {
     return {
       ok: false,
-      error:
-        'Direct GCP metadata access tokens require a gcp_metadata deployment identity.',
+      error: 'The direct Google token needs a gcp_metadata identity.',
     };
   }
 
@@ -320,7 +317,7 @@ export function buildWifConfig(
         return {
           ok: false,
           error:
-            'Anthropic WIF requires federation rule ID, organization ID, and service account ID.',
+            'Enter the federation rule ID, organization ID and service account ID.',
         };
       }
       exchange = {
@@ -341,8 +338,7 @@ export function buildWifConfig(
       if (!identity_provider_id || !service_account_id) {
         return {
           ok: false,
-          error:
-            'OpenAI WIF requires identity provider ID and service account ID.',
+          error: 'Enter the identity provider ID and service account ID.',
         };
       }
       exchange = {
@@ -360,8 +356,7 @@ export function buildWifConfig(
       if (!workload_identity_provider) {
         return {
           ok: false,
-          error:
-            'Google STS requires a Workload Identity Provider resource name.',
+          error: 'Enter the workload identity provider resource name.',
         };
       }
       exchange = {
@@ -445,7 +440,7 @@ export function WifConfigForm({
   showAnthropicQuickFill = true,
   enforcePreflight = false,
   showEndpointDisclosure = true,
-  endpointHint = 'Requests go here instead of the provider default endpoint (HTTPS required unless explicitly allowlisted).',
+  endpointHint = 'HTTPS, unless allowlisted.',
 }: {
   kind: UpstreamKind;
   draft: WifFormDraft;
@@ -493,7 +488,7 @@ export function WifConfigForm({
         : {}),
     });
     setSnippetError(null);
-    setSnippetStatus(`Auto-filled ${count} field${count === 1 ? '' : 's'}`);
+    setSnippetStatus(`Filled ${count} field${count === 1 ? '' : 's'}`);
     return count;
   };
 
@@ -511,7 +506,7 @@ export function WifConfigForm({
 
   const googleExchangeOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [
-      { value: 'google_sts', label: 'Google Cloud STS (federated)' },
+      { value: 'google_sts', label: 'Google Cloud token exchange (STS)' },
     ];
     if (
       anyGoogleDirectSupported ||
@@ -587,9 +582,9 @@ export function WifConfigForm({
           }
           hint={
             isAzureImds
-              ? 'Required for Microsoft Entra ID (e.g. api://<APP_ID>); must match Entra App Registration URI and provider Allowed audience.'
+              ? 'Must match the Entra app and the provider’s allowed audience.'
               : draft.exchangeKind === 'google_sts'
-                ? `Leave blank to match Workload Identity Provider (${autoAudience}). Set only if GCP provider configures Allowed audiences.`
+                ? 'Leave blank unless the provider sets allowed audiences.'
                 : `Leave blank to use ${autoAudience}.`
           }
         >
@@ -617,42 +612,43 @@ export function WifConfigForm({
                   set('audienceOverride', selectedIdentity.fixed_audience ?? '')
                 }
               >
-                Use fixed aud
+                Use the fixed audience
               </Button>
             }
           >
-            <span className="font-mono">{selectedIdentity.id}</span> emits
-            tokens with fixed <span className="font-mono">aud</span>{' '}
+            Tokens from <span className="font-mono">{selectedIdentity.id}</span>{' '}
+            always carry the audience{' '}
             <span className="font-mono">{selectedIdentity.fixed_audience}</span>
-            , which differs from{' '}
-            <span className="font-mono">{effectiveAudience}</span>. Configure
-            the provider or set override to match.
+            , but this upstream expects{' '}
+            <span className="font-mono">{effectiveAudience}</span>. Use the
+            fixed one, or change the provider to match.
           </Notice>
         ) : null}
       </div>
     ) : null;
 
+  const AdvancedChevron = advancedOpen ? ChevronDown : ChevronRight;
+
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-4">
       {runtime && !runtime.enabled ? (
-        <Notice tone="warning">
-          Server <span className="font-mono">[upstream_wif]</span> is disabled
-          in deployment config. Enable workload identities in Helm /{' '}
-          <span className="font-mono">cc-lb.toml</span>
+        <Notice
+          tone="warning"
+          title="Workload identity is turned off on this server"
+        >
+          Turn on <span className="font-mono">[upstream_wif]</span> in{' '}
+          <span className="font-mono">cc-lb.toml</span> or the Helm values
           {enforcePreflight
             ? ' before verifying this upstream.'
-            : ' or open Advanced options → Skip live token preflight to save a draft.'}
+            : ', or turn on “Save without checking” under Advanced options.'}
         </Notice>
       ) : null}
 
       {draft.legacySubjectSource && !draft.identityId.trim() ? (
         <Notice tone="info">
-          This upstream currently uses a legacy inline{' '}
-          <span className="font-mono">subject_source</span> (
+          This upstream still uses an identity written into its own settings (
           <span className="font-mono">{draft.legacySubjectSource.kind}</span>).
-          Saving keeps that source unless you bind a deployment workload
-          identity from{' '}
-          <span className="font-mono">[[upstream_wif.identities]]</span>.
+          Saving keeps it unless you choose an identity of the server.
         </Notice>
       ) : null}
 
@@ -660,27 +656,23 @@ export function WifConfigForm({
       !draft.legacySubjectSource &&
       compatibleIdentities.length === 0 ? (
         <Notice tone="warning">
-          No configured deployment workload identity matches this provider or
-          exchange mode. Review{' '}
+          No identity on this server fits this provider or exchange.{' '}
           <Link
             to="/settings"
             search={{ category: undefined, field: undefined, q: undefined }}
             hash="workload-identities"
-            className="text-accent-text underline underline-offset-2"
+            className={ANCHOR_CLASS}
           >
-            Settings → Workload identities
+            Open workload identities
           </Link>
-          .
         </Notice>
       ) : null}
 
       {configuredIdentityMissing && compatibleIdentities.length > 0 ? (
         <Notice tone="warning">
-          Configured workload identity{' '}
-          <span className="font-mono">{draft.identityId}</span> is unavailable
-          or incompatible with{' '}
-          <span className="font-mono">{draft.exchangeKind}</span>. Choose an
-          available identity before saving.
+          Identity <span className="font-mono">{draft.identityId}</span> is
+          missing from the server or does not work with this exchange. Choose
+          another one before saving.
         </Notice>
       ) : null}
 
@@ -689,37 +681,23 @@ export function WifConfigForm({
       !configuredIdentityMissing &&
       compatibleIdentities.length === 1 &&
       selectedIdentity ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-subtle bg-bg-sub px-3 py-2">
-          <div className="flex min-w-0 items-center gap-1.5 text-caption text-text-muted">
-            <span>Workload identity</span>
-            <HelpIcon
-              label="Server workload identity"
-              text="Workload identities are declared at deployment time in cc-lb.toml / Helm ([[upstream_wif.identities]]) and shown under Settings. Short-lived Stage 1 tokens are minted on demand for each upstream's required audience."
-            />
-          </div>
-          <div className="flex min-w-0 items-center gap-2 text-body-sm">
-            <span className="font-mono font-medium text-text">
-              {selectedIdentity.id}
-            </span>
-            <span className="text-text-muted">
-              {selectedIdentity.label} ({selectedIdentity.target_summary})
-            </span>
-          </div>
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-body">
+          <span className="text-text-muted">Workload identity</span>
+          <span className="font-mono text-[0.8125rem] text-text">
+            {selectedIdentity.id}
+          </span>
+          <span className="text-text-faint">
+            {selectedIdentity.label} ({selectedIdentity.target_summary})
+          </span>
         </div>
       ) : !hideIdentitySelector && compatibleIdentities.length > 0 ? (
         <Field
           label="Workload identity"
-          labelHelp={
-            <HelpIcon
-              label="Deployment workload identities"
-              text="Choose which server workload identity declared at deployment time signs or mints assertions for this upstream."
-            />
-          }
           hint={
             selectedIdentity
               ? `${IDENTITY_KIND_SHORT[selectedIdentity.kind]} · ${selectedIdentity.target_summary}${
                   selectedIdentity.fixed_audience
-                    ? ` · fixed aud ${selectedIdentity.fixed_audience}`
+                    ? ` · fixed audience ${selectedIdentity.fixed_audience}`
                     : ''
                 }${
                   selectedIdentity.restriction_reason
@@ -749,7 +727,7 @@ export function WifConfigForm({
                   ? [
                       {
                         value: '',
-                        label: `Keep legacy inline (${draft.legacySubjectSource.kind})`,
+                        label: `Keep this upstream’s own (${draft.legacySubjectSource.kind})`,
                       },
                       ...identityOptions,
                     ]
@@ -794,13 +772,13 @@ export function WifConfigForm({
       {draft.exchangeKind === 'anthropic_rfc7523' ? (
         <div className="flex flex-col gap-3">
           {showAnthropicQuickFill ? (
-            <div className="well flex flex-col gap-1.5 p-2.5">
+            <div className="flex flex-col gap-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
                   htmlFor="anthropic-wif-quick-paste"
-                  className="text-caption font-medium text-text"
+                  className="text-label text-text-muted"
                 >
-                  Quick fill from Claude Console Step 4 curl snippet
+                  Fill the fields from Claude Console, step 4 (Test)
                 </label>
                 {snippetStatus ? (
                   <span
@@ -816,9 +794,9 @@ export function WifConfigForm({
                 aria-label="Paste Claude Console Step 4 snippet"
                 data-agent-secret
                 rows={2}
-                className={`${INPUT_CLASS} h-auto py-1.5 font-mono text-data`}
+                className={`${INPUT_CLASS} h-auto py-1.5 font-mono text-[0.8125rem]`}
                 value={snippetDraft}
-                placeholder="Paste the curl command or JSON from Claude Console Step 4 (Test)…"
+                placeholder="Paste its curl command or JSON"
                 spellCheck={false}
                 disabled={busy}
                 onChange={(e) => {
@@ -935,7 +913,7 @@ export function WifConfigForm({
           </Field>
           <Field
             label="Organization ID (optional)"
-            hint="Non-secret org-... ID for matching your per-org OpenAI admin key."
+            hint="Needed for reported usage."
           >
             <Input
               aria-label="OpenAI Organization ID"
@@ -947,10 +925,7 @@ export function WifConfigForm({
               onChange={(e) => set('openaiOrgId', e.target.value)}
             />
           </Field>
-          <Field
-            label="Project ID (optional)"
-            hint="Scopes OpenAI usage and cost reporting to one project."
-          >
+          <Field label="Project ID (optional)">
             <Input
               aria-label="OpenAI Project ID"
               className={INPUT_CLASS}
@@ -967,11 +942,11 @@ export function WifConfigForm({
           <div className="sm:col-span-2">
             <Field
               label="Workload Identity Provider"
-              hint="//iam.googleapis.com/projects/... (https:// converts automatically)"
+              hint="Full resource name or https:// address."
             >
               <Input
                 aria-label="Workload Identity Provider"
-                className={`${INPUT_CLASS} font-mono text-data`}
+                className={`${INPUT_CLASS} font-mono text-[0.8125rem]`}
                 value={draft.googleWorkloadIdentityProvider}
                 placeholder="//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/prov"
                 spellCheck={false}
@@ -997,10 +972,14 @@ export function WifConfigForm({
             />
           </Field>
           <Field
-            label="Quota project ID (optional)"
+            label={
+              kind === 'gemini_api_key'
+                ? 'Quota project ID'
+                : 'Quota project ID (optional)'
+            }
             hint={
               kind === 'gemini_api_key'
-                ? 'Required for Gemini Direct OAuth requests (x-goog-user-project).'
+                ? 'Required by the Gemini API. Google charges requests to this project.'
                 : undefined
             }
           >
@@ -1019,10 +998,14 @@ export function WifConfigForm({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="sm:col-span-2">
             <Field
-              label="Quota project ID (optional)"
+              label={
+                kind === 'gemini_api_key'
+                  ? 'Quota project ID'
+                  : 'Quota project ID (optional)'
+              }
               hint={
                 kind === 'gemini_api_key'
-                  ? 'Required for Gemini Direct OAuth requests (x-goog-user-project).'
+                  ? 'Required by the Gemini API. Google charges requests to this project.'
                   : undefined
               }
             >
@@ -1044,29 +1027,29 @@ export function WifConfigForm({
 
       {showPromotedAudience ? audienceField : null}
 
-      <div className="border-t border-subtle pt-2">
+      <div className="border-y border-subtle">
         <SdkButton
           type="button"
-          className="inline-flex min-h-7 max-md:min-h-10 items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+          className="flex min-h-11 w-full items-center gap-2 rounded-xs text-left text-body font-medium text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
           aria-expanded={advancedOpen}
           onClick={() => setAdvancedOpen((prev) => !prev)}
         >
-          {advancedOpen ? (
-            <ChevronDown className="size-3.5" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="size-3.5" aria-hidden="true" />
-          )}
+          <AdvancedChevron
+            aria-hidden="true"
+            strokeWidth={1.75}
+            className="size-4 shrink-0 text-text-faint"
+          />
           Advanced options
-          <span className="font-mono text-text-faint">
+          <span className="min-w-0 font-normal text-text-faint wrap-anywhere">
             {!showPromotedAudience &&
             draft.exchangeKind !== 'google_direct_metadata'
-              ? `· aud: ${optionalTrim(draft.audienceOverride) ?? 'Auto'}`
+              ? `audience ${optionalTrim(draft.audienceOverride) ?? 'automatic'}`
               : ''}
           </span>
         </SdkButton>
 
         {advancedOpen ? (
-          <div className="mt-3 flex flex-col gap-3">
+          <div className="flex flex-col gap-4 pt-1 pb-4">
             {draft.exchangeKind === 'openai_rfc8693' ? (
               <Field label="Subject token type">
                 <Select
@@ -1090,7 +1073,7 @@ export function WifConfigForm({
               <Field label="OAuth scopes">
                 <input
                   aria-label="OAuth scopes"
-                  className={`${INPUT_CLASS} font-mono text-data`}
+                  className={`${INPUT_CLASS} font-mono text-[0.8125rem]`}
                   value={
                     draft.exchangeKind === 'google_sts'
                       ? draft.googleScopes
@@ -1129,11 +1112,11 @@ export function WifConfigForm({
 
             {!enforcePreflight ? (
               <ToggleSwitch
-                label="Skip live token preflight"
+                label="Save without checking"
                 description={
                   runtime?.preflight_supported === false
-                    ? 'Split admin server cannot execute live Stage 1/2 preflight.'
-                    : 'Save configuration without running a live token exchange probe first.'
+                    ? 'This admin server cannot check the sign-in before saving.'
+                    : 'Stays unverified until you re-check it.'
                 }
                 checked={
                   runtime?.preflight_supported === false || draft.skipPreflight

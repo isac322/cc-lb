@@ -520,6 +520,7 @@ async fn codex_catalog_notify_and_reconcile_recover_without_rebuilding() {
             refresh_token_expires_at_unix_secs: None,
             scopes: vec![],
             never_refresh: true,
+            muse: None,
         },
         upstream_id.as_bytes(),
     )

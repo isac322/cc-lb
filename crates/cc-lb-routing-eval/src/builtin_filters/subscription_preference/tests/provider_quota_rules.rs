@@ -620,3 +620,98 @@ fn provider_pressure_and_weekly_pace_match_anthropic_numerically() {
         }
     }
 }
+
+const MUSE_MODEL: &str = "muse-spark-1.3";
+
+#[test]
+fn muse_prefers_the_healthy_subscription_over_the_api_key() {
+    let oauth = provider_oauth(
+        1,
+        UpstreamKind::MuseOauth,
+        healthy_windows(MUSE_BASE_WINDOWS),
+    );
+    let key = other_provider("key", 2, UpstreamKind::MuseApiKey);
+    let output = filter_for_model(&[key, oauth.clone()], MUSE_MODEL);
+    assert_eq!(output.kept_upstream_ids, vec![oauth.upstream_id]);
+    assert_eq!(
+        output
+            .subscription_preference
+            .expect("tier trace")
+            .chosen_tier,
+        cc_lb_domain::SubscriptionTier::KnownBase
+    );
+}
+
+#[test]
+fn muse_exhaustion_of_either_window_excludes_the_subscription_until_reset() {
+    let key = other_provider("key", 2, UpstreamKind::MuseApiKey);
+    for exhausted_index in [0, 1] {
+        for state in [fresh, stale] {
+            for (reset, blocked) in [(T0_SECS + 1, true), (T0_SECS, false)] {
+                let mut quotas = healthy_windows(MUSE_BASE_WINDOWS);
+                quotas[exhausted_index] = state(MUSE_BASE_WINDOWS[exhausted_index])
+                    .util(1.0)
+                    .status("rejected")
+                    .reset_at(reset)
+                    .build();
+                let oauth = provider_oauth(1, UpstreamKind::MuseOauth, quotas);
+                let output = filter_for_model(&[oauth.clone(), key.clone()], MUSE_MODEL);
+                assert_eq!(
+                    output.kept_upstream_ids,
+                    vec![if blocked {
+                        key.upstream_id
+                    } else {
+                        oauth.upstream_id
+                    }]
+                );
+                assert_eq!(
+                    subscription_hard_blocked(MUSE_MODEL, &oauth, T0_MILLIS),
+                    blocked
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn muse_exhausted_sole_candidate_serves_resource_access_but_no_generation() {
+    let quotas = MUSE_BASE_WINDOWS
+        .map(|window| {
+            fresh(window)
+                .util(1.0)
+                .status("rejected")
+                .reset_at(T0_SECS + 3_600)
+                .build()
+        })
+        .to_vec();
+    let oauth = provider_oauth(1, UpstreamKind::MuseOauth, quotas);
+    for (method, kept) in [
+        (Method::POST, Vec::new()),
+        (Method::GET, vec![oauth.upstream_id]),
+        (Method::DELETE, vec![oauth.upstream_id]),
+    ] {
+        let mut context = ctx(MUSE_MODEL);
+        context.method = method;
+        let output = filter_at_t0()
+            .filter(&context, &principal(), std::slice::from_ref(&oauth))
+            .expect("builtin filter cannot fail");
+        assert_eq!(output.kept_upstream_ids, kept);
+    }
+}
+
+#[test]
+fn muse_inactive_subscription_falls_back_to_the_api_key() {
+    let quotas = MUSE_BASE_WINDOWS
+        .map(|window| {
+            fresh(window)
+                .util(0.1)
+                .disabled("subscription_inactive")
+                .build()
+        })
+        .to_vec();
+    let oauth = provider_oauth(1, UpstreamKind::MuseOauth, quotas);
+    let key = other_provider("key", 2, UpstreamKind::MuseApiKey);
+    let output = filter_for_model(&[oauth, key.clone()], MUSE_MODEL);
+    assert_eq!(output.kept_upstream_ids, vec![key.upstream_id]);
+    assert_eq!(output.reason, API_KEY_FALLBACK_REASON);
+}

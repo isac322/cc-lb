@@ -957,6 +957,148 @@ async fn semantic_sse_eof_gemini_json_array_stream_records_usage_and_preserves_b
     Ok(())
 }
 
+#[tokio::test]
+async fn gemini_finish_reasons_record_their_own_outcome() -> TestResult {
+    for (reason, code) in [
+        ("STOP", None),
+        ("MAX_TOKENS", None),
+        ("SAFETY", Some("upstream_refusal")),
+        ("PROHIBITED_CONTENT", Some("upstream_refusal")),
+        ("MALFORMED_FUNCTION_CALL", Some("upstream_abnormal_stop")),
+    ] {
+        let event = format!(
+            r#"{{"candidates":[{{"content":{{"parts":[{{"text":"partial"}}]}},"finishReason":"{reason}"}}],"usageMetadata":{{"promptTokenCount":110,"candidatesTokenCount":4}}}}"#
+        );
+        for (method, body, sse) in [
+            ("generateContent", event.clone(), false),
+            (
+                "streamGenerateContent?alt=json",
+                format!("[{event}]"),
+                false,
+            ),
+            (
+                "streamGenerateContent?alt=sse",
+                format!("data: {event}\n\n"),
+                true,
+            ),
+        ] {
+            let body = Bytes::from(body);
+            let headers = if sse {
+                sse_headers()
+            } else {
+                json_headers(body.len(), false)
+            };
+            let observed = observe(
+                Arc::new(FixedDispatch {
+                    status: StatusCode::OK,
+                    headers,
+                    body: body.clone(),
+                }),
+                false,
+                upstream_record(
+                    StorageUpstreamKind::GeminiApiKey,
+                    "https://generativelanguage.googleapis.com/",
+                ),
+                http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1beta/models/gemini-test:{method}"))
+                    .header("x-api-key", common::managed_api_key())
+                    .body(Bytes::from_static(br#"{"contents":[]}"#))?,
+            )
+            .await?;
+            assert_eq!(observed.body, body, "{reason} {method}");
+            observed.assert_terminal(code);
+            assert_eq!(
+                observed.row.upstream_error_type.as_deref(),
+                code.map(|_| reason),
+                "{reason} {method}"
+            );
+            assert_eq!(
+                (observed.row.input_tokens, observed.row.output_tokens),
+                (Some(110), Some(4)),
+                "{reason} {method}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A response that reaches the client's own output cap still used tokens.
+#[tokio::test]
+async fn gemini_response_at_its_output_cap_settles_limits() -> TestResult {
+    use cc_lb_storage_api::principal::{Limit, LimitKind};
+
+    let test_bus = TestLifecycleBus::new();
+    let reconcile = {
+        let events = test_bus.bus.attach_lifecycle_limit_reconcile(64);
+        move |engine| {
+            cc_lb_event_pipeline::spawn_lifecycle_limit_reconcile_subscriber(events, engine)
+        }
+    };
+    let engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let reconcile = reconcile(engine.clone());
+    let body = Bytes::from_static(
+        br#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":7}}"#,
+    );
+    let lifecycle = lifecycle_with_options(
+        None,
+        None,
+        Arc::new(FixedDispatch {
+            status: StatusCode::OK,
+            headers: json_headers(body.len(), false),
+            body,
+        }),
+        LifecycleConfig::default(),
+        upstream_record(
+            StorageUpstreamKind::GeminiApiKey,
+            "https://generativelanguage.googleapis.com/",
+        ),
+        true,
+        vec![Limit {
+            kind: LimitKind::TotalTokens,
+            window_secs: 60,
+            cap_micros: 1_000_000,
+        }],
+    );
+    let lifecycle = common::with_static_limit_subject(
+        lifecycle,
+        engine.clone(),
+        "principal-test".to_owned(),
+        "key-test".to_owned(),
+        StoredApiKeyRecord {
+            key_hash_b64: "key-test".to_owned(),
+            status: KeyStatus::Active,
+            ..StoredApiKeyRecord::default()
+        },
+    )
+    .with_event_bus(test_bus.bus_arc());
+    let response = handle_authenticated(
+        &lifecycle,
+        http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini-test:generateContent")
+            .header("x-api-key", common::managed_api_key())
+            .body(Bytes::from_static(
+                br#"{"contents":[],"generationConfig":{"maxOutputTokens":7}}"#,
+            ))?,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await?;
+    reconcile.shutdown().await;
+
+    let remaining = engine
+        .headers_for("key-test", "principal-test")
+        .into_iter()
+        .find(|(name, _)| name == "anthropic-ratelimit-tokens-remaining")
+        .map(|(_, value)| value);
+    assert_eq!(remaining.as_deref(), Some("999981"));
+    Ok(())
+}
+
 const RESPONSES_CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_eof\",\"object\":\"response\",\"status\":\"in_progress\",\"usage\":null}}\n\n";
 const RESPONSES_DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":7,\"delta\":\"private-partial-output\"}\n\n";
 const RESPONSES_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"sequence_number\":8,\"output_index\":0,\"item\":{\"id\":\"msg_eof\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[]}}\n\n";

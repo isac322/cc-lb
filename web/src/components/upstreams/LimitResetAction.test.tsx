@@ -26,6 +26,7 @@ import {
   successQuery,
 } from '../../lib/test-utils/hook-results';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import { makeOauthUpstream } from '../../lib/test-utils/warmup-fixtures';
 import { type CouponNudgeState, useCouponNudge } from './CouponNudge';
 import { LimitResetAction } from './LimitResetAction';
@@ -37,6 +38,10 @@ vi.mock('../../lib/limitResets', async () => ({
   loadPendingLimitResetOp: vi.fn(),
   savePendingLimitResetOp: vi.fn(),
 }));
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
+
 vi.mock('./CouponNudge', async () => ({
   ...(await vi.importActual<Record<string, unknown>>('./CouponNudge')),
   useCouponNudge: vi.fn(),
@@ -178,6 +183,10 @@ function observe(
   };
   vi.mocked(useCouponNudge).mockReturnValue(state);
 }
+/** The history drawer or the confirmation, whichever is open. */
+const openDialog = () =>
+  screen.queryByRole('dialog') ?? screen.queryByRole('alertdialog');
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(loadPendingLimitResetOp).mockReturnValue(null);
@@ -229,11 +238,11 @@ for (const provider of ['anthropic', 'openai'] as const) {
         />,
       );
       expect(
-        await screen.findByRole('dialog', { name: 'Reset activity' }),
+        await screen.findByRole('dialog', { name: 'Past limit resets' }),
       ).toBeDefined();
       expect(
         screen.queryByRole('button', {
-          name: /View coupons|Back to coupon|Use coupon/,
+          name: /limit reset$/,
         }),
       ).toBeNull();
       expect(useLimitResetHistory).toHaveBeenCalledWith(upstream.id, true, 100);
@@ -250,12 +259,14 @@ for (const provider of ['anthropic', 'openai'] as const) {
         <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
       );
       expect(
-        await screen.findByRole('dialog', { name: 'Use a reset coupon?' }),
+        await screen.findByRole('alertdialog', {
+          name: 'Use a limit reset on my-prod-oauth?',
+        }),
       ).toBeDefined();
       expect(
         (
           screen.getByRole('button', {
-            name: 'Use coupon',
+            name: 'Use 1 limit reset',
           }) as HTMLButtonElement
         ).disabled,
       ).toBe(true);
@@ -272,36 +283,44 @@ for (const provider of ['anthropic', 'openai'] as const) {
         />,
       );
       expect(
-        screen.getByRole('dialog', { name: 'Reset activity' }),
+        screen.getByRole('dialog', { name: 'Past limit resets' }),
       ).toBeDefined();
       expect(
-        screen.getByText('Checking current coupon inventory…'),
+        screen.getByText('Checking whether limit resets are left…'),
       ).toBeDefined();
-      expect(screen.queryByRole('button', { name: 'Use coupon' })).toBeNull();
+      expect(
+        screen.queryByRole('button', { name: 'Use 1 limit reset' }),
+      ).toBeNull();
       observe(inventory(provider, []));
       view.rerender(
         <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
       );
       expect(
-        await screen.findByRole('dialog', { name: 'Reset activity' }),
+        await screen.findByRole('dialog', { name: 'Past limit resets' }),
       ).toBeDefined();
       observe(inventory(provider));
       view.rerender(
         <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
       );
       expect(
-        screen.getByRole('dialog', { name: 'Reset activity' }),
+        screen.getByRole('dialog', { name: 'Past limit resets' }),
       ).toBeDefined();
-      await user.click(screen.getByRole('button', { name: 'View coupons' }));
+      await user.click(
+        screen.getByRole('button', { name: 'Use a limit reset' }),
+      );
       expect(
-        await screen.findByRole('dialog', { name: 'Use a reset coupon?' }),
+        await screen.findByRole('alertdialog', {
+          name: 'Use a limit reset on my-prod-oauth?',
+        }),
       ).toBeDefined();
       observe(inventory(provider, []));
       view.rerender(
         <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
       );
       expect(
-        screen.getByRole('dialog', { name: 'Use a reset coupon?' }),
+        screen.getByRole('alertdialog', {
+          name: 'Use a limit reset on my-prod-oauth?',
+        }),
       ).toBeDefined();
       expect(mutate).not.toHaveBeenCalled();
     });
@@ -319,12 +338,11 @@ for (const provider of ['anthropic', 'openai'] as const) {
           />,
         );
         expect(
-          await screen.findByRole('dialog', {
-            name:
-              count != null && count > 0
-                ? 'Use a reset coupon?'
-                : 'Reset activity',
-          }),
+          count != null && count > 0
+            ? await screen.findByRole('alertdialog', {
+                name: 'Use a limit reset on my-prod-oauth?',
+              })
+            : await screen.findByRole('dialog', { name: 'Past limit resets' }),
         ).toBeDefined();
         expect(mutate).not.toHaveBeenCalled();
       },
@@ -350,18 +368,26 @@ for (const provider of ['anthropic', 'openai'] as const) {
         />,
       );
       expect(
-        await screen.findByRole('dialog', { name: 'Reset not confirmed' }),
+        await screen.findByRole('alertdialog', {
+          name: 'Was a limit reset used on my-prod-oauth?',
+        }),
       ).toBeDefined();
-      expect(screen.queryByRole('button', { name: 'Use coupon' })).toBeNull();
-      await user.click(screen.getByRole('button', { name: 'History' }));
       expect(
-        await screen.findByRole('dialog', { name: 'Reset activity' }),
-      ).toBeDefined();
+        screen.queryByRole('button', { name: 'Use 1 limit reset' }),
+      ).toBeNull();
       await user.click(
-        screen.getByRole('button', { name: 'Review pending reset' }),
+        screen.getByRole('button', { name: 'Past limit resets' }),
       );
       expect(
-        await screen.findByRole('dialog', { name: 'Reset not confirmed' }),
+        await screen.findByRole('dialog', { name: 'Past limit resets' }),
+      ).toBeDefined();
+      await user.click(
+        screen.getByRole('button', { name: 'Review the unconfirmed reset' }),
+      );
+      expect(
+        await screen.findByRole('alertdialog', {
+          name: 'Was a limit reset used on my-prod-oauth?',
+        }),
       ).toBeDefined();
       expect(mutate).not.toHaveBeenCalled();
     });
@@ -383,24 +409,22 @@ describe('approved nonblocking guidance', () => {
       />
     );
     const view = render(surface(windows));
-    const group = await screen.findByRole('group', { name: 'Coupon guidance' });
-    expect(within(group).getByRole('status').getAttribute('data-tone')).toBe(
-      'warning',
-    );
+    const group = await screen.findByRole('status');
+    expect(group.getAttribute('data-tone')).toBe('warning');
     const guidance = group.textContent;
-    const confirm = screen.getByRole('button', { name: 'Use coupon' });
+    const confirm = screen.getByRole('button', { name: 'Use 1 limit reset' });
     expect((confirm as HTMLButtonElement).disabled).toBe(false);
     await user.click(confirm);
     expect(mutate).toHaveBeenCalledTimes(1);
     observe(inventory('anthropic', []), quota(0), { inFlight: true });
     view.rerender(surface(quota(0)));
+    expect(screen.getByRole('status').textContent).toBe(guidance);
     expect(
-      screen.getByRole('group', { name: 'Coupon guidance' }).textContent,
-    ).toBe(guidance);
-    expect(
-      screen.getByRole('dialog', { name: 'Use a reset coupon?' }),
+      screen.getByRole('alertdialog', {
+        name: 'Use a limit reset on my-prod-oauth?',
+      }),
     ).toBeDefined();
-    await user.click(screen.getByRole('button', { name: 'Use coupon' }));
+    await user.click(screen.getByRole('button', { name: 'Use 1 limit reset' }));
     expect(mutate).toHaveBeenCalledTimes(1);
   });
 
@@ -430,10 +454,8 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={windows}
       />,
     );
-    const before = (
-      await screen.findByRole('group', { name: 'Coupon guidance' })
-    ).textContent;
-    const trigger = screen.getByRole('combobox', { name: 'Coupon type' });
+    const before = (await screen.findByRole('status')).textContent;
+    const trigger = screen.getByRole('combobox', { name: 'What it resets' });
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     const [couponType] = await agent.query({ kind: 'select' });
     if (!couponType) throw new Error('Expected the SDK coupon selector');
@@ -441,13 +463,14 @@ describe('approved nonblocking guidance', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
     await user.click(await screen.findByRole('option', { name: /Weekly/ }));
     expect(trigger.textContent).toContain('Weekly');
-    expect(
-      screen.getByRole('group', { name: 'Coupon guidance' }).textContent,
-    ).not.toBe(before);
+    expect(screen.getByRole('status').textContent).not.toBe(before);
     expect(screen.getByText(expiry)).toBeDefined();
     expect(
-      (screen.getByRole('button', { name: 'Use coupon' }) as HTMLButtonElement)
-        .disabled,
+      (
+        screen.getByRole('button', {
+          name: 'Use 1 limit reset',
+        }) as HTMLButtonElement
+      ).disabled,
     ).toBe(false);
   });
 
@@ -461,11 +484,16 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={quota(100, 3 * HOUR)}
       />,
     );
-    await screen.findByRole('dialog', { name: 'Use a reset coupon?' });
-    expect(screen.queryByRole('group', { name: 'Coupon guidance' })).toBeNull();
+    await screen.findByRole('alertdialog', {
+      name: 'Use a limit reset on my-prod-oauth?',
+    });
+    expect(screen.queryByRole('status')).toBeNull();
     expect(
-      (screen.getByRole('button', { name: 'Use coupon' }) as HTMLButtonElement)
-        .disabled,
+      (
+        screen.getByRole('button', {
+          name: 'Use 1 limit reset',
+        }) as HTMLButtonElement
+      ).disabled,
     ).toBe(false);
 
     const expiringGrant = grant({
@@ -480,11 +508,9 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={quota(100, 48 * HOUR)}
       />,
     );
-    const group = await screen.findByRole('group', { name: 'Coupon guidance' });
-    expect(within(group).getByRole('status').getAttribute('data-tone')).toBe(
-      'warning',
-    );
-    expect(group.textContent).toContain('Check coupon expiry');
+    const group = await screen.findByRole('status');
+    expect(group.getAttribute('data-tone')).toBe('warning');
+    expect(group.textContent).toContain('It expires soon');
   });
 
   it('shows warning expiry guidance when Fable unblocks an expiring full 7d and hides redundant banners otherwise', async () => {
@@ -518,8 +544,10 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={fullWeekly}
       />,
     );
-    await screen.findByRole('dialog', { name: 'Use a reset coupon?' });
-    expect(screen.queryByRole('group', { name: 'Coupon guidance' })).toBeNull();
+    await screen.findByRole('alertdialog', {
+      name: 'Use a limit reset on my-prod-oauth?',
+    });
+    expect(screen.queryByRole('status')).toBeNull();
 
     const expiringFable = grant({
       ...fableGrant,
@@ -534,11 +562,9 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={fullWeekly}
       />,
     );
-    const group = await screen.findByRole('group', { name: 'Coupon guidance' });
-    expect(within(group).getByRole('status').getAttribute('data-tone')).toBe(
-      'warning',
-    );
-    expect(group.textContent).toContain('Check coupon expiry');
+    const group = await screen.findByRole('status');
+    expect(group.getAttribute('data-tone')).toBe('warning');
+    expect(group.textContent).toContain('It expires soon');
     expect(group.textContent).not.toContain('Not enough information');
     expect(group.textContent).not.toContain('cannot be estimated');
 
@@ -555,7 +581,7 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={intermediate}
       />,
     );
-    expect(screen.queryByRole('group', { name: 'Coupon guidance' })).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
   });
 });
 
@@ -572,14 +598,20 @@ describe('coupon workflow focus ownership', () => {
           quotaWindows={quota()}
         />,
       );
-      const opener = screen.getByRole('button', { name: /^Reset quota/ });
+      const opener = screen.getByRole('button', {
+        name: /^(Use a limit reset|Past limit resets)/,
+      });
       await user.click(opener);
       if (positive) {
-        await screen.findByRole('dialog', { name: 'Use a reset coupon?' });
-        await user.click(screen.getByRole('button', { name: 'History' }));
+        await screen.findByRole('alertdialog', {
+          name: 'Use a limit reset on my-prod-oauth?',
+        });
+        await user.click(
+          screen.getByRole('button', { name: 'Past limit resets' }),
+        );
       }
       const history = await screen.findByRole('dialog', {
-        name: 'Reset activity',
+        name: 'Past limit resets',
       });
       await waitFor(() =>
         expect(history.contains(document.activeElement)).toBe(true),
@@ -591,7 +623,7 @@ describe('coupon workflow focus ownership', () => {
         expect(history.contains(document.activeElement)).toBe(true),
       );
       await user.keyboard('{Escape}');
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await waitFor(() => expect(openDialog()).toBeNull());
       await waitFor(() => expect(document.activeElement).toBe(opener));
       expect(mutate).not.toHaveBeenCalled();
     },
@@ -607,20 +639,22 @@ describe('coupon workflow focus ownership', () => {
         quotaWindows={quota()}
       />,
     );
-    const opener = screen.getByRole('button', { name: /^Reset quota/ });
+    const opener = screen.getByRole('button', {
+      name: /^(Use a limit reset|Past limit resets)/,
+    });
     await user.click(opener);
-    await user.click(screen.getByRole('button', { name: 'History' }));
-    await screen.findByRole('dialog', { name: 'Reset activity' });
-    await user.click(screen.getByRole('button', { name: 'View coupons' }));
-    const confirmation = await screen.findByRole('dialog', {
-      name: 'Use a reset coupon?',
+    await user.click(screen.getByRole('button', { name: 'Past limit resets' }));
+    await screen.findByRole('dialog', { name: 'Past limit resets' });
+    await user.click(screen.getByRole('button', { name: 'Use a limit reset' }));
+    const confirmation = await screen.findByRole('alertdialog', {
+      name: 'Use a limit reset on my-prod-oauth?',
     });
     await waitFor(() =>
       expect(confirmation.contains(document.activeElement)).toBe(true),
     );
     expect(document.activeElement).not.toBe(opener);
     await user.keyboard('{Escape}');
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(openDialog()).toBeNull());
     await waitFor(() => expect(document.activeElement).toBe(opener));
     expect(mutate).not.toHaveBeenCalled();
   });
@@ -661,7 +695,9 @@ describe('OpenAI coupon submission', () => {
           quotaWindows={stale}
         />,
       );
-      const confirm = await screen.findByRole('button', { name: 'Use coupon' });
+      const confirm = await screen.findByRole('button', {
+        name: 'Use 1 limit reset',
+      });
       await user.click(confirm);
       expect(mutate).toHaveBeenCalledTimes(1);
       expect(mutate).toHaveBeenCalledWith(
@@ -704,10 +740,10 @@ describe('OpenAI coupon submission', () => {
       );
       const { rerender } = render(view);
       await user.click(
-        await screen.findByRole('button', { name: 'Use coupon' }),
+        await screen.findByRole('button', { name: 'Use 1 limit reset' }),
       );
-      const dialog = screen.getByRole('dialog', {
-        name: 'Use a reset coupon?',
+      const dialog = screen.getByRole('alertdialog', {
+        name: 'Use a limit reset on my-prod-oauth?',
       });
       expect(
         within(dialog).getByText('OpenAI rejected the reset'),
@@ -722,7 +758,7 @@ describe('OpenAI coupon submission', () => {
       expect(within(dialog).getByText(text)).toBeDefined();
       expect(
         within(dialog).getByRole<HTMLButtonElement>('button', {
-          name: 'Use coupon',
+          name: 'Use 1 limit reset',
         }).disabled,
       ).toBe(true);
       expect(mutate).toHaveBeenCalledTimes(1);
@@ -733,7 +769,7 @@ describe('OpenAI coupon submission', () => {
       );
       expect(within(dialog).getByText(text)).toBeDefined();
       await user.click(
-        within(dialog).getByRole('button', { name: 'Use coupon' }),
+        within(dialog).getByRole('button', { name: 'Use 1 limit reset' }),
       );
       expect(screen.queryByText(text)).toBeNull();
       expect(mutate).toHaveBeenCalledTimes(2);
@@ -756,8 +792,12 @@ describe('OpenAI coupon submission', () => {
     render(
       <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
     );
-    await user.click(await screen.findByRole('button', { name: 'Use coupon' }));
-    const dialog = screen.getByRole('dialog', { name: 'Use a reset coupon?' });
+    await user.click(
+      await screen.findByRole('button', { name: 'Use 1 limit reset' }),
+    );
+    const dialog = screen.getByRole('alertdialog', {
+      name: 'Use a limit reset on my-prod-oauth?',
+    });
     expect(within(dialog).getByText(title)).toBeDefined();
     expect(
       within(dialog).getByText(/Provider confirmed no use\./),
@@ -783,17 +823,14 @@ describe('OpenAI coupon submission', () => {
         quotaWindows={windows}
       />,
     );
-    const dialog = await screen.findByRole('dialog', {
-      name: 'Use a reset coupon?',
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Use a limit reset on my-prod-oauth?',
     });
-    expect(screen.getByText(/Coupon expires in ~4h/)).toBeDefined();
-    expect(within(dialog).getByText('Selected coupon expires')).toBeDefined();
-    expect(within(dialog).getByText(soon).parentElement?.className).toContain(
-      'text-warn-text',
-    );
+    expect(screen.getByText(/expires in ~4h/)).toBeDefined();
+    expect(within(dialog).getByText(soon)).toBeDefined();
     expect(within(dialog).queryByText(later)).toBeNull();
     await user.click(
-      within(dialog).getByRole('button', { name: 'Use coupon' }),
+      within(dialog).getByRole('button', { name: 'Use 1 limit reset' }),
     );
     expect(mutate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -816,10 +853,14 @@ describe('OpenAI inventory aging between polls', () => {
       <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
     );
     expect(
-      await screen.findByRole('dialog', { name: 'Reset activity' }),
+      await screen.findByRole('dialog', { name: 'Past limit resets' }),
     ).toBeDefined();
-    expect(screen.getByText('No active coupons available.')).toBeDefined();
-    expect(screen.queryByRole('button', { name: 'Use coupon' })).toBeNull();
+    expect(
+      screen.getByText('This account has no limit resets left.'),
+    ).toBeDefined();
+    expect(
+      screen.queryByRole('button', { name: 'Use 1 limit reset' }),
+    ).toBeNull();
     expect(mutate).not.toHaveBeenCalled();
   });
 
@@ -833,18 +874,25 @@ describe('OpenAI inventory aging between polls', () => {
       <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
     );
     expect(
-      await screen.findByRole('dialog', { name: 'Use a reset coupon?' }),
+      await screen.findByRole('alertdialog', {
+        name: 'Use a limit reset on my-prod-oauth?',
+      }),
     ).toBeDefined();
     observe(cached, [], { nowMs: expiresAt + 1 });
     view.rerender(
       <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
     );
     expect(
-      screen.getByRole('dialog', { name: 'Use a reset coupon?' }),
+      screen.getByRole('alertdialog', {
+        name: 'Use a limit reset on my-prod-oauth?',
+      }),
     ).toBeDefined();
     expect(
-      (screen.getByRole('button', { name: 'Use coupon' }) as HTMLButtonElement)
-        .disabled,
+      (
+        screen.getByRole('button', {
+          name: 'Use 1 limit reset',
+        }) as HTMLButtonElement
+      ).disabled,
     ).toBe(true);
     expect(mutate).not.toHaveBeenCalled();
   });
@@ -861,11 +909,16 @@ describe('OpenAI inventory aging between polls', () => {
       <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
     );
     expect(
-      await screen.findByRole('dialog', { name: 'Use a reset coupon?' }),
+      await screen.findByRole('alertdialog', {
+        name: 'Use a limit reset on my-prod-oauth?',
+      }),
     ).toBeDefined();
     expect(
-      (screen.getByRole('button', { name: 'Use coupon' }) as HTMLButtonElement)
-        .disabled,
+      (
+        screen.getByRole('button', {
+          name: 'Use 1 limit reset',
+        }) as HTMLButtonElement
+      ).disabled,
     ).toBe(true);
     expect(mutate).not.toHaveBeenCalled();
   });
@@ -894,8 +947,6 @@ describe('OpenAI inventory aging between polls', () => {
         quotaWindows={fullWeekly}
       />,
     );
-    const button = screen.getByRole('button', { name: /Reset quota/ });
-    expect(button.getAttribute('title')).toContain('before natural reset');
-    expect(screen.getByText(/Expires in ~2d/)).toBeDefined();
+    expect(screen.getByText(/^expires in ~2d/)).toBeDefined();
   });
 });

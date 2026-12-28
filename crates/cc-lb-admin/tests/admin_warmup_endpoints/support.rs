@@ -138,6 +138,7 @@ pub async fn new_gemini_fixture(
         project_id: Some("test-project".to_owned()),
         scopes: Vec::new(),
         never_refresh: false,
+        muse: None,
     };
     let tokens = cc_lb_aead::AeadEncryptedField::<cc_lb_aead::OAuthTokenBundle>::encrypt(
         &cc_lb_aead::AeadService::from_master_key(TEST_MASTER_KEY),

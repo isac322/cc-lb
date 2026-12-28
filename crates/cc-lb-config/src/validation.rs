@@ -24,6 +24,10 @@ impl ValidationError {
     }
 }
 
+/// PostgreSQL keeps `statement_timeout` as milliseconds in a signed 32-bit
+/// integer and refuses the `SET` cc-lb sends on each new connection above that.
+const POSTGRES_MAX_STATEMENT_TIMEOUT_SECS: u64 = 2_147_483;
+
 pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     validate_admin_auth(config)?;
     validate_listener(config)?;
@@ -32,6 +36,9 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     validate_tls_filesystem(config)?;
     validate_storage(config)?;
     validate_storage_filesystem(config)?;
+    validate_scheduler_pool(config)?;
+    validate_aead(config)?;
+    validate_otlp_endpoint(config)?;
     validate_oauth(config)?;
     validate_federation(config)?;
     validate_upstream_affinity(config)?;
@@ -50,6 +57,9 @@ pub fn validate_config_without_filesystem(config: &Config) -> Result<(), ConfigE
     validate_timeouts(config)?;
     validate_tls(config)?;
     validate_storage(config)?;
+    validate_scheduler_pool(config)?;
+    validate_aead(config)?;
+    validate_otlp_endpoint(config)?;
     validate_oauth(config)?;
     validate_federation(config)?;
     validate_upstream_affinity(config)?;
@@ -362,11 +372,148 @@ fn validate_storage(config: &Config) -> Result<(), ConfigError> {
                     request: config.timeouts.upstream_total_secs,
                 });
             }
+            validate_max_connections("storage.pool", pool.max_connections)?;
+            validate_acquire_timeout("storage.pool", pool.acquire_timeout_secs)?;
+            validate_statement_timeout("storage.pool", pool.statement_timeout_secs)?;
+            validate_ssl_mode("storage.pool", pool.sslmode.as_deref())?;
         }
-        StorageConfig::Sqlite { .. } => {}
+        StorageConfig::Sqlite { path } => {
+            // SQLite takes an empty path for a new temporary database in every
+            // connection, so the schema of one is missing in the next.
+            if path.as_os_str().is_empty() {
+                return Err(ValidationError::new(
+                    "storage.path",
+                    "database path must not be empty",
+                )
+                .into());
+            }
+        }
     }
 
     Ok(())
+}
+
+fn validate_scheduler_pool(config: &Config) -> Result<(), ValidationError> {
+    const POOL: &str = "scheduler.separate_pool";
+    let scheduler = &config.scheduler.separate_pool;
+    validate_acquire_timeout(POOL, scheduler.acquire_timeout_secs)?;
+    // SQLite always uses one connection and ignores the other settings.
+    if let StorageConfig::Postgres { pool, .. } = &config.storage {
+        validate_max_connections(POOL, scheduler.max_connections)?;
+        validate_ssl_mode(POOL, scheduler.sslmode.as_deref())?;
+        // Behind a transaction pooler no `SET` is sent.
+        if !pool.pgbouncer_transaction_pooling {
+            validate_statement_timeout(POOL, scheduler.statement_timeout_secs)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_max_connections(pool: &str, max_connections: u32) -> Result<(), ValidationError> {
+    if max_connections == 0 {
+        return Err(ValidationError::new(
+            format!("{pool}.max_connections"),
+            "maximum connections must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_acquire_timeout(pool: &str, secs: u64) -> Result<(), ValidationError> {
+    if secs == 0 {
+        return Err(ValidationError::new(
+            format!("{pool}.acquire_timeout_secs"),
+            "connection wait must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_statement_timeout(pool: &str, secs: u64) -> Result<(), ValidationError> {
+    if secs > POSTGRES_MAX_STATEMENT_TIMEOUT_SECS {
+        return Err(ValidationError::new(
+            format!("{pool}.statement_timeout_secs"),
+            format!(
+                "statement timeout must be at most {POSTGRES_MAX_STATEMENT_TIMEOUT_SECS} seconds"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The names both connection factories accept.
+fn validate_ssl_mode(pool: &str, sslmode: Option<&str>) -> Result<(), ValidationError> {
+    let Some(sslmode) = sslmode else {
+        return Ok(());
+    };
+    if matches!(
+        sslmode.to_ascii_lowercase().as_str(),
+        "disable"
+            | "allow"
+            | "prefer"
+            | "require"
+            | "verify-ca"
+            | "verify_ca"
+            | "verify-full"
+            | "verify_full"
+    ) {
+        return Ok(());
+    }
+    Err(ValidationError::new(
+        format!("{pool}.sslmode"),
+        "SSL mode must be one of disable, allow, prefer, require, verify-ca, verify-full",
+    ))
+}
+
+fn validate_aead(config: &Config) -> Result<(), ValidationError> {
+    // No environment variable can have such a name.
+    if config.aead.key_env.is_empty() || config.aead.key_env.contains('\0') {
+        return Err(ValidationError::new(
+            "aead.key_env",
+            "name of the master key environment variable must not be empty",
+        ));
+    }
+    Ok(())
+}
+
+/// Follows the OTLP exporter, which is built without TLS: startup stops at an
+/// endpoint it cannot parse or that needs TLS. An empty one means the default.
+fn validate_otlp_endpoint(config: &Config) -> Result<(), ValidationError> {
+    const FIELD: &str = "observability.otlp_endpoint";
+    let Some(endpoint) = config
+        .observability
+        .otlp_endpoint
+        .as_deref()
+        .filter(|endpoint| !endpoint.is_empty())
+    else {
+        return Ok(());
+    };
+    let has_scheme = endpoint
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']));
+    if has_scheme && endpoint.starts_with("unix:") {
+        return Ok(());
+    }
+    let uri = if has_scheme {
+        endpoint.parse::<http::Uri>()
+    } else {
+        format!("http://{endpoint}").parse()
+    }
+    .map_err(|error| ValidationError::new(FIELD, format!("invalid OTLP endpoint: {error}")))?;
+    if uri.scheme() == Some(&http::uri::Scheme::HTTPS) || (!has_scheme && !otlp_is_insecure()) {
+        return Err(ValidationError::new(
+            FIELD,
+            "OTLP endpoint must start with http://; TLS is not supported",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the exporter reads an endpoint without a scheme as `http://`.
+fn otlp_is_insecure() -> bool {
+    std::env::var("OTEL_EXPORTER_OTLP_TRACES_INSECURE")
+        .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_INSECURE"))
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 fn validate_storage_filesystem(config: &Config) -> Result<(), ConfigError> {

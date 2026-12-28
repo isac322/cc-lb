@@ -37,5 +37,24 @@ export function usePolledData<
     wasHiddenRef.current = isHidden;
   }, [isHidden, query.isEnabled, query.refetch]);
 
+  // TanStack drops the error of a query without data on every new attempt, so
+  // a failing poll would flip back to "loading" forever. It stays failed until
+  // an attempt succeeds.
+  const lastError = useRef<TError | null>(null);
+  useEffect(() => {
+    if (query.error !== null) lastError.current = query.error;
+  }, [query.error]);
+  if (query.isPending && query.errorUpdateCount > 0) {
+    return {
+      ...query,
+      status: 'error',
+      error: query.failureReason ?? lastError.current,
+      isPending: false,
+      isLoading: false,
+      isError: true,
+      isLoadingError: true,
+    } as PolledDataResult<TData, TError>;
+  }
+
   return query;
 }

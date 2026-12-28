@@ -1,9 +1,5 @@
 export const COPY = {
-  cardSubtitle: 'Prepares the next quota window during idle gaps.',
-  helpText:
-    'Warm-up sends a tiny background request during idle time so the next quota window is ready when traffic resumes. It uses only windows the account reports. Gemini upstreams warm Gemini models and Claude and GPT-OSS models separately; each group follows its own reset.',
-  geminiCardSubtitle:
-    "Prepares each model group's next quota window during idle gaps.",
+  cardSubtitle: 'a tiny request opens the next limit window early',
   /** Long lane names, shown only when an upstream has more than one lane. */
   laneLabels: {
     primary: 'Gemini models',
@@ -12,68 +8,54 @@ export const COPY = {
   /** Compact lane names for segmented controls and row captions. */
   laneShortLabels: {
     primary: 'Gemini',
-    third_party: 'Claude·OSS',
+    third_party: 'Claude and GPT-OSS',
   },
   laneFilterLabel: 'Model group',
   laneFireBothOption: 'Both',
   fireLaneUnavailableTemplate:
     '{lane} are no longer available for this account. Close this dialog and choose again.',
   laneHistoryAllOption: 'All',
-  laneNotReported: 'Not reported by this account',
-  dialectPluginLabel: 'Shape plugin',
-  defaultPluginOption: 'None (default request shape)',
-  enableButtonLabel: 'Enable warmup',
-  fireNowButtonLabel: 'Fire now',
-  confirmFireTitle: 'Fire warmup now?',
-  confirmFireConfirmLabel: 'Fire now',
-  confirmFireCancelLabel: 'Cancel',
-  confirmClearPluginTitle: 'Clear shape plugin?',
-  confirmClearPluginBody:
-    'Future warmups will use the default request shape. You can re-attach a plugin any time.',
-  confirmClearPluginConfirmLabel: 'Clear',
-  toggleEnabledSuccess: 'Warmup enabled',
-  toggleDisabledSuccess: 'Warmup disabled',
-  dialectPluginSaveSuccess: 'Shape plugin updated',
-  dialectPluginClearSuccess: 'Shape plugin cleared',
-  confirmFireBody:
-    'This sends a real request to {upstreamName} and consumes a small amount of quota. The next scheduled attempt follows the subscription window reset.',
-  fireSuccess: 'Warmup request completed',
-  fireSuccessLaneTemplate: 'Warmup request completed for {lane}',
+  laneNotReported: 'not reported by this account',
+  dialectPluginLabel: 'Request plugin',
+  defaultPluginOption: 'None, default request',
+  fireNowButtonLabel: 'Run now',
+  confirmFireConfirmLabel: 'Run warm-up',
+  confirmClearPluginConfirmLabel: 'Remove plugin',
   leaseHeldTemplate:
-    'Another replica ({heldBy}) is currently priming this upstream. Try again in ~30 seconds.',
-  staleRevisionHint: 'Settings changed elsewhere — re-apply your changes.',
-  noShapePluginsAvailable:
-    'No shape plugins installed. Install one from the Plugins page to customize the warmup request.',
-  unknownPluginTemplate: 'Unknown plugin: {id}',
+    'Another cc-lb server ({heldBy}) is running this warm-up. Try again in about 30 seconds.',
+  staleRevisionHint:
+    'These settings changed elsewhere. Make your change again to apply it.',
+  unknownPluginTemplate: 'Unknown plugin {id}',
   fireErrorReasons: {
     auth_failed:
-      'Warmup failed: upstream rejected the OAuth credentials. Refresh the OAuth subscription metadata.',
+      'The provider rejected the sign-in. Reconnect this upstream, then run it again.',
     forbidden:
-      "Warmup failed: upstream returned 403. Check the account's API scope.",
+      'The provider refused the request (403). Check what this account may use.',
     bad_request:
-      'Warmup failed: upstream rejected the request body. Check the warmup model and any shape plugin configuration.',
-    not_found: 'Warmup failed: upstream returned 404. Check the base URL.',
-    dialect_plugin_failed:
-      'Warmup failed: the dialect plugin raised an error. Check plugin logs.',
+      'The provider refused the request as invalid (400). Check the warm-up model and the request plugin.',
+    not_found: 'The provider answered 404. Check the endpoint.',
+    dialect_plugin_failed: 'The request plugin failed. Check its logs.',
     window_not_started:
-      'Warmup failed: the quota window did not start. Check the warm-up model.',
+      'The request went through, but no limit window opened. Check the warm-up model.',
     oauth_credentials_missing:
-      'Warmup cannot fire: this upstream has no OAuth credentials yet. Complete the OAuth flow first.',
+      'No account is connected. Connect this upstream first.',
     seven_day_quota_exhausted:
-      'Warmup skipped: the 7-day subscription quota is exhausted. The scheduler will retry after the reset window.',
-    upstream_disabled: 'Warmup skipped: upstream is disabled.',
-    upstream_deleted: 'Warmup skipped: upstream was deleted.',
+      'Skipped: the weekly limit is full. cc-lb tries again after it resets.',
+    upstream_disabled: 'Skipped: this upstream is turned off.',
+    upstream_deleted: 'Skipped: this upstream was deleted.',
     quota_group_unavailable:
-      'Warmup skipped: this account does not report quota for this model group.',
+      'Skipped: this account reports no limits for this model group.',
     rate_limited_cycle_key_missing:
-      'Warmup failed: 429 without quota reset headers.',
-    upstream_5xx: 'Warmup failed: upstream returned 5xx.',
-    network_error: 'Warmup failed: network error.',
-    request_timeout: 'Warmup failed: request timeout.',
-    dialect_plugin_transient: 'Warmup failed: shape plugin transient error.',
-    request_build_failed: 'Warmup failed: could not build request.',
-    oauth_refresh_failed: 'Warmup failed: OAuth refresh failed.',
-    credential_decrypt_failed: 'Warmup failed: credential decrypt failed.',
+      'The provider said the limit is reached (429) without saying when it resets.',
+    upstream_5xx: 'The provider had a server error (5xx). Try again later.',
+    network_error: 'The provider could not be reached. Try again.',
+    request_timeout: 'The provider did not answer in time. Try again.',
+    dialect_plugin_transient: 'The request plugin failed for now. Try again.',
+    request_build_failed: 'cc-lb could not build the request.',
+    oauth_refresh_failed:
+      'The sign-in could not be renewed. Reconnect this upstream, then run it again.',
+    credential_decrypt_failed:
+      'The saved sign-in cannot be read. Reconnect this upstream.',
   },
 } as const;
 

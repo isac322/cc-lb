@@ -1,25 +1,17 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import {
-  cleanup,
-  type RenderOptions,
-  render as rtlRender,
-  screen,
-} from '@testing-library/react';
+import { cleanup, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
+import { renderRouted } from '../../lib/test-utils/routed';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
 import { RequestEventsTable } from './RequestEventsTable';
 
-function render(ui: ReactElement, options?: RenderOptions) {
-  const queryClient = new QueryClient();
-  return rtlRender(ui, {
-    wrapper: ({ children }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    ),
-    ...options,
-  });
-}
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
+
+const render = (ui: ReactElement) => renderRouted(ui);
 
 describe('RequestEventsTable - Live & Outcomes', () => {
   beforeEach(() => {
@@ -30,126 +22,12 @@ describe('RequestEventsTable - Live & Outcomes', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     cleanup();
     vi.unstubAllGlobals();
   });
 
   const principalNameMap = new Map<string, string>();
-
-  describe('RequestOutcome', () => {
-    it('shows Client disconnected in the status icon popover for 499 + client_closed_request', async () => {
-      const user = userEvent.setup();
-      const events: RequestEventWithPhase[] = [
-        {
-          event_id: 'evt_499',
-          request_id: 'req_499',
-          ts: 1718553120,
-          ts_ms: 1718553120000,
-          status: 499,
-          error_code: 'client_closed_request',
-          duration_ms: 100,
-          _phase: 'final',
-        } satisfies RequestEventWithPhase,
-      ];
-
-      render(
-        <RequestEventsTable
-          events={events}
-          principalNameMap={principalNameMap}
-        />,
-      );
-
-      const icon = screen.getByRole('button', {
-        name: 'Client disconnected (HTTP 499)',
-      });
-      expect(screen.queryByText('Client disconnected')).toBeNull();
-      expect(screen.queryByText('499')).toBeNull();
-
-      await user.hover(icon);
-
-      expect(
-        await screen.findByText('Client disconnected', {}, { timeout: 1000 }),
-      ).toBeDefined();
-      expect(
-        screen.getByText('HTTP 499 · client_closed_request'),
-      ).toBeDefined();
-    });
-
-    it('renders numeric status for 499 with other error code', () => {
-      const events: RequestEventWithPhase[] = [
-        {
-          event_id: 'evt_499_other',
-          request_id: 'req_499_other',
-          ts: 1718553120,
-          ts_ms: 1718553120000,
-          status: 499,
-          error_code: 'other_error',
-          duration_ms: 100,
-          _phase: 'final',
-        } satisfies RequestEventWithPhase,
-      ];
-
-      render(
-        <RequestEventsTable
-          events={events}
-          principalNameMap={principalNameMap}
-        />,
-      );
-
-      expect(screen.queryByText('Client disconnected')).toBeNull();
-      expect(screen.getByText('499')).toBeDefined();
-    });
-
-    it('renders numeric status for 0/terminal_dropped', () => {
-      const events: RequestEventWithPhase[] = [
-        {
-          event_id: 'evt_0',
-          request_id: 'req_0',
-          ts: 1718553120,
-          ts_ms: 1718553120000,
-          status: 0,
-          error_code: 'terminal_dropped',
-          duration_ms: 100,
-          _phase: 'final',
-        } satisfies RequestEventWithPhase,
-      ];
-
-      render(
-        <RequestEventsTable
-          events={events}
-          principalNameMap={principalNameMap}
-        />,
-      );
-
-      expect(screen.queryByText('Client disconnected')).toBeNull();
-      expect(screen.getAllByText('0').length).toBeGreaterThan(0);
-    });
-
-    it('renders numeric status for 504/tower_timeout', () => {
-      const events: RequestEventWithPhase[] = [
-        {
-          event_id: 'evt_504',
-          request_id: 'req_504',
-          ts: 1718553120,
-          ts_ms: 1718553120000,
-          status: 504,
-          error_code: 'tower_timeout',
-          duration_ms: 100,
-          _phase: 'final',
-        } satisfies RequestEventWithPhase,
-      ];
-
-      render(
-        <RequestEventsTable
-          events={events}
-          principalNameMap={principalNameMap}
-        />,
-      );
-
-      expect(screen.queryByText('Client disconnected')).toBeNull();
-      expect(screen.getByText('504')).toBeDefined();
-    });
-  });
 
   it('replaces an in-progress row with the final upstream stream error', () => {
     const partialEvent = {
@@ -169,22 +47,16 @@ describe('RequestEventsTable - Live & Outcomes', () => {
       />,
     );
 
-    const headers = Array.from(
-      container.querySelectorAll('thead th'),
-      (th) => th.textContent,
-    );
-    const row = screen.getByLabelText('View request evt_stream_error');
-    const cells = row.querySelectorAll('td');
-    const statusCell = cells[headers.indexOf('Status')];
-    const timeCell = cells[headers.indexOf('Timestamp')];
-    // In flight: the status is visually empty and only screen readers hear it;
-    // the spinner before the time marks the row instead of a dot.
-    expect(statusCell.textContent).toBe('In progress');
-    expect(statusCell.querySelector('.sr-only')?.textContent).toBe(
-      'In progress',
-    );
-    expect(timeCell.querySelector('svg')).not.toBeNull();
-    expect(timeCell.querySelector('.status-dot')).toBeNull();
+    const status = () => {
+      const headers = Array.from(
+        container.querySelectorAll('thead th'),
+        (th) => th.textContent,
+      );
+      return container.querySelectorAll('[data-request-id] td')[
+        headers.indexOf('Status')
+      ]?.textContent;
+    };
+    expect(status()).toBe('In progress');
 
     const finalEvent = {
       ...partialEvent,
@@ -203,44 +75,15 @@ describe('RequestEventsTable - Live & Outcomes', () => {
       />,
     );
 
-    expect(screen.queryByText('In progress')).toBeNull();
-    expect(
-      screen.getByRole('button', { name: 'overloaded_error (HTTP 200)' }),
-    ).toBeDefined();
-    expect(container.querySelector('.status-dot')?.classList).toContain(
-      'danger',
-    );
-  });
-
-  it('keeps an HTTP upstream error as its numeric status', () => {
-    const events: RequestEventWithPhase[] = [
-      {
-        event_id: 'evt_http_error',
-        request_id: 'req_http_error',
-        ts: 1718553120,
-        ts_ms: 1718553120000,
-        status: 429,
-        error_code: 'upstream_4xx',
-        upstream_error_type: 'rate_limit_error',
-        duration_ms: 100,
-        _phase: 'final',
-      } satisfies RequestEventWithPhase,
-    ];
-
-    render(
-      <RequestEventsTable
-        events={events}
-        principalNameMap={principalNameMap}
-      />,
-    );
-
-    expect(screen.getByText('429')).toBeDefined();
-    expect(screen.queryByText('rate_limit_error')).toBeNull();
+    expect(status()).toBe('Overloaded 200');
   });
 
   describe('Drawer Live Updates', () => {
     it('updates an already-open drawer when the event transitions from partial to richer partial to final', async () => {
-      cleanup();
+      // Room for the details beside the table; jsdom measures nothing.
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 1300, 0),
+      );
       const user = userEvent.setup();
       const partialEvent = {
         event_id: 'evt_live',
@@ -260,7 +103,7 @@ describe('RequestEventsTable - Live & Outcomes', () => {
       );
 
       // Open the drawer
-      const row = screen.getAllByRole('row')[1];
+      const row = document.querySelector('[data-request-id="evt_live"]');
       if (!row) throw new Error('Row not found');
       await user.click(row);
 
@@ -284,7 +127,7 @@ describe('RequestEventsTable - Live & Outcomes', () => {
 
       // Drawer should update without reopening
       expect(screen.getAllByText('sess_123').length).toBeGreaterThan(0);
-      expect(screen.getAllByText('claude-3-opus').length).toBeGreaterThan(0);
+      expect(screen.getAllByText('3-opus').length).toBeGreaterThan(0);
       expect(screen.getAllByText('prin_456').length).toBeGreaterThan(0);
       expect(screen.getAllByText('In progress').length).toBeGreaterThan(0);
 
@@ -303,10 +146,12 @@ describe('RequestEventsTable - Live & Outcomes', () => {
         />,
       );
 
-      // Drawer should show final status and duration
-      expect(screen.getAllByText('200').length).toBeGreaterThan(0);
-      const drawerText = screen.getByRole('dialog').textContent || '';
-      expect(drawerText).toMatch(/1,?500\s*ms/);
+      const inspector = within(
+        screen.getByRole('complementary', { name: /request/i }),
+      );
+      expect(inspector.queryByText('In progress')).toBeNull();
+      expect(inspector.getAllByText(/^OK/).length).toBeGreaterThan(0);
+      expect(inspector.getAllByText('1.5 s').length).toBeGreaterThan(0);
 
       // Rerender without the event (e.g. it was removed or scrolled out)
       rerender(

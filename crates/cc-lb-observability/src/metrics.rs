@@ -36,7 +36,7 @@ pub const PROMETHEUS14_METRIC_DEFINITIONS: [MetricDefinition; 34] = [
     MetricDefinition {
         name: "cclb_price_catalog_missing_field_total",
         kind: MetricKind::Counter,
-        description: "Total price catalog missing fields by model and field.",
+        description: "Prices missing when a request needed them, by model and field; model \"__catalog__\" counts entries skipped while reading a price catalog.",
         labels: &["model", "field"],
     },
     MetricDefinition {
@@ -238,7 +238,7 @@ pub(crate) fn register_prometheus14_metrics() {
     metrics::describe_counter!(
         "cclb_price_catalog_missing_field_total",
         Unit::Count,
-        "Total price catalog missing fields by model and field."
+        "Prices missing when a request needed them, by model and field; model \"__catalog__\" counts entries skipped while reading a price catalog."
     );
     metrics::describe_counter!(
         "cclb_audit_writer_dropped_total",

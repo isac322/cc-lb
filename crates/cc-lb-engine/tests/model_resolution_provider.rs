@@ -122,6 +122,10 @@ fn provider_aware_resolution_preserves_native_ids_and_diagnostics() {
         warnings,
         vec![warning(UNKNOWN_ALIAS_MESSAGE, "claude-future-model")]
     );
+    let (resolved, warnings) =
+        capture_warnings(|| canonical_model_id(Provider::Anthropic, "claude-future-model"));
+    assert_eq!(resolved, "claude-future-model");
+    assert!(warnings.is_empty(), "repeated warning: {warnings:?}");
 
     let (resolved, warnings) = capture_warnings(|| {
         (
@@ -150,6 +154,8 @@ fn provider_aware_resolution_preserves_native_ids_and_diagnostics() {
     );
 
     for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-fable-5-1",
         "claude-fable-5-2",
         "claude-mythos-5-1",

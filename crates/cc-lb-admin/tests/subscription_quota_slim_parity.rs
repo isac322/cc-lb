@@ -45,6 +45,7 @@ async fn subscription_quota_slim_aggregate_and_snapshot_are_independent_of_usage
     record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         provider,
         clock.as_ref(),
     )
@@ -79,6 +80,7 @@ async fn subscription_quota_slim_aggregate_and_snapshot_are_independent_of_usage
     record_provider_pool_quota_snapshots_now(
         server.storage.as_ref(),
         &server.dynamic_view,
+        &admin_test_common::test_aead(),
         provider,
         clock.as_ref(),
     )
@@ -194,6 +196,7 @@ async fn subscription_quota_aggregate_is_identical_after_independent_storage_and
     let restarted = cc_lb_control::subscription_quotas::build_cc_lb_aggregate_response(
         restarted_storage.as_ref(),
         &admin_test_common::dynamic_view_holder(&Config::default()),
+        &admin_test_common::test_aead(),
         Some(vec![upstream_id]),
         vec![SubscriptionQuotaWindow::FiveHour],
         SubscriptionQuotaSourceMerge::Header,

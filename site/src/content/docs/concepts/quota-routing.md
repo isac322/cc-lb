@@ -8,6 +8,8 @@ The subscription preference filter chooses from eligible upstreams with a determ
 
 ## Cost-first selection
 
+For Gemini generation, the built-in subscription preference filter also ranks surviving API keys by expected cache reuse. Without that filter, session continuity and the configured terminal strategy still apply.
+
 When candidate costs are known, cc-lb retains candidates within the configured near-cost band of the cheapest candidate. Candidates without a cost are excluded while any known cost exists. When every cost is unknown, the routing decision keeps the full eligible set.
 
 This keeps a warm, lower-cost candidate in contention without turning cost into a cache-hit guarantee.
@@ -35,6 +37,12 @@ The reported measurements did not include a Codex account with an exhausted base
 When a Grok CLI subscription reaches 100%, stateless HTTP Responses requests with known encrypted reasoning can continue on another eligible subscription. If all subscriptions are at 100%, Grok decides whether additional usage is allowed on the current account. Set the team’s additional usage policy in Grok to control credit spending. If an operator disables the original subscription, cc-lb can send the unchanged stateless history to an active Grok CLI subscription on the same team. Both accounts must be allowed for the principal. If no eligible replacement exists, the disabled owner cannot serve the request. Replay requires a matching Grok team ID from the current credentials of all owners and the destination. A team change invalidates earlier team-bound history. Bindings created before cc-lb recorded teams count as part of the original account's current team. [xAI documents](https://docs.x.ai/developers/model-capabilities/text/reasoning#when-encrypted-reasoning-is-dropped) that encrypted reasoning belongs to the team that created it and that another team's reasoning is ignored, not rejected. If team metadata is missing, only the original upstream can serve the request. A confirmed team mismatch or unverifiable mixed history returns HTTP 409.
 
 xAI subscription accounts expose either a `7d` (`xai_weekly`, `604,800s`) or `1mo` (`xai_monthly`, approximated with a `30d` nominal window and `time_ratio` clamped to `[0, 1]`) billing window, with the inactive window marked `Absent`. Because the auxiliary billing meter does not prove whether inference is blocked or extra usage is available, a fresh `100%` meter soft-demotes `xai_oauth` below `UnknownProbe` (keeping `xai_oauth` ahead of `xai_api_key` fallback and reporting `unknown_probe` in the trace) rather than hard-blocking or claiming `Overage`. A stale 100% reading keeps its lower priority until the reported reset or a newer reading shows capacity. An explicit `disabled_reason` or `rejected` status remains a hard negative.
+
+## Muse Code (`muse_oauth`) five-hour and weekly pacing
+
+Muse subscriptions report `muse_5h` and `muse_7d`. They are candidates only for requests from Muse Code, and an inactive subscription gets no preference. `muse_api_key` upstreams remain the fallback and serve all other clients.
+
+At 100% of either window, new generation skips the subscription until that window resets. This applies even when it is the only subscription. A request that references a response, file, container, video, or 3D job still goes to the account that owns it.
 
 ## Inspecting a decision
 

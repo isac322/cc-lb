@@ -1,15 +1,22 @@
 import {
+  createSelectController,
   SelectContent,
   SelectItem,
   SelectItemIndicator,
   SelectList,
+  type SelectProps,
   Select as SelectRoot,
   SelectTrigger,
   SelectValue,
 } from '@ui-sdk/react/select';
 import { Check, ChevronDown } from 'lucide-react';
 import { isValidElement, type ReactNode, useMemo, useRef } from 'react';
+import { usePopupHistory } from '../kit/usePopupHistory';
 import { cx, INPUT_CLASS, INPUT_SM_CLASS } from './primitives';
+
+type SelectChange = Parameters<
+  NonNullable<SelectProps<string>['onOpenChange']>
+>[1];
 
 export type SelectOption = {
   value: string;
@@ -20,7 +27,7 @@ export type SelectOption = {
 };
 
 const ITEM_CLASS =
-  'flex items-center gap-2 px-2 min-h-8 max-md:min-h-10 py-1.5 text-body text-text rounded-sm cursor-pointer outline-none select-none data-[highlighted]:bg-overlay-5 data-[disabled]:cursor-not-allowed data-[disabled]:text-text-disabled data-[disabled]:data-[highlighted]:bg-transparent';
+  'flex items-center gap-2 px-2 min-h-8 max-lg:min-h-11 py-1.5 text-body text-text rounded-sm cursor-pointer outline-none select-none data-[highlighted]:bg-overlay-5 data-[disabled]:cursor-not-allowed data-[disabled]:text-text-disabled data-[disabled]:data-[highlighted]:bg-transparent';
 
 function labelText(label: ReactNode): string {
   if (typeof label === 'string' || typeof label === 'number')
@@ -136,6 +143,24 @@ export function Select({
   }, [allLabel, options]);
   const selectedItem = items.find((item) => item.value === value);
 
+  const popup = usePopupHistory(createSelectController<string>, {
+    onOpenChange: (open: boolean, details: SelectChange) => {
+      // The SDK skips onValueChange when the same option is picked again.
+      // A pick still counts (for example, re-applying a rejected draft).
+      if (
+        !open &&
+        details.reason === 'item-press' &&
+        details.event &&
+        details.event !== changedByItem.current &&
+        selectedItem &&
+        !selectedItem.disabled
+      ) {
+        onChange(value);
+      }
+      changedByItem.current = undefined;
+    },
+  });
+
   return (
     <SelectRoot<string>
       value={value}
@@ -146,21 +171,7 @@ export function Select({
         }
         onChange(next ?? '');
       }}
-      onOpenChange={(open, details) => {
-        // The SDK skips onValueChange when the same option is picked again.
-        // A pick still counts (for example, re-applying a rejected draft).
-        if (
-          !open &&
-          details.reason === 'item-press' &&
-          details.event &&
-          details.event !== changedByItem.current &&
-          selectedItem &&
-          !selectedItem.disabled
-        ) {
-          onChange(value);
-        }
-        changedByItem.current = undefined;
-      }}
+      {...popup}
       disabled={disabled}
       required={required}
       name={name}
@@ -184,7 +195,7 @@ export function Select({
         className={cx(
           size === 'sm' ? INPUT_SM_CLASS : INPUT_CLASS,
           'group/select flex items-center justify-between gap-2 cursor-pointer shrink-0 text-left',
-          'data-[popup-open]:border-accent data-[disabled]:control-disabled',
+          'press not-data-[disabled]:hover:border-text-faint data-[popup-open]:border-accent data-[disabled]:control-disabled',
           className,
         )}
       >

@@ -67,6 +67,7 @@ async fn test_auth_required() {
         ("/admin/v1/config/save", "POST"),
         ("/admin/v1/config/draft/download", "POST"),
         ("/admin/v1/config/history", "GET"),
+        ("/admin/v1/config/history/1", "GET"),
         ("/admin/v1/status", "GET"),
         ("/admin/v1/upstreams", "GET"),
         ("/admin/v1/upstreams", "POST"),

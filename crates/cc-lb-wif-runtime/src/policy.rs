@@ -271,6 +271,8 @@ fn is_provider_default_host(kind: UpstreamKind, host: &str) -> bool {
         | UpstreamKind::GeminiOauth
         | UpstreamKind::XaiApiKey
         | UpstreamKind::XaiOauth
+        | UpstreamKind::MuseApiKey
+        | UpstreamKind::MuseOauth
         | UpstreamKind::VertexApiKey => false,
     }
 }

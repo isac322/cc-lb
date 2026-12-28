@@ -11,6 +11,65 @@ const BIND_BATCH_SIZE: usize = 128;
 const TTL_SECS: u64 = 7_776_000;
 
 #[tokio::test]
+async fn upstream_affinity_schema_accepts_every_kind() {
+    let (_temp_dir, storage) = open_storage("every-kind").await;
+    let owner = create_upstream_kind(&storage, "kinds-gemini", UpstreamKind::GeminiApiKey).await;
+    for (index, kind) in UpstreamAffinityKind::ALL.into_iter().enumerate() {
+        let key = UpstreamAffinityKey {
+            principal_id: "principal-kinds".to_owned(),
+            provider: "gemini".to_owned(),
+            kind,
+            value_sha256: [index as u8; 32],
+        };
+        let expected = binding(key, owner, 10, Some(500));
+        storage
+            .bind_upstream_affinities(std::slice::from_ref(&expected), 10, TTL_SECS)
+            .await
+            .unwrap_or_else(|error| panic!("bind {kind:?}: {error}"));
+        let stored = storage
+            .resolve_upstream_affinities(std::slice::from_ref(&expected.key), 11, TTL_SECS)
+            .await
+            .expect("storage");
+        assert_eq!(stored, [expected]);
+    }
+
+    // The engine tells a Live handle whose owner changed identity from an
+    // unknown one, so the binding stays visible with its old epoch.
+    let current = storage
+        .get_by_id(owner)
+        .await
+        .expect("storage")
+        .expect("owner");
+    storage
+        .update(
+            owner,
+            current.revision,
+            UpstreamUpdate {
+                base_url: Some(Some("https://gemini.example/v2".parse().expect("url"))),
+                ..UpstreamUpdate::default()
+            },
+        )
+        .await
+        .expect("storage");
+    let handle = UpstreamAffinityKind::ALL
+        .iter()
+        .position(|kind| *kind == UpstreamAffinityKind::GeminiLiveHandle)
+        .expect("Live handle kind");
+    let key = UpstreamAffinityKey {
+        principal_id: "principal-kinds".to_owned(),
+        provider: "gemini".to_owned(),
+        kind: UpstreamAffinityKind::GeminiLiveHandle,
+        value_sha256: [handle as u8; 32],
+    };
+    let stored = storage
+        .resolve_upstream_affinities(&[key], 12, TTL_SECS)
+        .await
+        .expect("storage");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].owner_epoch, 0);
+}
+
+#[tokio::test]
 async fn upstream_affinity_gemini_owner_epoch_fences_identity_changes_only() {
     let (_temp_dir, storage) = open_storage("owner-epoch").await;
     let gemini = create_upstream_kind(&storage, "epoch-gemini", UpstreamKind::GeminiApiKey).await;

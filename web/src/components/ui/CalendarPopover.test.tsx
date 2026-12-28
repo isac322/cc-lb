@@ -73,7 +73,7 @@ describe('CalendarPopover', () => {
     await waitFor(() => expect(calendar.getAttribute('data-side')).toBe('top'));
   });
 
-  it('uses the accessible Modal below the desktop breakpoint and returns focus on Escape', async () => {
+  it('opens in place below the desktop breakpoint, on the chosen day, and returns focus on Escape', async () => {
     const onEscape = vi.fn();
     const user = createSdkUser();
     vi.stubGlobal(
@@ -100,13 +100,12 @@ describe('CalendarPopover', () => {
     const trigger = screen.getByRole('button', { name: 'Since calendar' });
     await user.click(trigger);
 
-    const dialog = await screen.findByRole('dialog', { name: 'Choose date' });
-    expect(
-      within(dialog).getByRole('heading', { name: 'Choose date' }),
-    ).toBeDefined();
-    expect(within(dialog).getByRole('grid')).toBeDefined();
-    const close = within(dialog).getByRole('button', { name: 'Close dialog' });
-    await waitFor(() => expect(document.activeElement).toBe(close));
+    // Inside the range dialog a second dialog would cover the first.
+    expect(screen.queryByRole('dialog')).toBeNull();
+    const day = within(screen.getByRole('grid')).getByRole('button', {
+      name: /July 15, 2026/,
+    });
+    await waitFor(() => expect(document.activeElement).toBe(day));
 
     await user.keyboard('{Escape}');
     expect(onEscape).toHaveBeenCalledTimes(1);

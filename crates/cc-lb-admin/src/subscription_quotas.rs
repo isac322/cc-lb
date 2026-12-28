@@ -19,8 +19,8 @@ use cc_lb_control::subscription_quotas::{
     AggregateBuildParams, AggregateResponse, POOL_SNAPSHOT_HEARTBEAT_SECS, ProviderPoolSnapshot,
     build_cc_lb_aggregate_response_for_provider, build_provider_pool_quota_snapshots,
     build_provider_pool_quota_snapshots_for_upstreams, current_quota_observation, data_state_str,
-    index_current_quota_samples, list_all_upstreams_storage, now_unix_millis, pool_provider_kind,
-    pool_provider_weighting, pool_quota_upstreams, provider_quota_windows,
+    index_current_quota_samples, is_pool_quota_member, list_all_upstreams_storage, now_unix_millis,
+    pool_provider_kind, pool_provider_weighting, pool_quota_upstreams, provider_quota_windows,
     provider_supports_window, snapshot_matches_source, sources_for_merge,
 };
 use cc_lb_domain::{
@@ -195,6 +195,7 @@ fn parse_pool_quota_provider(raw: Option<&str>) -> Result<PoolQuotaProvider, Res
         Some("openai") => Ok(PoolQuotaProvider::Openai),
         Some("gemini") => Ok(PoolQuotaProvider::Gemini),
         Some("xai") => Ok(PoolQuotaProvider::Xai),
+        Some("muse") => Ok(PoolQuotaProvider::Muse),
         Some(value) => Err(bad_request(
             "invalid_provider",
             format!("unsupported provider: {value}"),
@@ -440,6 +441,7 @@ async fn build_pool_history_response(
                 .map_err(storage_error)?,
             None,
             UpstreamKind::AnthropicOauth,
+            &state.aead,
         );
         let ids = upstreams
             .iter()
@@ -496,6 +498,7 @@ async fn build_pool_history_response(
         build_provider_pool_quota_snapshots(
             storage,
             &state.dynamic_view,
+            &state.aead,
             provider,
             &windows,
             &*state.clock,
@@ -571,6 +574,7 @@ async fn build_pool_history_response(
             list_all_upstreams(storage).await?,
             None,
             UpstreamKind::OpenaiOauth,
+            &state.aead,
         );
         Some(
             credits::build_history(
@@ -646,6 +650,7 @@ async fn build_overview_pool_history(
         list_all_upstreams(storage).await?,
         None,
         pool_provider_kind(provider),
+        &state.aead,
     );
     let mut current = build_provider_pool_quota_snapshots_for_upstreams(
         storage,
@@ -767,6 +772,7 @@ fn parse_pool_history_windows(
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
         PoolQuotaProvider::Xai => cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.to_vec(),
+        PoolQuotaProvider::Muse => cc_lb_control::muse_subscription::MUSE_QUOTA_WINDOWS.to_vec(),
     };
     let Some(value) = raw else {
         return Ok(default_windows);
@@ -867,7 +873,10 @@ async fn build_latest_response(
             .filter(|upstream| {
                 matches!(
                     upstream.kind,
-                    UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+                    UpstreamKind::OpenaiOauth
+                        | UpstreamKind::GeminiOauth
+                        | UpstreamKind::XaiOauth
+                        | UpstreamKind::MuseOauth
                 ) || (db_only_split && upstream.kind == UpstreamKind::AnthropicOauth)
             })
             .map(|upstream| upstream.id)
@@ -893,7 +902,10 @@ async fn build_latest_response(
     for upstream in upstreams {
         let durable_oauth = matches!(
             upstream.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+            UpstreamKind::OpenaiOauth
+                | UpstreamKind::GeminiOauth
+                | UpstreamKind::XaiOauth
+                | UpstreamKind::MuseOauth
         );
         // These OAuth providers publish only after committing the fenced
         // observation. Storage is authoritative during a replica rebind.
@@ -1082,6 +1094,12 @@ async fn build_series_response(
                 SubscriptionQuotaWindow::XaiMonthly,
             ]);
         }
+        if upstreams
+            .iter()
+            .any(|upstream| upstream.kind == UpstreamKind::MuseOauth)
+        {
+            windows.extend(cc_lb_control::muse_subscription::MUSE_QUOTA_WINDOWS);
+        }
     }
     let upstream_ids = upstreams
         .into_iter()
@@ -1187,6 +1205,7 @@ async fn build_aggregate_response(
     build_cc_lb_aggregate_response_for_provider(
         storage,
         &state.dynamic_view,
+        &state.aead,
         AggregateBuildParams {
             upstream_ids,
             windows,
@@ -1378,6 +1397,7 @@ fn parse_windows_or_provider_default(
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
         PoolQuotaProvider::Xai => cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.to_vec(),
+        PoolQuotaProvider::Muse => cc_lb_control::muse_subscription::MUSE_QUOTA_WINDOWS.to_vec(),
     };
     let windows = match raw.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => parse_windows(value)?,

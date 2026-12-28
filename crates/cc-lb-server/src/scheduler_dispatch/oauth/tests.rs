@@ -57,6 +57,9 @@ mod gemini_quota;
 #[path = "tests/scheduled.rs"]
 mod scheduled;
 
+#[path = "tests/muse_usage.rs"]
+mod muse_usage;
+
 #[path = "tests/limit_resets.rs"]
 mod limit_resets;
 
@@ -92,26 +95,9 @@ async fn pool_quota_snapshot_tick_records_provider_freshness_and_cache_recovery(
             SubscriptionQuotaWindow::GeminiFiveHour,
         ),
     ] {
-        let upstream = UpstreamStore::create(
-            fixture.storage.as_ref(),
-            UpstreamCreate {
-                vertex: None,
-                vertex_credential_type: None,
-                vertex_quota_project_id: None,
-                id: Uuid::new_v4(),
-                name: format!("snapshot-{kind:?}"),
-                kind,
-                base_url: None,
-                api_key_ciphertext: None,
-                oauth_tokens: None,
-                warmup_enabled: false,
-                warmup_dialect_plugin: None,
-                workspace_id: None,
-                api_key_access: None,
-            },
-        )
-        .await
-        .unwrap();
+        let upstream = scoped_refresh_probe_record(&fixture, kind, true)
+            .await
+            .unwrap();
         samples.push(SubscriptionQuotaSample {
             upstream_id: upstream.id,
             window,
@@ -642,6 +628,7 @@ async fn scoped_refresh_probe_record(
         oauth_profile: Default::default(),
         scopes: Vec::new(),
         never_refresh,
+        muse: None,
     };
     let tokens = EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &bundle, id.as_bytes())?;
     Ok(UpstreamStore::create(
@@ -1243,6 +1230,7 @@ impl DispatchFixture {
                 oauth_profile: Default::default(),
                 scopes: vec!["messages".to_owned()],
                 never_refresh,
+                muse: None,
             },
             record.id.as_bytes(),
         )
@@ -2035,6 +2023,7 @@ async fn create_usage_tick_account(
         oauth_profile: Default::default(),
         scopes: Vec::new(),
         never_refresh: true,
+        muse: None,
     };
     UpstreamStore::create(
         fixture.storage.as_ref(),

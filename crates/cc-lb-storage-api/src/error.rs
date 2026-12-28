@@ -38,6 +38,9 @@ pub enum StorageError {
     Conflict { message: String },
     #[error("unavailable: {message}")]
     Unavailable { message: String },
+    /// The query's own time limit ended it; a narrower query may succeed.
+    #[error("query exceeded its time limit")]
+    TimedOut,
     #[error("corrupted: {message}")]
     Corrupted { message: String },
     #[error("fatal: {message}")]

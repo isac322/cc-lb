@@ -11,10 +11,6 @@ import {
 } from '@testing-library/react';
 import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import {
-  RelativeTime,
-  ResetCountdown,
-} from '../../../components/ui/RelativeTime';
 import { useLocale, useTimezone } from '../../locale';
 import { initTheme, useTheme } from '../../theme';
 import { TIME_PRESETS, useSharedTimeRange } from '../../timePresets';
@@ -605,34 +601,4 @@ test('uses a stable server snapshot for the shared time range', () => {
 
   expect(first).toBe('<span>7d</span>');
   expect(renderToString(<TimeRangeServerProbe />)).toBe(first);
-});
-
-test('does not recompute absolute timestamps for unrelated renders', () => {
-  vi.useFakeTimers();
-  vi.setSystemTime(new Date('2026-06-18T00:00:00.000Z'));
-  window.localStorage.setItem('cclb.locale', 'en-US');
-  window.localStorage.setItem('cclb.timezone', 'UTC');
-  const toLocaleStringSpy = vi
-    .spyOn(Date.prototype, 'toLocaleString')
-    .mockReturnValue('absolute timestamp');
-  const timestamp = Date.UTC(2026, 5, 17, 23, 59, 59);
-  const resetTimestamp = Date.UTC(2026, 5, 18, 0, 1, 0);
-
-  const { rerender } = render(
-    <div data-version="first">
-      <RelativeTime ts={timestamp} />
-      <ResetCountdown ts={resetTimestamp} />
-    </div>,
-  );
-
-  expect(toLocaleStringSpy).toHaveBeenCalledTimes(2);
-
-  rerender(
-    <div data-version="second">
-      <RelativeTime ts={timestamp} />
-      <ResetCountdown ts={resetTimestamp} />
-    </div>,
-  );
-
-  expect(toLocaleStringSpy).toHaveBeenCalledTimes(2);
 });

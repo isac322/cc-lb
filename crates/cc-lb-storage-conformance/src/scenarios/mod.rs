@@ -1,4 +1,5 @@
 pub mod anthropic_compatibility_kv_store;
+pub mod async_job_settlement_store;
 pub mod atomicity;
 pub mod cache_keepalive_session_reads;
 pub mod federation_store;
@@ -18,6 +19,7 @@ pub mod storage_roundtrips;
 pub mod storage_roundtrips_cache_split;
 pub mod storage_roundtrips_latency_stages;
 pub mod storage_roundtrips_upstream_diagnostics;
+pub mod upstream_affinity_store;
 pub mod upstream_api_key_stop_store;
 pub mod upstream_api_key_store;
 pub mod upstream_rate_limit_store;

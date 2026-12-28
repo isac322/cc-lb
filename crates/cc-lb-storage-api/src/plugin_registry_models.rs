@@ -102,9 +102,10 @@ impl WasmRegistryEntry {
             refcount,
             revision: 0,
             kind: BUILTIN_PLUGIN_KIND_FILTER.to_owned(),
-            description: "Prefer subscription/OAuth upstreams while quota appears alive."
+            description: "Prefer available subscriptions and reuse matching Gemini inputs."
                 .to_owned(),
-            usage: "Attach to router chains before API-key fallback filters.".to_owned(),
+            usage: "Place restrictions before this filter. It can select a single subscription."
+                .to_owned(),
             hook_metadata: builtin_filter_hook_metadata(),
             is_builtin: true,
             metadata: Some(builtin_metadata_for_subscription_preference()),
@@ -131,7 +132,7 @@ fn builtin_filter_hook_metadata() -> BTreeMap<String, HookMetadata> {
 
 fn builtin_metadata_for_subscription_preference() -> PluginMetadata {
     PluginMetadata {
-        purpose: "Prefer subscription/OAuth upstreams while quota appears alive; use API-key upstreams only when subscription candidates are exhausted.".to_owned(),
+        purpose: "Prefer subscriptions with remaining quota. For Gemini generation, prefer the remaining API keys with the most expected cached input after all filters run.".to_owned(),
         keeps: "OAuth candidates whose subscription quota is not clearly exhausted, or API-key candidates when every OAuth candidate is exhausted.".to_owned(),
         drops: "API-key candidates while at least one OAuth candidate appears alive; exhausted OAuth candidates when API-key fallback is available.".to_owned(),
         empty_behavior: "Never drops everything. If no API-key fallback exists, exhausted OAuth candidates pass through so the upstream/provider returns the authoritative result.".to_owned(),
@@ -139,6 +140,7 @@ fn builtin_metadata_for_subscription_preference() -> PluginMetadata {
             "OAuth and API-key candidates, OAuth quota alive → keep OAuth candidates only.".to_owned(),
             "OAuth and API-key candidates, every OAuth quota exhausted → keep API-key candidates only.".to_owned(),
             "Only API-key candidates → keep API-key candidates.".to_owned(),
+            "Gemini API keys only → prefer the best matching prefix. Equal estimates follow the terminal strategy.".to_owned(),
         ],
     }
 }

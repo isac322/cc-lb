@@ -1453,7 +1453,7 @@ async fn backend_codex_realtime_v3_live_supports_standalone_sideband_and_pinning
     .await;
     let key = &server.managed_key.plaintext;
 
-    // Unauthenticated `/live` and `/live/{call_id}` (including traversal paths) reject with 401 before upstream contact.
+    // Unauthenticated `/live` and `/live/{call_id}` reject with 401 before upstream contact.
     for path in [
         "/openai/backend-api/codex/live",
         "/openai/backend-api/codex/live/rtc_codex_1",
@@ -1473,7 +1473,7 @@ async fn backend_codex_realtime_v3_live_supports_standalone_sideband_and_pinning
         "unexpected upstream requests: {unexpected:?}"
     );
 
-    // Authenticated traversal/invalid call_id returns 400 and unknown call_id returns 404 before upstream contact.
+    // Authenticated invalid and unknown call_id return 404 before upstream contact.
     let mut bad_call_req = format!(
         "ws://{}/openai/backend-api/codex/live/..%2fadmin",
         server.proxy_addr
@@ -1486,7 +1486,7 @@ async fn backend_codex_realtime_v3_live_supports_standalone_sideband_and_pinning
     let bad_err = tokio_tungstenite::connect_async(bad_call_req)
         .await
         .expect_err("invalid call_id must fail");
-    assert!(bad_err.to_string().contains("400"), "{bad_err}");
+    assert!(bad_err.to_string().contains("404"), "{bad_err}");
 
     let mut missing_call_req = format!(
         "ws://{}/openai/backend-api/codex/live/rtc_missing",

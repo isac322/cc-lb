@@ -165,7 +165,9 @@ One new observation recorded with this change: an upstream refusal
 (`stop_reason: "refusal"`) or `model_context_window_exceeded` arrives as an
 HTTP 200, so the row records status 200 with a non-null `error_code`
 (`upstream_refusal` / `upstream_context_window_exceeded`), following the
-existing `upstream_stream_error` convention.
+existing `upstream_stream_error` convention. Gemini safety and policy
+`finishReason` values are recorded as `upstream_refusal`, and its other
+abnormal ones as `upstream_abnormal_stop`.
 
 ### Amendment (2026-09-22): authentication boundary on the observation guarantee
 

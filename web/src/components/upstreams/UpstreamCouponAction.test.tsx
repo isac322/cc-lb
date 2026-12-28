@@ -2,7 +2,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   act,
   cleanup,
-  fireEvent,
   render,
   renderHook,
   screen,
@@ -13,12 +12,8 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { Toaster } from 'sonner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { QuotaSnapshot, UpstreamOAuthStatusResponse } from '../../lib/api';
-import {
-  type CouponInventoryResponse,
-  couponInventoryForUpstream,
-  useUpstreamCouponInventory,
-} from '../../lib/couponInventory';
+import type { UpstreamOAuthStatusResponse } from '../../lib/api';
+import { useUpstreamCouponInventory } from '../../lib/couponInventory';
 import {
   clearPendingLimitResetOp,
   LIMIT_RESET_CLAIM_MUTATION_KEY,
@@ -27,15 +22,17 @@ import {
   loadPendingLimitResetOp,
 } from '../../lib/limitResets';
 import type { Upstream } from '../../lib/queries';
-import {
-  buildUpstreamUsageRows,
-  type UpstreamUsageData,
-  UpstreamUsageTable,
-} from './UpstreamUsageTable';
+import { upstreamStatesOf } from '../../lib/test-utils/upstream-states';
+import { UpstreamLimits } from '../../overview/UpstreamLimits';
+
+vi.mock('../../lib/hooks/useUpstreamStates', () => ({
+  useUpstreamStates: () => upstreamStatesOf(),
+}));
 
 // Navigation is unrelated to action ownership; all query, action, modal and
 // mutation lifecycle code stays real. Only HTTP responses are controlled below.
 vi.mock('@tanstack/react-router', () => ({
+  useRouter: () => undefined,
   Link: ({
     to,
     search,
@@ -55,9 +52,7 @@ vi.mock('@tanstack/react-router', () => ({
   ),
 }));
 
-const ACTION_STATUS_PATH =
-  /^\/admin\/v1\/upstreams\/([^/]+)\/(oauth\/status|limit-resets)$/;
-const CONFIRM_ACTION_NAME = /^(Reset quota|Use coupon)$/;
+const CONFIRM = 'Use 1 limit reset';
 const TARGET = 'pending-reset-target';
 const clients: QueryClient[] = [];
 
@@ -126,226 +121,180 @@ function jsonResponse(value: unknown) {
   });
 }
 
-function snapshot(utilization: number): QuotaSnapshot {
-  return {
-    window: '7d',
-    state: 'fresh',
-    source: 'api',
-    utilization,
-    status: null,
-    resets_at_unix_secs: Math.floor(Date.now() / 1000) + 24 * 3600,
-    surpassed_threshold: false,
-    representative_claim: null,
-    disabled_reason: null,
-    extra_usage_enabled: null,
-    extra_usage_monthly_limit: null,
-    extra_usage_used_credits: null,
-    observed_at_unix_millis: Date.now(),
-    age_secs: 0,
-  };
+const target: Upstream = {
+  id: TARGET,
+  name: TARGET,
+  kind: 'anthropic_oauth',
+  enabled: true,
+  base_url: null,
+  spec_revision: 1,
+  warmup_enabled: false,
+  warmup_dialect_plugin: null,
+  status: {
+    last_apply_error: null,
+    last_apply_at_unix_secs: null,
+    last_warmup_at_unix_secs: null,
+  },
+};
+const other: Upstream = { ...target, id: 'other', name: 'other' };
+
+/** The table measures itself; jsdom has no layout. */
+function layOut() {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+    new DOMRect(0, 0, 1200, 600),
+  );
 }
 
-function usageData(targetUtilization: number): UpstreamUsageData {
-  const upstreams: Upstream[] = [
-    TARGET,
-    ...Array.from({ length: 8 }, (_, index) => `other-${index}`),
-  ].map((id) => ({
-    id,
-    name: id,
-    kind: 'anthropic_oauth',
-    enabled: true,
-    base_url: null,
-    spec_revision: 1,
-    warmup_enabled: false,
-    warmup_dialect_plugin: null,
-    status: {
-      last_apply_error: null,
-      last_apply_at_unix_secs: null,
-      last_warmup_at_unix_secs: null,
-    },
-  }));
-  const fleet: CouponInventoryResponse = {
-    upstreams: [{ upstream_id: TARGET, ...resetInventory }],
-  };
-  return {
-    rows: buildUpstreamUsageRows({
-      upstreams,
-      latest: {
-        now_unix_secs: Math.floor(Date.now() / 1000),
-        max_staleness_secs: 300,
-        upstreams: upstreams.map((upstream) => ({
-          upstream_id: upstream.id,
-          upstream_name: upstream.name,
-          windows: [snapshot(upstream.id === TARGET ? targetUtilization : 0.5)],
-        })),
-      },
-      status: upstreams.map((upstream) => ({
-        id: upstream.id,
-        status: 'active',
-        last_apply_error: null,
-      })),
-      nudges: new Map(),
-      usageByUpstreamId: new Map(),
-    }),
-    coupons: new Map(
-      upstreams.map((upstream) => [
-        upstream.id,
-        couponInventoryForUpstream({ upstream, fleet, nowMs: Date.now() }),
-      ]),
-    ),
-    couponsLoading: false,
-    isLoading: false,
-    quotaPending: false,
-    statusPending: false,
-    usagePending: false,
-    quotaError: false,
-    quotaDenied: false,
-  };
+function surface(client: QueryClient, upstreams: readonly Upstream[]) {
+  return (
+    <QueryClientProvider client={client}>
+      <UpstreamLimits
+        states={[...upstreamStatesOf(upstreams).byId.values()]}
+        provider="anthropic"
+        range="24h"
+      />
+      <Toaster />
+    </QueryClientProvider>
+  );
 }
+
+function newClient() {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: Infinity },
+      mutations: { retry: false, gcTime: Infinity },
+    },
+  });
+  clients.push(client);
+  return client;
+}
+
+function answer(path: string, left: number): Response | null {
+  if (path === '/admin/v1/upstreams/limit-resets')
+    return jsonResponse({
+      upstreams: [target, other].map(({ id }) => ({
+        ...resetInventory,
+        upstream_id: id,
+        cedar_ember: {
+          ...resetInventory.cedar_ember,
+          grants: left > 0 ? resetInventory.cedar_ember?.grants : [],
+        },
+      })),
+    });
+  const [, id, what] =
+    /^\/admin\/v1\/upstreams\/([^/]+)\/(oauth\/status|limit-resets)$/.exec(
+      path,
+    ) ?? [];
+  if (what === 'oauth/status')
+    return jsonResponse({ ...credential, upstream_id: id });
+  if (what === 'limit-resets') return jsonResponse(resetInventory);
+  if (path.endsWith('/limit-resets/history?limit=100'))
+    return jsonResponse({ items: [], has_more: false, limit: 100 });
+  // Spend and credits are not what these tests are about.
+  if (path.startsWith('/admin/v1/dashboard/'))
+    return new Response('{}', { status: 503 });
+  return null;
+}
+
+const opener = (name: string) =>
+  screen.findByRole('button', {
+    name: `1 limit reset left for ${name}, use one`,
+  });
 
 afterEach(() => {
   cleanup();
   for (const client of clients.splice(0)) client.clear();
   clearPendingLimitResetOp(TARGET);
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
-describe('Overview coupon action lifetime', () => {
+describe('limit reset opened from the provider page', () => {
   it.each(['reset', 'unknown'] as const)(
-    'keeps a pending claim and its %s outcome when quota polling hides its row',
+    'keeps a running reset and its %s outcome when polls drop its row',
     async (result) => {
-      clearPendingLimitResetOp(TARGET);
+      layOut();
       const user = userEvent.setup();
-      const client = new QueryClient({
-        defaultOptions: {
-          queries: { retry: false, gcTime: Infinity },
-          mutations: { retry: false, gcTime: Infinity },
-        },
-      });
-      clients.push(client);
+      const client = newClient();
       const { promise: pendingClaim, resolve: resolveClaim } =
         Promise.withResolvers<Response>();
-      const claimRequests: RequestInit[] = [];
+      const claims: RequestInit[] = [];
+      let left = 1;
       vi.stubGlobal(
         'fetch',
         vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
           const path = String(input);
-          if (
-            path === `/admin/v1/upstreams/${TARGET}/limit-resets/claim` &&
-            init?.method === 'POST'
-          ) {
-            claimRequests.push(init);
+          if (path.endsWith('/claim') && init?.method === 'POST') {
+            claims.push(init);
             return pendingClaim;
           }
-          if (path === `/admin/v1/upstreams/${TARGET}/oauth/status`)
-            return jsonResponse(credential);
-          if (path === `/admin/v1/upstreams/${TARGET}/limit-resets`)
-            return jsonResponse(resetInventory);
-          throw new Error(
-            `Unexpected HTTP request: ${init?.method ?? 'GET'} ${path}`,
-          );
+          const response = answer(path, left);
+          if (!response) throw new Error(`Unexpected HTTP request: ${path}`);
+          return response;
         }),
       );
-      const surface = (data: UpstreamUsageData) => (
-        <QueryClientProvider client={client}>
-          <UpstreamUsageTable collapsedRows={8} data={data} />
-          <Toaster />
-        </QueryClientProvider>
-      );
-      const view = render(surface(usageData(1)));
-      const otherTrigger = screen.getByRole('button', {
-        name: 'Coupons for other-0: unknown',
-      });
+      const view = render(surface(client, [target, other]));
       try {
-        expect(screen.getAllByTestId('upstream-usage-row')).toHaveLength(8);
-        expect(
-          within(screen.getAllByTestId('upstream-usage-row')[0]!).getByRole(
-            'button',
-            {
-              name: new RegExp(`^Coupons for ${TARGET}: 1`),
-            },
-          ),
-        ).toBeTruthy();
-        await user.click(
-          screen.getByRole('button', {
-            name: new RegExp(`^Coupons for ${TARGET}: 1`),
-          }),
-        );
-        const dialog = await screen.findByRole('dialog');
-        const confirm = within(dialog).getByRole('button', {
-          name: CONFIRM_ACTION_NAME,
+        await user.click(await opener(TARGET));
+        const dialog = await screen.findByRole('alertdialog');
+        const confirm = within(dialog).getByRole<HTMLButtonElement>('button', {
+          name: CONFIRM,
         });
-        await waitFor(() =>
-          expect(confirm.hasAttribute('disabled')).toBe(false),
-        );
+        await waitFor(() => expect(confirm.disabled).toBe(false));
         await user.click(confirm);
-        await waitFor(() => expect(claimRequests).toHaveLength(1));
-        // Even a programmatic activation cannot replace an open operation owner.
-        fireEvent.click(otherTrigger);
-        expect(
-          within(screen.getByRole('dialog')).getByText(TARGET),
-        ).toBeTruthy();
+        await waitFor(() => expect(claims).toHaveLength(1));
         expect(loadPendingLimitResetOp(TARGET)?.grant_id).toBe('one-reset');
+
+        // Neither Escape nor another row may take a running reset off screen.
         await user.keyboard('{Escape}');
-        expect(screen.queryByRole('dialog')).not.toBeNull();
-        expect(
-          client.isMutating({ mutationKey: LIMIT_RESET_CLAIM_MUTATION_KEY }),
-        ).toBe(1);
+        act(() =>
+          screen
+            .getByLabelText('1 limit reset left for other, use one')
+            .click(),
+        );
+        const title = `Use a limit reset on ${TARGET}?`;
+        expect(screen.getByRole('alertdialog', { name: title })).toBe(dialog);
 
-        // A concurrent quota observation changes rank before the POST answers.
-        // This must remove the list row without destroying its operation owner.
-        view.rerender(surface(usageData(0)));
-        expect(screen.getAllByTestId('upstream-usage-row')).toHaveLength(8);
-        for (const row of screen.getAllByTestId('upstream-usage-row')) {
+        // The count polls to zero, then the row itself goes.
+        left = 0;
+        await act(() =>
+          client.invalidateQueries({ queryKey: ['limit-resets'] }),
+        );
+        await waitFor(() =>
           expect(
-            within(row).queryByRole('button', {
-              name: new RegExp(`^Coupons for ${TARGET}: 1`),
-            }),
-          ).toBeNull();
-        }
+            screen.queryByLabelText(/^1 limit reset left for other/),
+          ).toBeNull(),
+        );
+        view.rerender(surface(client, [other]));
+        expect(screen.getByRole('alertdialog', { name: title })).toBe(dialog);
         expect(
           client.isMutating({ mutationKey: LIMIT_RESET_CLAIM_MUTATION_KEY }),
         ).toBe(1);
-        expect.soft(screen.queryByRole('dialog')).not.toBeNull();
-        expect(loadPendingLimitResetOp(TARGET)).not.toBeNull();
-
-        // Loading or temporarily empty list data must not own the overlay either.
-        view.rerender(surface({ ...usageData(0), isLoading: true, rows: [] }));
-        expect(screen.queryByRole('dialog')).not.toBeNull();
-        view.rerender(surface({ ...usageData(0), rows: [] }));
-        expect(screen.queryByRole('dialog')).not.toBeNull();
 
         await act(async () => {
           resolveClaim(jsonResponse({ ...successfulReset, result }));
         });
         await waitFor(() =>
           expect(
-            client.isMutating({
-              mutationKey: LIMIT_RESET_CLAIM_MUTATION_KEY,
-            }),
+            client.isMutating({ mutationKey: LIMIT_RESET_CLAIM_MUTATION_KEY }),
           ).toBe(0),
         );
-        expect(claimRequests).toHaveLength(1);
         if (result === 'reset') {
-          expect.soft(loadPendingLimitResetOp(TARGET)).toBeNull();
-          expect(
-            await screen.findByText(
-              'Reset completed. Usage reloaded from the provider.',
-            ),
-          ).toBeTruthy();
-          await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-          expect(screen.queryByText('Reset not confirmed')).toBeNull();
+          expect(await screen.findByText(/^Limits for .+ reset$/)).toBeTruthy();
+          expect(loadPendingLimitResetOp(TARGET)).toBeNull();
+          await waitFor(() =>
+            expect(screen.queryByRole('alertdialog')).toBeNull(),
+          );
         } else {
           expect(loadPendingLimitResetOp(TARGET)).not.toBeNull();
-          const unresolvedDialog = await screen.findByRole('dialog');
-          const repeatAction = within(unresolvedDialog).queryByRole('button', {
-            name: CONFIRM_ACTION_NAME,
+          const unresolved = await screen.findByRole('alertdialog', {
+            name: `Was a limit reset used on ${TARGET}?`,
           });
           expect(
-            repeatAction === null || repeatAction.hasAttribute('disabled'),
-          ).toBe(true);
-          expect(claimRequests).toHaveLength(1);
+            within(unresolved).queryByRole('button', { name: CONFIRM }),
+          ).toBeNull();
         }
+        expect(claims).toHaveLength(1);
       } finally {
         await act(async () => {
           resolveClaim(jsonResponse(successfulReset));
@@ -353,85 +302,37 @@ describe('Overview coupon action lifetime', () => {
       }
     },
   );
-  it('closes, reopens, and switches upstreams without submitting a claim', async () => {
+
+  it('closes, reopens and switches upstreams without using a reset', async () => {
+    layOut();
     const user = userEvent.setup();
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
-    });
-    clients.push(client);
     const requests: string[] = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const path = String(input);
         requests.push(path);
-        if (
-          path.endsWith('/limit-resets/history?limit=100') &&
-          init?.method !== 'POST'
-        )
-          return jsonResponse({ items: [], has_more: false, limit: 100 });
-        const match = ACTION_STATUS_PATH.exec(path);
-        if (init?.method === 'POST' || !match) {
-          throw new Error(
-            `Unexpected HTTP request: ${init?.method ?? 'GET'} ${path}`,
-          );
-        }
-        return jsonResponse(
-          match[2] === 'oauth/status'
-            ? { ...credential, upstream_id: match[1] }
-            : resetInventory,
-        );
+        const response = init?.method === 'POST' ? null : answer(path, 1);
+        if (!response) throw new Error(`Unexpected HTTP request: ${path}`);
+        return response;
       }),
     );
-    render(
-      <QueryClientProvider client={client}>
-        <UpstreamUsageTable data={usageData(1)} />
-      </QueryClientProvider>,
-    );
-    const targetTrigger = screen.getByRole('button', {
-      name: new RegExp(`^Coupons for ${TARGET}: 1`),
-    });
-    const otherTrigger = screen.getByRole('button', {
-      name: 'Coupons for other-0: unknown',
-    });
-    for (const [trigger, name] of [
-      [targetTrigger, TARGET],
-      [targetTrigger, TARGET],
-      [otherTrigger, 'other-0'],
-    ] as const) {
+    render(surface(newClient(), [target, other]));
+    for (const name of [TARGET, TARGET, 'other']) {
+      const trigger = await opener(name);
       await user.click(trigger);
-      const dialog = await screen.findByRole('dialog');
-      expect(within(dialog).getByText(name)).toBeTruthy();
-      if (name === TARGET) {
-        await waitFor(() =>
-          expect(
-            within(dialog)
-              .getByRole('button', { name: CONFIRM_ACTION_NAME })
-              .hasAttribute('disabled'),
-          ).toBe(false),
-        );
-        await user.click(
-          within(dialog).getByRole('button', { name: 'History' }),
-        );
-        const history = await screen.findByRole('dialog', {
-          name: 'Reset activity',
-        });
-        await waitFor(() =>
-          expect(history.contains(document.activeElement)).toBe(true),
-        );
-        expect(document.activeElement).not.toBe(trigger);
-        await user.tab();
-        expect(history.contains(document.activeElement)).toBe(true);
-      } else {
-        expect(
-          await screen.findByRole('dialog', { name: 'Reset activity' }),
-        ).toBeTruthy();
-        expect(
-          within(screen.getByRole('dialog')).queryByRole('button', {
-            name: CONFIRM_ACTION_NAME,
-          }),
-        ).toBeNull();
-      }
+      const dialog = await screen.findByRole('alertdialog', {
+        name: `Use a limit reset on ${name}?`,
+      });
+      await user.click(
+        within(dialog).getByRole('button', { name: 'Past limit resets' }),
+      );
+      const history = await screen.findByRole('dialog', {
+        name: 'Past limit resets',
+      });
+      await waitFor(() =>
+        expect(history.contains(document.activeElement)).toBe(true),
+      );
       await user.keyboard('{Escape}');
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       await waitFor(() => expect(document.activeElement).toBe(trigger));

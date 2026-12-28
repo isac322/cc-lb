@@ -107,6 +107,7 @@ impl Fixture {
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,
+                muse: None,
             },
         );
         self.storage
@@ -403,6 +404,7 @@ async fn dynamic_factory_catalog_retains_profile_metadata_prefix_and_stored_over
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["openid".to_owned()],
                 never_refresh: false,
+                muse: None,
             };
             fixture
                 .storage

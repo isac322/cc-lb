@@ -18,8 +18,8 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
         sqlx::query(
             "INSERT INTO upstream_subscription_metadata_v1 \
              (upstream_id, organization_uuid, organization_role, workspace_role, observed_at_unix_millis, \
-              last_error, raw_roles, raw_bootstrap) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+              last_error, raw_roles, account_email, raw_bootstrap) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
              ON CONFLICT (upstream_id) DO UPDATE SET \
               organization_uuid = EXCLUDED.organization_uuid, \
               organization_role = EXCLUDED.organization_role, \
@@ -27,6 +27,7 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
               observed_at_unix_millis = EXCLUDED.observed_at_unix_millis, \
               last_error = EXCLUDED.last_error, \
               raw_roles = EXCLUDED.raw_roles, \
+              account_email = EXCLUDED.account_email, \
               raw_bootstrap = EXCLUDED.raw_bootstrap",
         )
         .bind(record.upstream_id)
@@ -36,6 +37,7 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
         .bind(record.observed_at_unix_millis)
         .bind(&record.last_error)
         .bind(&record.raw_roles)
+        .bind(&record.account_email)
         .bind(&record.raw_bootstrap)
         .execute(&mut *tx)
         .await
@@ -84,7 +86,7 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
         }
         let current = sqlx::query(
             "SELECT upstream_id, organization_uuid, organization_role, workspace_role, observed_at_unix_millis, \
-             last_error, raw_roles, raw_bootstrap \
+             last_error, raw_roles, account_email, raw_bootstrap \
              FROM upstream_subscription_metadata_v1 WHERE upstream_id = $1 FOR UPDATE",
         )
         .bind(record.upstream_id)
@@ -99,8 +101,8 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
         let query = if expected_metadata.is_some() {
             "INSERT INTO upstream_subscription_metadata_v1 \
              (upstream_id, organization_uuid, organization_role, workspace_role, observed_at_unix_millis, \
-              last_error, raw_roles, raw_bootstrap) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+              last_error, raw_roles, account_email, raw_bootstrap) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
              ON CONFLICT (upstream_id) DO UPDATE SET \
               organization_uuid = EXCLUDED.organization_uuid, \
               organization_role = EXCLUDED.organization_role, \
@@ -108,14 +110,15 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
               observed_at_unix_millis = EXCLUDED.observed_at_unix_millis, \
               last_error = EXCLUDED.last_error, \
               raw_roles = EXCLUDED.raw_roles, \
+              account_email = EXCLUDED.account_email, \
               raw_bootstrap = EXCLUDED.raw_bootstrap"
         } else {
             // FOR UPDATE cannot lock a missing row. A publisher may insert
             // after the read; never overwrite that publication on conflict.
             "INSERT INTO upstream_subscription_metadata_v1 \
              (upstream_id, organization_uuid, organization_role, workspace_role, observed_at_unix_millis, \
-              last_error, raw_roles, raw_bootstrap) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+              last_error, raw_roles, account_email, raw_bootstrap) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
              ON CONFLICT (upstream_id) DO NOTHING"
         };
         let written = sqlx::query(query)
@@ -126,6 +129,7 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
             .bind(record.observed_at_unix_millis)
             .bind(&record.last_error)
             .bind(&record.raw_roles)
+            .bind(&record.account_email)
             .bind(&record.raw_bootstrap)
             .execute(&mut *tx)
             .await
@@ -148,7 +152,7 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
     ) -> StorageResult<Option<UpstreamSubscriptionMetadataRecord>> {
         let row = sqlx::query(
             "SELECT upstream_id, organization_uuid, organization_role, workspace_role, observed_at_unix_millis, \
-             last_error, raw_roles, raw_bootstrap \
+             last_error, raw_roles, account_email, raw_bootstrap \
              FROM upstream_subscription_metadata_v1 WHERE upstream_id = $1",
         )
         .bind(upstream_id)
@@ -163,7 +167,7 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
     ) -> StorageResult<Vec<UpstreamSubscriptionMetadataRecord>> {
         let rows = sqlx::query(
             "SELECT upstream_id, organization_uuid, organization_role, workspace_role, observed_at_unix_millis, \
-             last_error, raw_roles, raw_bootstrap \
+             last_error, raw_roles, account_email, raw_bootstrap \
              FROM upstream_subscription_metadata_v1 ORDER BY upstream_id ASC",
         )
         .fetch_all(&self.pool)
@@ -187,6 +191,14 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
                  SELECT unnest($2::uuid[]), false \
              ) \
              SELECT s.upstream_id, o.organization_type, o.rate_limit_tier, \
+                    CASE WHEN m.account_email IS NOT NULL THEN NULLIF(m.account_email, '') \
+                         WHEN NOT EXISTS ( \
+                             SELECT 1 FROM upstream_subscription_metadata_v1 peer \
+                             JOIN upstream_spec_v1 spec \
+                                 ON spec.id = peer.upstream_id AND spec.deleted_at IS NULL \
+                             WHERE peer.organization_uuid = m.organization_uuid \
+                               AND peer.upstream_id <> m.upstream_id \
+                         ) THEN o.account_email END AS account_email, \
                     CASE WHEN NOT s.is_anthropic THEN m.raw_bootstrap END AS raw_bootstrap \
              FROM selected s \
              JOIN upstream_subscription_metadata_v1 m ON m.upstream_id = s.upstream_id \
@@ -204,6 +216,7 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
                     upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,
                     organization_type: row.try_get("organization_type").map_err(map_sqlx_error)?,
                     rate_limit_tier: row.try_get("rate_limit_tier").map_err(map_sqlx_error)?,
+                    account_email: row.try_get("account_email").map_err(map_sqlx_error)?,
                     raw_bootstrap: row.try_get("raw_bootstrap").map_err(map_sqlx_error)?,
                 })
             })
@@ -222,6 +235,7 @@ fn row_to_record(row: PgRow) -> StorageResult<UpstreamSubscriptionMetadataRecord
             .map_err(map_sqlx_error)?,
         last_error: row.try_get("last_error").map_err(map_sqlx_error)?,
         raw_roles: row.try_get("raw_roles").map_err(map_sqlx_error)?,
+        account_email: row.try_get("account_email").map_err(map_sqlx_error)?,
         raw_bootstrap: row.try_get("raw_bootstrap").map_err(map_sqlx_error)?,
     })
 }

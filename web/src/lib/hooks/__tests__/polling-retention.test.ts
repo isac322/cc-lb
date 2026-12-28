@@ -318,7 +318,7 @@ describe('pool history persisted predecessor lookback', () => {
     client.clear();
   });
 
-  test.each(['anthropic', 'openai', 'gemini', 'xai'] as const)(
+  test.each(['anthropic', 'openai', 'gemini', 'xai', 'muse'] as const)(
     'requests exact 7d Overview history against the server clock for %s',
     async (provider) => {
       const requests = installDeferredFetch();

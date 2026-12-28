@@ -143,6 +143,17 @@ impl UpstreamSubscriptionMetadataStore for SqliteStorage {
                          THEN organization ->> '$.organization_type' END AS organization_type, \
                     CASE WHEN json_type(organization, '$.rate_limit_tier') = 'text' \
                          THEN organization ->> '$.rate_limit_tier' END AS rate_limit_tier, \
+                    CASE WHEN json_type(payload, '$.account_email') = 'text' \
+                         THEN NULLIF(payload ->> '$.account_email', '') \
+                         WHEN json_type(organization, '$.account_email') = 'text' AND NOT EXISTS ( \
+                             SELECT 1 FROM upstream_subscription_metadata_v1 peer \
+                             JOIN upstream_spec_v1 spec \
+                                 ON spec.id = peer.upstream_id AND spec.deleted_at IS NULL \
+                             WHERE CASE WHEN json_valid(peer.payload) \
+                                        THEN peer.payload ->> '$.organization_uuid' END \
+                                   = joined.payload ->> '$.organization_uuid' \
+                               AND peer.upstream_id <> joined.upstream_id \
+                         ) THEN organization ->> '$.account_email' END AS account_email, \
                     CASE WHEN NOT is_anthropic AND json_type(payload, '$.raw_bootstrap') = 'text' \
                          THEN payload ->> '$.raw_bootstrap' END AS raw_bootstrap \
              FROM joined",
@@ -161,6 +172,7 @@ impl UpstreamSubscriptionMetadataStore for SqliteStorage {
                     })?,
                     organization_type: row.try_get("organization_type").map_err(map_sqlx_error)?,
                     rate_limit_tier: row.try_get("rate_limit_tier").map_err(map_sqlx_error)?,
+                    account_email: row.try_get("account_email").map_err(map_sqlx_error)?,
                     raw_bootstrap: row.try_get("raw_bootstrap").map_err(map_sqlx_error)?,
                 })
             })

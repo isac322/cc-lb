@@ -16,6 +16,9 @@ import {
   orgSelected,
   PRODUCTION_WORKSPACE,
   pasteInto,
+  railSteps,
+  discardChanges,
+  connection,
   preflightWire,
   primaryButtons,
   recordPreflights,
@@ -30,83 +33,55 @@ const PREFLIGHT = '/admin/v1/upstreams/preflight';
 const BOUND_ID = 'wrkspc_01BoundWorkspaceZZ9q';
 
 test.describe('kind step and rail', () => {
-  test('UI-D-01 / UI-CP-05: Anthropic cards advance directly; Key has one primary action', async ({
+  test('UI-D-01 / UI-CP-05: choices advance directly; Key has one primary action', async ({
     page,
   }) => {
     await openUpstreams(page);
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
-    const dialog = page.getByRole('dialog', { name: 'New upstream' });
-    const providerHeading = dialog.getByRole('heading', {
-      name: 'Choose provider',
-    });
-    const kindHeading = dialog.getByRole('heading', { name: 'How to connect' });
-    const anthropic = dialog.getByRole('button', { name: /^Anthropic\b/ });
-    const apiKeyCard = dialog.getByRole('button', { name: /^API key\b/ });
+    const dialog = page.getByRole('dialog', { name: 'Add upstream' });
     const back = dialog.getByRole('button', { name: 'Back', exact: true });
-    const continueButton = dialog.getByRole('button', {
-      name: 'Continue',
-      exact: true,
-    });
-    const selectedCard = /(?:^|\s)border-accent(?:\s|$)/;
+    const provider = dialog.getByRole('heading', { name: 'Choose a provider' });
+    const anthropic = dialog.getByRole('button', { name: 'Anthropic' });
 
-    await expect(providerHeading).toBeVisible();
-    await expect(anthropic).toHaveClass(selectedCard);
-    await expect(currentRailStep(dialog)).toContainText(
-      /Provider.*Choose a provider/,
-    );
+    await expect(provider).toBeVisible();
+    await expect(currentRailStep(dialog)).toContainText('Provider');
     await expect(back).toHaveCount(0);
-    await expect(continueButton).toHaveCount(0);
     await expect(primaryButtons(dialog)).toHaveCount(0);
-
     await anthropic.click();
-    await expect(kindHeading).toBeVisible();
-    await expect(currentRailStep(dialog)).toContainText(
-      /Connect.*Choose a credential type/,
-    );
-    const kinds = dialog.getByRole('group', { name: 'How to connect' });
-    await expect(kinds.getByRole('button')).toHaveCount(3);
     await expect(
-      kinds.getByRole('button', { name: /^Subscription\b/ }),
-    ).toHaveClass(selectedCard);
-    await expect(apiKeyCard).toBeVisible();
-    await expect(
-      kinds.getByRole('button', { name: /^Workload identity \(WIF\)/ }),
+      dialog.getByRole('heading', { name: 'Sign in to Anthropic' }),
     ).toBeVisible();
-    await expect(continueButton).toHaveCount(0);
+    await expect(currentRailStep(dialog)).toContainText('Method');
+    await expect(dialog.getByRole('button', { name: /^Subscription/ })).toBeVisible();
+    // This server has no workload identity, so the choice says where to add one.
+    await expect(
+      dialog.getByRole('link', { name: 'Open workload identities' }),
+    ).toBeVisible();
     await expect(primaryButtons(dialog)).toHaveCount(0);
 
     await back.click();
-    await expect(providerHeading).toBeVisible();
-    await expect(currentRailStep(dialog)).toContainText(
-      /Provider.*Choose a provider/,
-    );
+    await expect(provider).toBeVisible();
     await anthropic.click();
-    await apiKeyCard.click();
+    await dialog.getByRole('button', { name: /^API key/ }).click();
     await expect(keyField(dialog)).toBeFocused();
-    await expect(currentRailStep(dialog)).toContainText(/Key.*Paste and check/);
-    await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(4);
-    const checkKey = dialog.getByRole('button', {
-      name: 'Check key',
-      exact: true,
-    });
+    await expect(currentRailStep(dialog)).toContainText('Key');
+    await expect(railSteps(dialog)).toHaveCount(4);
+    const checkKey = dialog.getByRole('button', { name: 'Check key', exact: true });
     await expect(checkKey).toBeDisabled();
     await keyField(dialog).fill(apiKey('cp05'));
     await expect(checkKey).toBeEnabled();
     await expect(primaryButtons(dialog)).toHaveText(['Check key']);
   });
 
-  test('UI-D-05: phones show one live step line instead of the rail', async ({
-    page,
-    routeEnvelope,
-  }) => {
+  test('UI-D-05: phones name the current step', async ({ page, routeEnvelope }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await routeEnvelope(PREFLIGHT, 200, orgNeedsWorkspace('ok'), 'POST');
     const dialog = await openApiKeyDialog(page);
-    await expect(dialog.locator('ol[aria-label="Steps"]')).toBeHidden();
-    const line = dialog.locator('[aria-live="polite"][aria-atomic="true"]');
-    await expect(line).toHaveText('Step 3 of 4 · Key');
+    await expect(dialog.getByText('Step 3 of 4, Key', { exact: true })).toBeVisible();
     await pasteInto(keyField(dialog), apiKey('d05'));
-    await expect(line).toHaveText('Step 4 of 5 · Workspace');
+    await expect(
+      dialog.getByText('Step 4 of 5, Workspace', { exact: true }),
+    ).toBeVisible();
   });
 });
 
@@ -146,14 +121,14 @@ test.describe('key step', () => {
     [
       'UI-D-07',
       'sk-ant-admin01-adminKeyBody0123456789',
-      "This is an Admin key — it manages the org and can't call models.",
-      'Use a standard API key → get inference.',
+      "This is an Admin key. It manages the organization and can't call models.",
+      'Use a standard API key instead.',
     ],
     [
       'UI-D-08',
       'sk-ant-api01-enterpriseKeyBody012345',
-      "This is an Enterprise management key — it can't call models.",
-      'Use a Console API key → paste it here.',
+      "This is an Enterprise management key. It can't call models.",
+      'Use an API key from Console instead.',
     ],
   ] as const) {
     test(`${id}: gated on the Anthropic host with no request`, async ({
@@ -190,11 +165,11 @@ test.describe('key step', () => {
     await pasteInto(keyField(dialog), 'sk-ant-oat01-oauthTokenBody012345');
     await expect(
       dialog.getByText(
-        'That is an OAuth token, not an API key — it expires and cc-lb cannot refresh it.',
+        'That is a sign-in token, not an API key. It expires and cc-lb cannot renew it.',
       ),
     ).toBeVisible();
     await expect(dialog.getByRole('alert')).toContainText(
-      'Sign in with Claude → get a managed session.',
+      'Sign in with Claude instead, so cc-lb can renew it.',
     );
     await expect(primaryButtons(dialog)).toHaveText([
       'Sign in with Claude instead',
@@ -218,11 +193,11 @@ test.describe('key step', () => {
     await pasteInto(keyField(dialog), 'sk-ant-admin01-adminKeyCustomHost01');
     await expect(
       dialog.getByText(
-        "This is an Admin key — it manages the org and can't call models.",
+        "This is an Admin key. It manages the organization and can't call models.",
       ),
     ).toBeVisible();
     await expect(dialog.getByRole('alert')).toContainText(
-      'Use a standard API key → get inference.',
+      'Use a standard API key instead.',
     );
     expect(preflights).toHaveLength(1);
     // The server gate refuses before any probe (zero outbound, GATE-07).
@@ -253,7 +228,7 @@ test.describe('key step', () => {
     await pasteInto(keyField(dialog), apiKey('d12'));
     await expect(
       dialog.getByText(
-        "Anthropic rejected this key — check for a typo, or it's expired or deleted.",
+        'Anthropic rejected this key. Check for a typo, or whether it expired or was deleted.',
       ),
     ).toBeVisible();
     const alert = dialog.getByRole('alert');
@@ -278,7 +253,7 @@ test.describe('key step', () => {
       dialog.getByText('Your endpoint rejected this key.'),
     ).toBeVisible();
     await expect(dialog.getByRole('alert')).toHaveText(
-      'Check the key and Base URL → Check key.',
+      'Check the key and the base URL, then check the key again.',
     );
     await expect(
       dialog.getByRole('button', { name: 'How to create a key' }),
@@ -288,7 +263,7 @@ test.describe('key step', () => {
     ).toHaveCount(0);
   });
 
-  test('UI-D-14: count_tokens 403 → Save anyway → Key not verified', async ({
+  test('UI-D-14: count_tokens 403 → Continue without checking → Key not verified', async ({
     page,
     fake,
     toasts,
@@ -299,25 +274,26 @@ test.describe('key step', () => {
     await useCustomEndpoint(dialog, fake.url);
     await pasteInto(keyField(dialog), key);
     await expect(dialog.getByRole('alert')).toHaveText(
-      "Valid key, but Anthropic won't let it count tokens. Save anyway → add it unverified.",
+      'The key is valid, but your endpoint does not let it count tokens. Continue without checking to add it unverified.',
     );
     await expect(primaryButtons(dialog)).toHaveText(['Check key']);
-    await dialog.getByRole('button', { name: 'Save anyway' }).click();
+    await dialog.getByRole('button', { name: 'Continue without checking' }).click();
     await expect(
       dialog.getByRole('heading', { name: 'Key not verified' }),
     ).toBeVisible();
     await expect(
       dialog.getByText(
-        "Anthropic accepted the key but wouldn't let it count tokens. The upstream shows Key not verified until a re-check passes.",
+        'Your endpoint accepted the key but would not count tokens.',
       ),
     ).toBeVisible();
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
     await expect(dialog).toBeHidden();
-    await expect(page.getByText('Key not verified').first()).toBeVisible();
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
+    await expect(connection(page).getByText('Key not checked')).toBeVisible();
     expect(await toasts.errorCount()).toBe(0);
   });
 
-  test('UI-D-15: an unreachable endpoint → Try again → Save without checking', async ({
+  test('UI-D-15: an unreachable endpoint → Try again → Continue without checking', async ({
     page,
     toasts,
   }) => {
@@ -328,29 +304,22 @@ test.describe('key step', () => {
     await pasteInto(keyField(dialog), apiKey('d15'));
     const alert = dialog.getByRole('alert');
     await expect(alert).toHaveText(
-      "Couldn't reach your endpoint. Try again → check the key.",
+      "Couldn't reach your endpoint. Try again to check the key.",
     );
     await expect(primaryButtons(dialog)).toHaveText(['Try again']);
     await dialog.getByRole('button', { name: 'Try again' }).click();
     await expect.poll(() => preflights.length).toBe(2);
     await expect(alert).toBeVisible();
-    await dialog.getByRole('button', { name: 'Save without checking' }).click();
+    await dialog.getByRole('button', { name: 'Continue without checking' }).click();
     await expect(
-      dialog.getByText(
-        'The upstream shows Key not verified until a Re-check passes.',
-      ),
+      dialog.getByRole('heading', { name: 'Key not verified' }),
     ).toBeVisible();
-    await expect(dialog.getByText(/checks it again later/)).toHaveCount(0);
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
     await expect(dialog).toBeHidden();
     // Amended (CRT-08 wins): a skipped check makes zero outbound calls, so
     // the pane reads K2 "Key not checked yet", not K3.
-    await expect(
-      page.getByRole('status').filter({ hasText: 'Key not checked yet' }),
-    ).toBeVisible();
-    await expect(
-      page.getByTestId('api-key-access').getByRole('status'),
-    ).toHaveText('Key not verified');
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
+    await expect(connection(page).getByText('Key not checked')).toBeVisible();
     await expect(page.getByText('Last check failed')).toHaveCount(0);
     expect(await toasts.errorCount()).toBe(0);
   });
@@ -456,14 +425,14 @@ test.describe('workspace step and Finish', () => {
     await useCustomEndpoint(dialog, fake.url);
     await pasteInto(keyField(dialog), key);
     await expect(dialog.getByText('Key verified')).toBeVisible();
-    await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(4);
-    await expect(dialog.getByText('Key accepted')).toBeVisible();
+    await expect(railSteps(dialog)).toHaveCount(4);
+    await expect(dialog.getByText('Accepted by your endpoint')).toBeVisible();
     await expect(dialog.getByText('Fixed by the key')).toBeVisible();
     await expect(dialog.getByText('wrkspc_…ZZ9q')).toBeVisible();
-    await expect(dialog.getByText('Estimates only')).toBeVisible();
+    await expect(dialog.getByText('Estimated', { exact: true })).toBeVisible();
     await expect(
       dialog.getByText(
-        'Org checks (workspaces, usage reporting) need api.anthropic.com — usage stays estimated.',
+        'Usage stays estimated: reports need api.anthropic.com.',
       ),
     ).toBeVisible();
   });
@@ -482,16 +451,13 @@ test.describe('workspace step and Finish', () => {
     ).toBeVisible();
     await expect(
       dialog.getByText(
-        'This key can act in several workspaces — choose the one it bills.',
+        'Choose the workspace requests are billed to.',
       ),
-    ).toBeVisible();
-    await expect(
-      dialog.getByText('You can change this later in Access.'),
     ).toBeVisible();
     // Nothing is preselected: Continue waits for an explicit choice.
     const continueButton = dialog.getByRole('button', { name: 'Continue' });
     await expect(currentRailStep(dialog)).toContainText(
-      /Workspace.*Where requests bill/,
+      'Workspace',
     );
     await expect(continueButton).toBeDisabled();
     const sdk = uiSdkFor(page);
@@ -533,7 +499,7 @@ test.describe('workspace step and Finish', () => {
     await continueButton.click();
     await expect(dialog.getByText('Key verified')).toBeVisible();
     await expect(currentRailStep(dialog)).toContainText(
-      /Name & save.*Confirm what it can do/,
+      'Name',
     );
     await expect(primaryButtons(dialog)).toHaveText(['Add upstream']);
     expect(preflights.at(-1)).toEqual({
@@ -541,7 +507,6 @@ test.describe('workspace step and Finish', () => {
       workspace_id: PRODUCTION_WORKSPACE.id,
     });
     await expect(dialog.getByText('Production')).toBeVisible();
-    await expect(dialog.getByText('Change it later in Access')).toBeVisible();
     await expect(dialog.getByText('Reported by Anthropic')).toBeVisible();
     await expect(dialog.getByText('Service account')).toBeVisible();
   });
@@ -555,7 +520,7 @@ test.describe('workspace step and Finish', () => {
     await pasteInto(keyField(dialog), apiKey('d19'));
     await expect(
       dialog.getByText(
-        'This key can act in several workspaces — paste the one it bills.',
+        'Paste the ID of the workspace requests are billed to.',
       ),
     ).toBeVisible();
     await expect(dialog.getByPlaceholder('wrkspc_…')).toBeFocused();
@@ -593,7 +558,7 @@ test.describe('workspace step and Finish', () => {
     await pasteInto(keyField(dialog), key);
     await expect(
       dialog.getByText(
-        'Workspace lists need api.anthropic.com — paste the ID.',
+        'Workspace lists need api.anthropic.com. Paste the ID instead.',
       ),
     ).toBeVisible();
     await dialog.getByPlaceholder('wrkspc_…').fill(workspace);
@@ -601,7 +566,7 @@ test.describe('workspace step and Finish', () => {
     await expect(dialog.getByText('Key verified')).toBeVisible();
     await expect(
       dialog.getByText(
-        'Org checks (workspaces, usage reporting) need api.anthropic.com — usage stays estimated.',
+        'Usage stays estimated: reports need api.anthropic.com.',
       ),
     ).toBeVisible();
   });
@@ -616,7 +581,7 @@ test.describe('workspace step and Finish', () => {
     await pasteInto(keyField(dialog), apiKey('d21'));
     await expect(
       dialog.getByText(
-        "Anthropic didn't return the list — Re-check, or paste the ID.",
+        "Anthropic didn't return the list. Re-check, or paste the ID.",
       ),
     ).toBeVisible();
     expect(preflights).toHaveLength(1);
@@ -663,7 +628,7 @@ test.describe('workspace step and Finish', () => {
     const alert = dialog.getByRole('alert');
     await expect(alert).toHaveCount(1);
     await expect(alert).toHaveText(
-      `This key can't see workspace ${unknown} — check the id, or the key's account lacks access.`,
+      `This key can't see workspace ${unknown}. Check the ID, or whether the key's account has access.`,
     );
     await expect(input).toHaveValue(unknown);
     await expect(
@@ -686,20 +651,20 @@ test.describe('workspace step and Finish', () => {
     await page.getByRole('option', { name: /Production/ }).click();
     await routeEnvelope(PREFLIGHT, 200, orgSelected('denied'), 'POST');
     await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(dialog.getByText('Estimates only')).toBeVisible();
+    await expect(dialog.getByText('Estimated', { exact: true })).toBeVisible();
     await expect(
       dialog.getByText(
-        "Raise the linked account's org role → get reported usage.",
+        /org role to Admin/,
       ),
     ).toBeVisible();
 
     await dialog.getByRole('button', { name: 'Back' }).click();
     await routeEnvelope(PREFLIGHT, 200, orgSelected('error'), 'POST');
     await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(dialog.getByText('Estimates for now')).toBeVisible();
+    await expect(dialog.getByText('Estimated for now')).toBeVisible();
     await expect(
       dialog.getByText(
-        "Anthropic didn't answer the usage check. Re-check in Access → get reported usage.",
+        "Anthropic didn't answer the usage check. Re-check it later to get reported usage.",
       ),
     ).toBeVisible();
   });
@@ -746,7 +711,8 @@ test.describe('workspace step and Finish', () => {
       .poll(() => toasts.texts())
       .toContainEqual(expect.stringContaining('e2e-d26-key added'));
     expect(await toasts.errorCount()).toBe(0);
-    await expect(page.getByText('Key accepted').first()).toBeVisible();
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
+    await expect(page.getByText('Accepted by your endpoint').first()).toBeVisible();
     const row = (await liveUpstreams(adminApi)).find(
       (u) => u.name === 'e2e-d26-key',
     );
@@ -759,7 +725,9 @@ test.describe('workspace step and Finish', () => {
   test('UI-D-29: the Guide step', async ({ page }) => {
     const dialog = await openApiKeyDialog(page);
     await dialog.getByRole('button', { name: "Don't have a key?" }).click();
-    await expect(currentRailStep(dialog)).toContainText('Create the key');
+    await expect(
+      dialog.getByRole('heading', { name: 'Create the key' }),
+    ).toBeVisible();
     await expect(dialog.getByRole('radio')).toHaveCount(2);
     await expect(
       dialog.locator('label', { hasText: 'Full access' }),
@@ -774,17 +742,14 @@ test.describe('workspace step and Finish', () => {
     await expect(console).toHaveAttribute('target', '_blank');
     await expect(console).toHaveAttribute('rel', /noopener/);
     await expect(primaryButtons(dialog)).toHaveText([
-      'I created it — continue',
+      'I have the key',
     ]);
-    await expect(
-      dialog.getByRole('button', { name: 'Paste a key instead' }),
-    ).toBeVisible();
     // Entering from a rejection and continuing clears the rejected key.
-    await dialog.getByRole('button', { name: 'Paste a key instead' }).click();
+    await dialog.getByRole('button', { name: 'I have the key' }).click();
     await pasteInto(keyField(dialog), 'sk-ant-admin01-rejectedThenGuide0');
     await dialog.getByRole('button', { name: 'How to create a key' }).click();
     await dialog
-      .getByRole('button', { name: 'I created it — continue' })
+      .getByRole('button', { name: 'I have the key' })
       .click();
     await expect(keyField(dialog)).toHaveValue('');
   });
@@ -820,8 +785,11 @@ test.describe('workspace step and Finish', () => {
       if (index % 2 === 0) {
         await dialog.getByRole('button', { name: 'Cancel' }).click();
       } else {
-        await page.keyboard.press('Escape');
+                await page.keyboard.press('Escape');
       }
+      // Only an entered key is worth a question.
+      if (index === steps.length - 1) await discardChanges(page);
+
       await expect(dialog).toBeHidden();
       await expect(trigger).toBeFocused();
     }
@@ -887,6 +855,7 @@ test.describe('accessibility, toasts, layout', () => {
       dialog.getByRole('textbox', { name: /Upstream name/ }),
     ).toBeFocused();
     await page.keyboard.press('Escape');
+    await discardChanges(page);
     await expect(dialog).toBeHidden();
     await expect(trigger).toBeFocused();
   });
@@ -934,13 +903,14 @@ test.describe('accessibility, toasts, layout', () => {
       .fill('e2e-ts01');
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
     await expect(dialog).toBeHidden();
+    await page.getByRole('tab', { name: 'Connection', exact: true }).click();
     await page.getByRole('button', { name: 'Replace key' }).first().click();
     const replace = page.getByRole('dialog');
     await pasteInto(keyField(replace), apiKey('ts01b'));
     await replace.getByRole('button', { name: 'Save key' }).click();
     await expect(replace).toBeHidden();
     await page.getByRole('button', { name: 'Re-check' }).first().click();
-    await expect(page.getByText('Key accepted').first()).toBeVisible();
+    await expect(page.getByText('Accepted by your endpoint').first()).toBeVisible();
     for (const range of ['7d', '30d', '24h']) {
       const option = page.getByRole('radio', { name: range });
       if ((await option.count()) > 0) await option.first().click();
@@ -1004,6 +974,8 @@ test.describe('accessibility, toasts, layout', () => {
     await dialog.getByRole('button', { name: 'Continue' }).click();
     await expect(dialog.getByRole('alert')).toBeVisible();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
+    // The dialog's history entry goes too; a load started before is aborted.
+    await expect.poll(() => page.evaluate(() => window.history.state?.overlayEntry)).toBeUndefined();
 
     // Unreachable (FX-DEAD) and a save-time rejection (UI-D-33).
     await page.unrouteAll({ behavior: 'wait' });
@@ -1043,7 +1015,7 @@ test.describe('accessibility, toasts, layout', () => {
     await fits();
     await dialog.getByRole('button', { name: "Don't have a key?" }).click();
     await fits();
-    await dialog.getByRole('button', { name: 'Paste a key instead' }).click();
+    await dialog.getByRole('button', { name: 'I have the key' }).click();
     await useCustomEndpoint(
       dialog,
       'https://a-very-long-proxy-hostname.internal.example.com/some/deep/path',

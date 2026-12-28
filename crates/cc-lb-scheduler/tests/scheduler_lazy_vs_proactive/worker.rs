@@ -173,6 +173,7 @@ async fn refresh_tokens(
             project_id: None,
             scopes: refreshed.scopes,
             never_refresh: false,
+            muse: None,
         },
         upstream.id.as_bytes(),
     )

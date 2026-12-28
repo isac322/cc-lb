@@ -56,6 +56,7 @@ describe('apiKeyAccessOf', () => {
       ['openai_api_key', 'openai'],
       ['gemini_api_key', 'gemini'],
       ['xai_api_key', 'xai'],
+      ['muse_api_key', 'muse'],
     ] as const) {
       const snapshot = {
         ...checkedOrgAccess,
@@ -79,6 +80,20 @@ describe('apiKeyAccessOf', () => {
         ).toEqual(API_KEY_ACCESS_NOT_CHECKED);
       }
     }
+  });
+
+  it('keeps a Muse Code-only key verified and distinct from a rejected key', () => {
+    const snapshot = {
+      ...checkedOrgAccess,
+      provider: 'muse',
+      inference: 'subscription_only',
+    };
+    const upstream = UpstreamSchema.parse({
+      ...base,
+      kind: 'muse_api_key',
+      api_key_access: snapshot,
+    });
+    expect(apiKeyAccessOf(upstream)).toEqual(snapshot);
   });
 
   it('accepts nullable additive provider fields on legacy snapshots', () => {

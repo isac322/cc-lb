@@ -1,6 +1,6 @@
 # ADR 0004 — Cache-keepalive scheduler, keep-alive request shape, and turn classifier
 
-- Status: Accepted; Section 1 amended on 2026-07-08
+- Status: Accepted; Section 1 amended on 2026-07-08 and 2026-12-23
 - Date: 2026-07-06
 - Ships with: (to be filled)
 - Related RFC: [RFC-0003 — Principal-scoped prompt-cache keep-alive](../rfc/0003-prompt-cache-keepalive.md)
@@ -58,6 +58,20 @@ to 10. Anthropic measurements through cc-lb found 5-minute reads through about
 renewal dispatch lateness was p99 0.84 seconds, p99.9 1.4 seconds, and max
 2.9 seconds over 4,000 renewals, leaving more than 6 seconds of observed
 headroom without relying on undocumented provider grace.
+
+Amendment 2026-12-23: hold the encrypted snapshot in the serving replica's memory
+before storing it and enqueuing its Apalis job. Most sessions send another request
+before a renewal is due, so storing each snapshot at once wrote payloads that nothing
+read. The fence row still commits immediately and remains the authority: storing a
+held snapshot requires its generation to be active and pending. The hold lasts at most
+`scheduler.keepalive_snapshot_hold_secs` (default 120) and at most half the time left
+until the renewal, and each replica holds at most 64 MiB
+before storing the oldest early. Snapshots not yet written are limited to 128 MiB; beyond
+that, new ones are dropped so stalled storage cannot exhaust memory. Graceful shutdown stores
+held snapshots within its shutdown deadline. This `tokio` timer only delays a write; Apalis remains the only
+renewal timer. A crash loses held snapshots, and because only a successful renewal
+schedules the next one, those sessions stop renewing until their next real request.
+Setting the hold to `0` restores immediate storage.
 
 Observability must remain secret-safe. Keepalive metrics should report scheduled/fired/cancelled/stale/noop/hit/miss/error/decrypt_failed outcomes. Scheduler/admin failure views may show job type, status, sanitized reason, hashed session/idempotency summaries, and bounded non-secret metadata only; they must not expose plaintext prompts, downstream auth, or raw encrypted payload blobs.
 

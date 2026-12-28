@@ -2,60 +2,79 @@
 @import "tailwindcss";
 
 @theme {
-  /* Hanken Grotesk for everything; Geist Mono only for IDs, hashes, error
-     codes and model IDs — never for times, dates or prose. */
+  /* Hanken Grotesk for everything; Geist Mono only for strings people copy
+     (IDs, hashes, commands), never for times, dates, numbers or prose. */
   --font-sans: "Hanken Grotesk Variable", "Hanken Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, "JetBrains Mono", monospace;
 
-  /* Radii: xs for meters and tiny tags; sm (4px) for controls, badges and
-     in-card wells; md (6px) for cards, overlays and page banners.
-     `rounded-full` is for status dots, switches and the theme pill only. */
+  /* xs for bars and tiny tags; sm (6px) for controls; md (8px) for notices
+     and menus; lg (10px) for the sheet, dialogs. */
   --radius-xs: 0.125rem;
-  --radius-sm: 0.25rem;
-  --radius-md: 0.375rem;
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.625rem;
 
-  /* Type roles. Every step is rem so the browser font-size preference
-     scales it. Nothing renders below 12px except `text-2xs` (11px), which
-     is reserved for the sidebar footer meta. Each `text-<role>` utility
-     sets size, line height, weight and tracking together. Display numerals
-     are the only light (300) weight. */
-  --text-2xs: 0.6875rem;
-  --text-2xs--line-height: 1rem;
-  --text-display: 2rem;
-  --text-display--line-height: 2.25rem;
-  --text-display--font-weight: 300;
-  --text-display--letter-spacing: -0.02em;
-  --text-title-page: 1.5rem;
-  --text-title-page--line-height: 2rem;
+  /* `max-w-form`: the one width of form columns and single fields in a page. */
+  --container-form: 36rem;
+  /* `max-w-narrow`: one task, or the value rows beside a list of places. */
+  --container-narrow: 53.75rem;
+
+  /* Type roles, all in rem so the browser font size scales them. Each
+     `text-<role>` utility sets size, line height, weight and tracking.
+     12px is the floor. */
+
+  --text-figure: 1.625rem;
+  --text-figure--line-height: 2rem;
+  --text-figure--font-weight: 500;
+  --text-figure--letter-spacing: -0.015em;
+  --text-display: 1.625rem;
+  --text-display--line-height: 2rem;
+  --text-display--font-weight: 500;
+  --text-display--letter-spacing: -0.015em;
+
+  --text-title-page: 1.375rem;
+  --text-title-page--line-height: 1.75rem;
   --text-title-page--font-weight: 600;
   --text-title-page--letter-spacing: -0.01em;
-  --text-title-section: 0.9375rem;
-  --text-title-section--line-height: 1.375rem;
+
+  --text-title-region: 1.125rem;
+  --text-title-region--line-height: 1.75rem;
+  --text-title-region--font-weight: 600;
+  --text-title-region--letter-spacing: 0em;
+
+  --text-title-section: 1rem;
+  --text-title-section--line-height: 1.5rem;
   --text-title-section--font-weight: 600;
   --text-title-section--letter-spacing: 0em;
+
   --text-title-card: 0.875rem;
   --text-title-card--line-height: 1.25rem;
   --text-title-card--font-weight: 600;
   --text-title-card--letter-spacing: 0em;
+
   --text-body: 0.875rem;
-  --text-body--line-height: 1.3125rem;
+  --text-body--line-height: 1.25rem;
   --text-body--font-weight: 400;
+
   --text-body-sm: 0.8125rem;
-  --text-body-sm--line-height: 1.25rem;
+  --text-body-sm--line-height: 1.125rem;
   --text-body-sm--font-weight: 400;
+
   --text-label: 0.8125rem;
   --text-label--line-height: 1.125rem;
   --text-label--font-weight: 500;
   --text-label--letter-spacing: 0em;
+
   --text-caption: 0.75rem;
   --text-caption--line-height: 1rem;
-  --text-caption--font-weight: 400;
+  --text-caption--font-weight: 500;
+
   --text-data: 0.75rem;
   --text-data--line-height: 1rem;
   --text-data--font-weight: 400;
 
-  /* Single overlay elevation (popover, menu, dialog, drawer). No glow. */
-  --shadow-overlay: 0 8px 24px -12px var(--color-overlay-shadow);
+  /* Single overlay elevation (popover, menu, dialog, drawer). */
+  --shadow-overlay: 0 12px 32px -12px var(--color-overlay-shadow), 0 2px 6px -2px var(--color-overlay-shadow);
 }
 
 /* Semantic color tokens registered with Tailwind so variants (`hover:`,
@@ -65,6 +84,9 @@
    keeps Tailwind from re-declaring (and shadowing) those variables. */
 @theme inline reference {
   --color-bg: var(--color-bg);
+  --color-ground: var(--color-ground);
+  --color-raise: var(--color-raise);
+  --color-raise-2: var(--color-raise-2);
   --color-bg-sub: var(--color-bg-sub);
   --color-panel: var(--color-panel);
   --color-panel-strong: var(--color-panel-strong);
@@ -134,11 +156,10 @@
 }
 
 @layer base {
-  /* Shell geometry: 48px top bar everywhere; below `lg` the 56px bottom tab
-     bar (plus the home-indicator inset) also takes viewport height.
-     `h-shell` = the viewport minus both, for viewport-fit consoles. */
+  /* Shell geometry fallbacks; the shell overwrites them on <html> with
+     measured values. `h-shell` is the viewport minus both bars. */
   :root {
-    --shell-top: 3rem;
+    --shell-top: 3.25rem;
     --shell-bottom: calc(3.5rem + env(safe-area-inset-bottom, 0px));
     --shell-chrome: calc(var(--shell-top) + var(--shell-bottom));
   }
@@ -147,81 +168,98 @@
       --shell-bottom: 0px;
     }
   }
-  /* Graphite. Night (neutral graphite) is the default; Day (pale graphite)
-     via data-theme or the OS preference under "system". Contrast (WCAG):
-     text ≥ 13:1, text-muted ≥ 6.9:1, text-faint ≥ 5.4:1 on every surface;
-     accent-text, warn-text, danger-text ≥ 4.5:1 on ground, surfaces, their
-     own /12 badge fill and the selected-row fill; white on danger-solid
-     ≥ 5.2:1. `text-disabled` is deliberately 2.6–3.1:1: legible, but a clear
-     step below `text-faint`, so an unavailable control reads as such. */
+
+  /* Night is the default; Day comes from data-theme or, under "system", from
+     the OS. Measured contrast (WCAG): text, muted, faint, link, warn, danger
+     and success are ≥ 4.5:1 on ground, sheet, raise, raise-2, the selected
+     fill and their own /12 tint; control borders are ≥ 3:1 on the sheet and
+     on raise. `text-disabled` is ≥ 4.5:1 on the sheet; the dashed line and the
+     missing fill mark a disabled control, not illegible ink. */
   :root,
   :root[data-theme="dark"] {
     color-scheme: dark;
-    /* Graphite night: a neutral graphite ground, then flat surfaces one
-       step up; 1px lines. */
-    --color-bg: #161719;
-    --color-bg-sub: #232527;
+    /* Three surfaces: ground (rail, page edge), sheet (`--color-bg`, the one
+       work surface), raise (inputs, secondary buttons, notices). Cards sit
+       directly on the sheet, so `--color-panel` is the sheet. */
+    --color-ground: #161719;
+    --color-bg: #1c1e20;
     --color-panel: #1c1e20;
-    --color-panel-strong: #232527;
+    --color-bg-sub: #26282b;
+    --color-panel-strong: #26282b;
+    --color-raise: #26282b;
+    --color-raise-2: #303236;
+    --color-input-bg: #26282b;
+    /* `line` for hairlines; `border-strong` is the control border (≥ 3:1). */
     --color-border: #2f3033;
-    --color-border-strong: #6a6c6f;
-    --color-border-row: #26282a;
+    --color-border-row: #2f3033;
+    --color-border-strong: #74767a;
+    /* What `surface-raise` paints and what sits on it. */
+    --raise-fill: #26282b;
+    --raise-inner: #303236;
+    --raise-inner-2: #37393d;
+    --raise-line: #3a3c40;
+    /* Menus, dialogs, drawers (`surface-overlay`): at night they lift to
+       `raise`, so every surface inside them moves up one step too. */
+    --overlay-fill: #26282b;
+    --overlay-raise: #303236;
+    --overlay-raise-2: #37393d;
+    --overlay-raise-3: #404246;
+    --overlay-line: #3a3c40;
     --color-text: #edeeee;
     --color-text-muted: #c0c1c3;
-    --color-text-faint: #9d9ea0;
+    --color-text-faint: #a3a4a6;
     /* Disabled controls: dim ink and a dashed line (`control-disabled`). */
-    --color-text-disabled: #626365;
+    --color-text-disabled: #8b8d90;
     --color-border-disabled: #4a4c4e;
-    /* Near-monochrome silver with a faint blue whisper: the brand mark,
-       focus, the switch "on" track, links and the one primary action.
-       `accent-ink` is text on a solid accent fill. Selection is neutral
-       (`--color-selected`). */
+    /* The primary button, the even-pace line and focus. `accent-ink` is text
+       on a solid accent fill; `accent-text` is the link colour. */
     --color-accent: #ccddee;
     --color-accent-hover: #dceaf8;
     --color-accent-dim: rgb(204 221 238 / 0.14);
-    --color-accent-text: #779cc2;
+    --color-accent-text: #a9c6e3;
     --color-accent-ink: #181a1c;
-    /* `--color-ok` is the graphite healthy metric fill; status success uses `--color-traffic-success`. */
+    /* Normal states with a word beside them (connected, healthy, passed)
+       are green, `traffic-success`; `ok` is neutral ink for the rest. Amber will be a problem; red is one. */
     --color-ok: #c0c1c3;
-    --color-warn: #f0b429;
-    --color-danger: #ff6f61;
-    --color-danger-solid: #c7372c;
-    --color-danger-solid-hover: #b02f25;
     --color-success-text: #c0c1c3;
     --color-traffic-success: #67d69c;
     --color-traffic-success-text: #67d69c;
+    --color-warn: #f0b429;
     --color-warn-text: #f0b429;
+    --color-danger: #ff8a7e;
     --color-danger-text: #ff8a7e;
+    --color-danger-solid: #c7372c;
+    --color-danger-solid-hover: #b02f25;
     --color-neutral: #939495;
-    --color-scrollbar: #2f3033;
-    --color-scrollbar-hover: #6a6c6f;
+    --color-scrollbar: #3a3c40;
+    --color-scrollbar-hover: #74767a;
     --color-hover-bg: rgb(255 255 255 / 0.04);
-    /* `hover-bg` composited on the ground as one opaque fill, for rows whose
+    /* `hover-bg` composited on the sheet as one opaque fill, for rows whose
        sticky cells must hide content scrolled underneath. */
     --color-row-hover-solid: color-mix(in srgb, var(--color-bg), rgb(255 255 255) 4%);
-    /* Selected row / nav item: a neutral fill a clear step above hover. */
-    --color-selected: rgb(255 255 255 / 0.08);
+    /* The faint fill of the chosen segment in a request's timeline. */
+    --color-selected: rgb(255 255 255 / 0.06);
+    /* The current place; `hover` and `pressed` are its neighbours. */
+    --color-place: color-mix(in srgb, var(--color-accent) 18%, transparent);
+    --color-place-hover: color-mix(in srgb, var(--color-accent) 21%, transparent);
+    --color-place-pressed: color-mix(in srgb, var(--color-accent) 12%, transparent);
     --color-overlay-1: rgb(255 255 255 / 0.02);
     --color-overlay-2: rgb(255 255 255 / 0.03);
     --color-overlay-3: rgb(255 255 255 / 0.04);
     --color-overlay-4: rgb(255 255 255 / 0.05);
     --color-overlay-5: rgb(255 255 255 / 0.06);
     --color-overlay-6: rgb(255 255 255 / 0.08);
-    --color-overlay-skeleton-base: rgb(255 255 255 / 0.03);
-    --color-overlay-skeleton-shimmer: rgb(255 255 255 / 0.07);
-    --color-progress-track: #2c2d2f;
-    --color-modal-backdrop: rgb(6 7 8 / 0.72);
-    --color-drawer-backdrop: rgb(6 7 8 / 0.6);
-    --color-toast-bg: #232527;
-    /* Series. Tokens: cache read (the good outcome) is green, cache
-       creation (the costly miss) is amber/orange, uncached input is a quiet
-       slate, output violet. Quota windows: the three live windows (5h, 7d,
-       7d Fable) are sky, magenta and lime, at least OKLab ΔE 0.12 apart under
-       protan/deutan/tritan simulation; legacy Sonnet/Opus windows are muted.
-       Latency responsibility groups have their own tokens: cc-lb blue,
-       upstream-wait teal, upstream-net lime and downstream magenta, each
-       step apart in lightness as well as hue so any two stay at least OKLab
-       ΔE 0.13 apart (0.1 under protan/deutan/tritan simulation). */
+    --color-overlay-skeleton-base: rgb(255 255 255 / 0.04);
+    --color-overlay-skeleton-shimmer: rgb(255 255 255 / 0.08);
+    --color-progress-track: #3a3c40;
+    --color-modal-backdrop: rgb(6 7 8 / 0.66);
+    --color-drawer-backdrop: rgb(6 7 8 / 0.5);
+    --color-toast-bg: #26282b;
+    --color-overlay-shadow: rgb(0 0 0 / 0.55);
+    /* Series, for diagnostic charts only. Tokens: cache read is green, cache
+       creation amber/orange, uncached input a quiet slate, output violet.
+       Quota windows (5h, 7d, 7d Fable) stay at least OKLab ΔE 0.12 apart
+       under protan/deutan/tritan simulation; latency groups at least 0.1. */
     --color-series-input: #96a6bb;
     --color-series-output: #997fde;
     --color-series-cache-create-5m: #e48d28;
@@ -238,58 +276,80 @@
     --color-series-latency-cclb: #5d98f4;
     --color-series-latency-net: #6f9436;
     --color-series-latency-wait: #6dd9d6;
+    /* Models in a usage chart; kept apart from every quota window colour. */
+    --color-model-1: light-dark(#d1500f, #f07b3f);
+    --color-model-2: light-dark(#115bcd, #5b76f0);
+    --color-model-3: light-dark(#239382, #7fe8cf);
+    --color-model-4: light-dark(#d265b4, #f3a8fb);
+    --color-model-5: light-dark(#18460c, #2aa866);
+    --color-model-6: light-dark(#a67c00, #ecc63a);
     --chart-fill-opacity: 0.12;
-    --color-input-bg: #161719;
-    --color-overlay-shadow: rgb(0 0 0 / 0.5);
   }
+
   :root[data-theme="light"] {
     color-scheme: light;
-    /* Pale graphite daylight. Surfaces lighten one step at a time. */
-    --color-bg: #e3e5e7;
-    --color-bg-sub: #f7f8f9;
-    --color-panel: #eeeff1;
-    --color-panel-strong: #f7f8f9;
-    --color-border: #cacccf;
-    --color-border-strong: #7e8084;
+    --color-ground: #e3e5e7;
+    --color-bg: #f7f8f9;
+    --color-panel: #f7f8f9;
+    --color-bg-sub: #e9ebed;
+    --color-panel-strong: #e9ebed;
+    --color-raise: #e9ebed;
+    --color-raise-2: #dcdfe2;
+    --color-input-bg: #f7f8f9;
+    --color-border: #d7d9dc;
     --color-border-row: #d7d9dc;
+    --color-border-strong: #7e8084;
+    --raise-fill: #e9ebed;
+    --raise-inner: #dcdfe2;
+    --raise-inner-2: #d1d4d8;
+    --raise-line: #ccd0d4;
+    --overlay-fill: #f7f8f9;
+    --overlay-raise: #e9ebed;
+    --overlay-raise-2: #dcdfe2;
+    --overlay-raise-3: #d1d4d8;
+    --overlay-line: #d7d9dc;
     --color-text: #18191c;
     --color-text-muted: #484a4e;
     --color-text-faint: #595b5e;
-    --color-text-disabled: #8a8c90;
+    --color-text-disabled: #6a6c70;
     --color-border-disabled: #afb1b4;
     --color-accent: #1f2c3d;
     --color-accent-hover: #142030;
     --color-accent-dim: rgb(31 44 61 / 0.1);
-    --color-accent-text: #0a345a;
+    --color-accent-text: #0a4272;
     --color-accent-ink: #ffffff;
     --color-ok: #484a4e;
-    --color-warn: #8a5a00;
-    --color-danger: #a61e30;
-    --color-danger-solid: #a61e30;
-    --color-danger-solid-hover: #8e1828;
     --color-success-text: #484a4e;
     --color-traffic-success: #136942;
     --color-traffic-success-text: #136942;
+    --color-warn: #7a4f00;
     --color-warn-text: #7a4f00;
+    --color-danger: #a61e30;
     --color-danger-text: #a61e30;
+    --color-danger-solid: #a61e30;
+    --color-danger-solid-hover: #8e1828;
     --color-neutral: #6d6f72;
-    --color-scrollbar: #cacccf;
+    --color-scrollbar: #c3c7cb;
     --color-scrollbar-hover: #7e8084;
     --color-hover-bg: rgb(24 25 28 / 0.04);
     --color-row-hover-solid: color-mix(in srgb, var(--color-bg), rgb(24 25 28) 4%);
-    --color-selected: rgb(24 25 28 / 0.07);
+    --color-selected: rgb(24 25 28 / 0.05);
+    --color-place: color-mix(in srgb, var(--color-accent) 13%, transparent);
+    --color-place-hover: color-mix(in srgb, var(--color-accent) 16%, transparent);
+    --color-place-pressed: color-mix(in srgb, var(--color-accent) 9%, transparent);
     --color-overlay-1: rgb(24 25 28 / 0.02);
     --color-overlay-2: rgb(24 25 28 / 0.03);
     --color-overlay-3: rgb(24 25 28 / 0.04);
     --color-overlay-4: rgb(24 25 28 / 0.05);
     --color-overlay-5: rgb(24 25 28 / 0.06);
     --color-overlay-6: rgb(24 25 28 / 0.08);
-    --color-overlay-skeleton-base: rgb(24 25 28 / 0.04);
-    --color-overlay-skeleton-shimmer: rgb(24 25 28 / 0.09);
-    --color-progress-track: #d1d3d5;
+    --color-overlay-skeleton-base: rgb(24 25 28 / 0.05);
+    --color-overlay-skeleton-shimmer: rgb(24 25 28 / 0.1);
+    --color-progress-track: #ccd0d4;
     --color-modal-backdrop: rgb(24 25 28 / 0.4);
-    --color-drawer-backdrop: rgb(24 25 28 / 0.32);
+    --color-drawer-backdrop: rgb(24 25 28 / 0.28);
     --color-toast-bg: #f7f8f9;
+    --color-overlay-shadow: rgb(24 25 28 / 0.18);
     --color-series-input: #657689;
     --color-series-output: #613ea6;
     --color-series-cache-create-5m: #cc8d16;
@@ -307,58 +367,73 @@
     --color-series-latency-net: #547d2b;
     --color-series-latency-wait: #279592;
     --chart-fill-opacity: 0.1;
-    --color-input-bg: #f7f8f9;
-    --color-overlay-shadow: rgb(24 25 28 / 0.16);
   }
+
   @media (prefers-color-scheme: light) {
     :root[data-theme="system"] {
       color-scheme: light;
-      /* Pale graphite daylight. Surfaces lighten one step at a time. */
-      --color-bg: #e3e5e7;
-      --color-bg-sub: #f7f8f9;
-      --color-panel: #eeeff1;
-      --color-panel-strong: #f7f8f9;
-      --color-border: #cacccf;
-      --color-border-strong: #7e8084;
+      --color-ground: #e3e5e7;
+      --color-bg: #f7f8f9;
+      --color-panel: #f7f8f9;
+      --color-bg-sub: #e9ebed;
+      --color-panel-strong: #e9ebed;
+      --color-raise: #e9ebed;
+      --color-raise-2: #dcdfe2;
+      --color-input-bg: #f7f8f9;
+      --color-border: #d7d9dc;
       --color-border-row: #d7d9dc;
+      --color-border-strong: #7e8084;
+      --raise-fill: #e9ebed;
+      --raise-inner: #dcdfe2;
+      --raise-inner-2: #d1d4d8;
+      --raise-line: #ccd0d4;
+      --overlay-fill: #f7f8f9;
+      --overlay-raise: #e9ebed;
+      --overlay-raise-2: #dcdfe2;
+      --overlay-raise-3: #d1d4d8;
+      --overlay-line: #d7d9dc;
       --color-text: #18191c;
       --color-text-muted: #484a4e;
       --color-text-faint: #595b5e;
-      --color-text-disabled: #8a8c90;
+      --color-text-disabled: #6a6c70;
       --color-border-disabled: #afb1b4;
       --color-accent: #1f2c3d;
       --color-accent-hover: #142030;
       --color-accent-dim: rgb(31 44 61 / 0.1);
-      --color-accent-text: #0a345a;
+      --color-accent-text: #0a4272;
       --color-accent-ink: #ffffff;
       --color-ok: #484a4e;
-      --color-warn: #8a5a00;
-      --color-danger: #a61e30;
-      --color-danger-solid: #a61e30;
-      --color-danger-solid-hover: #8e1828;
       --color-success-text: #484a4e;
       --color-traffic-success: #136942;
       --color-traffic-success-text: #136942;
+      --color-warn: #7a4f00;
       --color-warn-text: #7a4f00;
+      --color-danger: #a61e30;
       --color-danger-text: #a61e30;
+      --color-danger-solid: #a61e30;
+      --color-danger-solid-hover: #8e1828;
       --color-neutral: #6d6f72;
-      --color-scrollbar: #cacccf;
+      --color-scrollbar: #c3c7cb;
       --color-scrollbar-hover: #7e8084;
       --color-hover-bg: rgb(24 25 28 / 0.04);
       --color-row-hover-solid: color-mix(in srgb, var(--color-bg), rgb(24 25 28) 4%);
-      --color-selected: rgb(24 25 28 / 0.07);
+      --color-selected: rgb(24 25 28 / 0.05);
+    --color-place: color-mix(in srgb, var(--color-accent) 13%, transparent);
+    --color-place-hover: color-mix(in srgb, var(--color-accent) 16%, transparent);
+    --color-place-pressed: color-mix(in srgb, var(--color-accent) 9%, transparent);
       --color-overlay-1: rgb(24 25 28 / 0.02);
       --color-overlay-2: rgb(24 25 28 / 0.03);
       --color-overlay-3: rgb(24 25 28 / 0.04);
       --color-overlay-4: rgb(24 25 28 / 0.05);
       --color-overlay-5: rgb(24 25 28 / 0.06);
       --color-overlay-6: rgb(24 25 28 / 0.08);
-      --color-overlay-skeleton-base: rgb(24 25 28 / 0.04);
-      --color-overlay-skeleton-shimmer: rgb(24 25 28 / 0.09);
-      --color-progress-track: #d1d3d5;
+      --color-overlay-skeleton-base: rgb(24 25 28 / 0.05);
+      --color-overlay-skeleton-shimmer: rgb(24 25 28 / 0.1);
+      --color-progress-track: #ccd0d4;
       --color-modal-backdrop: rgb(24 25 28 / 0.4);
-      --color-drawer-backdrop: rgb(24 25 28 / 0.32);
+      --color-drawer-backdrop: rgb(24 25 28 / 0.28);
       --color-toast-bg: #f7f8f9;
+      --color-overlay-shadow: rgb(24 25 28 / 0.18);
       --color-series-input: #657689;
       --color-series-output: #613ea6;
       --color-series-cache-create-5m: #cc8d16;
@@ -376,34 +451,37 @@
       --color-series-latency-net: #547d2b;
       --color-series-latency-wait: #279592;
       --chart-fill-opacity: 0.1;
-      --color-input-bg: #f7f8f9;
-      --color-overlay-shadow: rgb(24 25 28 / 0.16);
     }
   }
+
   html, body, #root { height: 100%; min-height: 100%; }
   body {
-    background-color: var(--color-bg);
+    background-color: var(--color-ground);
     color: var(--color-text);
     font-family: var(--font-sans);
     font-size: 0.875rem;
-    line-height: 1.5;
+    line-height: 1.25rem;
     font-variant-numeric: tabular-nums lining-nums;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    caret-color: var(--color-accent);
   }
+  h1, h2, h3, h4 { text-wrap: balance; }
+  a { text-underline-offset: 3px; }
+
   *:focus-visible {
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
   }
+
   /* The UA renders `th` bold; the type system has no 700. */
-  th {
-    font-weight: 500;
-  }
+  th { font-weight: 500; }
+
   ::selection {
     background-color: var(--color-accent-dim);
     color: var(--color-text);
   }
+
   /* Interactive cursors */
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
@@ -415,49 +493,78 @@
   [role="button"][aria-disabled="true"] {
     cursor: not-allowed;
   }
-  select:not(:disabled) {
-    cursor: pointer;
-  }
-  a[href] {
-    cursor: pointer;
-  }
+  select:not(:disabled) { cursor: pointer; }
+  a[href] { cursor: pointer; }
 }
 
-/* Card surface: flat panel one step above the ground, 1px line. Radius
-   comes from the caller (`Card` uses `rounded-md`). No blur, no glow; the
-   name is historical. */
+/* A self-contained object on the sheet. It has no fill and no line of its
+   own: space and row hairlines separate things. */
 @utility glass {
-  background-color: var(--color-panel);
-  border: 1px solid var(--color-border);
+  background-color: transparent;
 }
-/* Overlay surface (popover, menu, select popup): opaque raised surface,
-   strong 1px line and the single overlay shadow. No blur. */
-@utility glass-strong {
-  background-color: var(--color-bg-sub);
-  border: 1px solid var(--color-border-strong);
+/* Overlay surface (menu, select popup, dialog, drawer). It remaps the surface
+   tokens, so buttons, inputs and lines inside keep their contrast. */
+@utility surface-overlay {
+  background-color: var(--overlay-fill);
   box-shadow: var(--shadow-overlay);
+  --color-bg: var(--overlay-fill);
+  --color-panel: var(--overlay-fill);
+  --color-input-bg: var(--overlay-fill);
+  --color-bg-sub: var(--overlay-raise);
+  --color-panel-strong: var(--overlay-raise);
+  --color-raise: var(--overlay-raise);
+  --color-raise-2: var(--overlay-raise-2);
+  --color-border: var(--overlay-line);
+  --color-border-row: var(--overlay-line);
+  --raise-fill: var(--overlay-raise);
+  --raise-inner: var(--overlay-raise-2);
+  --raise-inner-2: var(--overlay-raise-3);
+  --raise-line: var(--overlay-raise-3);
 }
-/* The native popup sits above the sticky header. Clip paint and hit testing
-   at the header's bottom edge, leaving the shadow intact on the other sides. */
-.theme-menu[data-side="bottom"] {
-  translate: var(--theme-menu-translate, none);
-  clip-path: inset(var(--theme-menu-cut) -100vmax -100vmax);
+/* `surface-overlay` with the hairline edge a floating menu needs. */
+@utility glass-strong {
+  @apply surface-overlay;
+  border: 1px solid var(--overlay-line);
 }
-/* Well: a sub-group inside a card. Fill only, never a border. */
+/* Raised block on the sheet (notice, inspector, tray). Buttons and lines
+   inside move one step up. */
+@utility surface-raise {
+  background-color: var(--raise-fill);
+  --color-bg: var(--raise-fill);
+  --color-panel: var(--raise-fill);
+  --color-input-bg: var(--raise-fill);
+  --color-bg-sub: var(--raise-inner);
+  --color-panel-strong: var(--raise-inner);
+  --color-raise: var(--raise-inner);
+  --color-raise-2: var(--raise-inner-2);
+  --color-border: var(--raise-line);
+  --color-border-row: var(--raise-line);
+}
+/* Well: a sub-group inside an object. Fill only, never a border. */
 @utility well {
   background-color: var(--color-overlay-3);
   border-radius: var(--radius-sm);
 }
-/* Disabled control: `text-disabled` ink (2.6–3.1:1, legible but a clear step
-   below `text-faint`) on no fill with a dashed `border-disabled` line (only
-   where the control draws a border), and no hover or press response. Use as
-   `disabled:control-disabled` on native controls, or as a plain class on
-   elements that carry `aria-disabled`. Never dim with opacity. A loading
-   (`aria-busy`) button keeps its normal look instead. The paint is
-   `!important` because the utility is the element's final state: as a plain
-   class it would otherwise lose to the chrome it sits beside (`text-text`,
-   `border-subtle-strong`, `hover:bg-*`) by sort order. The cursor is not, so
-   a caller can still add `cursor-progress`. */
+/* Below `lg` a small link or icon keeps its look but answers to a 44px square
+   around its centre. Not for elements that are already positioned otherwise. */
+@utility touch-target {
+  @media (width < 64rem) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: min(0px, 50% - 1.375rem);
+    }
+  }
+}
+/* Disabled control: `text-disabled` ink on no fill with a dashed
+   `border-disabled` line (only where the control draws a border), and no hover
+   or press response. Use as `disabled:control-disabled` on native controls, or
+   as a plain class on elements that carry `aria-disabled`. Never dim with
+   opacity. A loading (`aria-busy`) button keeps its normal look instead. The
+   paint is `!important` because the utility is the element's final state: as a
+   plain class it would otherwise lose to the chrome it sits beside by sort
+   order. The cursor is not, so a caller can still add `cursor-progress`. */
 @utility control-disabled {
   cursor: not-allowed;
   color: var(--color-text-disabled) !important;
@@ -465,11 +572,21 @@
   border-color: var(--color-border-disabled) !important;
   border-style: dashed !important;
 }
-/* Sticky table header (`thead`): opaque panel so rows scrolling underneath
-   never show through; 12px/500 `text-faint`, sentence case, 1px line. */
+/* A pressed control: one step of its own ink over whatever fill it has. */
+@utility press {
+  &:active:not(:disabled, [aria-disabled="true"]) {
+    background-image: linear-gradient(
+      color-mix(in srgb, currentColor 14%, transparent),
+      color-mix(in srgb, currentColor 14%, transparent)
+    );
+  }
+}
+
+/* Sticky table header (`thead`): opaque so rows scrolling underneath never
+   show through; 12px/500 `text-faint`, sentence case, 1px line. */
 @utility table-header {
-  background-color: var(--color-panel);
-  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-bg);
+  box-shadow: inset 0 -1px 0 var(--color-border);
   color: var(--color-text-faint);
   font-family: var(--font-sans);
   font-size: 0.75rem;
@@ -478,9 +595,9 @@
   letter-spacing: 0em;
   text-transform: none;
 }
-/* Header cell geometry: 36px tall, 12px inset, left-aligned. */
+/* Header cell geometry: 32px tall, 12px gutters, left-aligned. */
 @utility table-th {
-  height: 2.25rem;
+  height: 2rem;
   padding-inline: 0.75rem;
   text-align: left;
   vertical-align: middle;
@@ -491,28 +608,221 @@
 @utility bg-progress-track {
   background-color: var(--color-progress-track);
 }
-/* Uppercase is reserved for sidebar and command-palette group headings. */
+/* Small group heading in rails, lists and menus. Sentence case. */
 @utility text-overline {
   font-size: 0.75rem;
   line-height: 1rem;
   font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
 }
 /* Viewport-fit height under the shell chrome (top bar + mobile tab bar). */
 @utility h-shell {
   height: calc(100dvh - var(--shell-chrome));
 }
 
-/* ── Status dots ── 6px, 8px with `.lg` in lists. Flat and static: no pulse,
-   no glow; state is also carried by text. */
+/* ── Gate: "you are here" ──
+   The current place is a tinted surface, a clear step above hover, with full
+   ink and one accent mark: an upright at the start of a stacked place (rail,
+   list row, tile, table row), a line under a place in a row (`gate-across`:
+   tabs, phone bar). `gate` is the shell's own navigation, `gate-quiet` places
+   inside a page. Only for places; never on buttons, filters or as decoration. */
+@layer utilities {
+  .gate,
+  .gate-quiet {
+    position: relative;
+  }
+  :is(.gate, .gate-quiet)::before {
+    content: "";
+    position: absolute;
+    inset-block: 22%;
+    left: var(--gate-edge, 0);
+    width: 3px;
+    border-radius: 2px;
+    background: var(--color-accent);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms ease-out;
+  }
+  .gate-across::before {
+    inset: auto 8px 0;
+    width: auto;
+    height: 3px;
+  }
+  /* Pressed: between hover and selected. */
+  :root
+    :is(.gate, .gate-quiet):is(a, button, [role], [tabindex]):active:not(
+      :has(:is(a, button, input, [role="switch"]):active)
+    ) {
+    background-color: var(--color-place-pressed);
+  }
+  :root
+    :is(.gate, .gate-quiet):is(
+      [aria-current]:not([aria-current="false"]),
+      [aria-selected="true"],
+      [aria-checked="true"][role="radio"],
+      [data-selected="true"]
+    ) {
+    --color-text-faint: var(--color-text-muted);
+    background-color: var(--color-place);
+    color: var(--color-text);
+    &::before {
+      opacity: 1;
+    }
+    &:is(:hover, [data-highlighted]) {
+      background-color: var(--color-place-hover);
+    }
+  }
+  /* Stacked navigation has a fixed width, so heavier ink moves nothing. */
+  :root .gate:not(.gate-across)[aria-current="page"] {
+    font-weight: 600;
+  }
+  /* Table rows start flush with the section title, so their fill and mark
+     reach into the gutter. A pseudo-element of a `tr` would become a cell, so
+     the mark belongs to the first cell. */
+  tr:is(.gate, .gate-quiet)::before {
+    content: var(--gate-row, none);
+  }
+  tr:is(.gate, .gate-quiet):is(
+      [aria-current="true"],
+      [aria-selected="true"],
+      [data-selected="true"]
+    ) {
+    box-shadow: -10px 0 0 var(--color-place),
+      10px 0 0 var(--color-place);
+    &:hover {
+      box-shadow: -10px 0 0 var(--color-place-hover),
+        10px 0 0 var(--color-place-hover);
+    }
+    & > :first-child::before {
+      content: var(--gate-cell, "");
+      position: absolute;
+      inset-block: 22%;
+      left: -10px;
+      width: 3px;
+      border-radius: 2px;
+      background: var(--color-accent);
+      pointer-events: none;
+    }
+  }
+  /* Forced colors drop fills; a border survives as the mark. */
+  @media (forced-colors: active) {
+    :is(.gate, .gate-quiet)::before,
+    tr:is(.gate, .gate-quiet) > :first-child::before {
+      border: 2px solid Highlight;
+    }
+  }
+}
+@layer components {
+  tr:is(.gate, .gate-quiet) > :first-child {
+    position: relative;
+  }
+}
+
+/* For a table row laid out as a card (`display: flex` or `block`, usually
+   under a container variant): the row itself
+   draws the mark, in the same gutter. */
+@utility gate-card {
+  --gate-row: "";
+  --gate-cell: none;
+  --gate-edge: -10px;
+}
+
+/* ── Lane: one limit ──
+   Left bracket 0%, right bracket 100%, the bar is what is used, the bright
+   upright is even pace: it overhangs the bar by 6px (5px in `sm`) with a 1px
+   gap of surface colour around it. */
+.lane {
+  position: relative;
+  display: block;
+  height: 14px;
+  min-width: 64px;
+  --lane-fill: var(--color-text-muted);
+}
+.lane[data-size="sm"] { height: 12px; }
+.lane[data-tone="warn"] { --lane-fill: var(--color-warn); }
+.lane[data-tone="bad"] { --lane-fill: var(--color-danger); }
+.lane::before,
+.lane::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  width: 4px;
+  border: 1.5px solid var(--color-text-faint);
+}
+.lane::before { left: 0; border-right: 0; }
+.lane::after { right: 0; border-left: 0; }
+.lane-track {
+  position: absolute;
+  inset-inline: 4px;
+  top: calc(50% - 2px);
+  height: 4px;
+  background: var(--color-progress-track);
+}
+.lane-used {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  background: var(--lane-fill, var(--color-text-muted));
+}
+.lane-pace {
+  position: absolute;
+  inset-block: -6px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-bg);
+}
+.lane[data-size="sm"] .lane-pace { inset-block: -5px; }
+/* A quota window's lane is part of a legend: a plain, thicker bar in that
+   window's colour. */
+.lane[data-window]::before,
+.lane[data-window]::after { content: none; }
+.lane[data-window] .lane-track { inset-inline: 0; top: calc(50% - 3px); height: 6px; }
+.lane[data-window] .lane-pace { inset-block: -4px; background: var(--color-text); }
+
+/* ── Segmented control ── the chosen range, filter or mode looks like a chosen
+   tab. The line is a border so forced colors keep it. */
+.segment { position: relative; }
+.segment:is([aria-checked="true"], [data-chosen])::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px 0;
+  border-bottom: 3px solid var(--color-accent);
+  border-radius: 2px;
+}
+
+/* ── Forced colors ── fills vanish there, so state that is a fill gets a
+   system colour. */
+@media (forced-colors: active) {
+  .lane-track,
+  .lane-used,
+  .lane-pace,
+  .switch-track,
+  .switch-thumb,
+  .status-dot {
+    forced-color-adjust: none;
+  }
+  .lane-track { background: Canvas; border-block: 1px solid GrayText; }
+  .lane-used { background: CanvasText; }
+  .lane-pace { background: Highlight; box-shadow: 0 0 0 1px Canvas; }
+  .switch-track { background: Canvas !important; border-color: CanvasText !important; }
+  .switch-thumb { background: CanvasText !important; }
+  input:checked ~ .switch-track { background: Highlight !important; border-color: Highlight !important; }
+  input:checked ~ .switch-thumb { background: HighlightText !important; }
+  input:disabled ~ .switch-track { background: Canvas !important; border-color: GrayText !important; }
+  input:disabled ~ .switch-thumb { background: GrayText !important; }
+  .status-dot { background: CanvasText !important; }
+  .recharts-text { fill: CanvasText !important; }
+}
+
+/* ── Status dots ── 6px, 8px with `.lg` in lists. Flat and static; state is
+   also carried by text. */
 .status-dot { display: inline-block; flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; vertical-align: middle; }
 .status-dot.lg { width: 8px; height: 8px; }
 .status-dot.ok { background: var(--color-traffic-success); }
 .status-dot.warn { background: var(--color-warn); }
 .status-dot.danger { background: var(--color-danger); }
 .status-dot.neutral { background: var(--color-neutral); }
-.status-dot.live { background: var(--color-accent); }
+.status-dot.live { background: var(--color-traffic-success); }
 
 /* ── Scrollbar ── */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -528,63 +838,77 @@
   }
 }
 
-/* ── Command palette ── */
-[data-slot="command-input"] { outline: none; background: transparent; width: 100%; }
-[data-command-results] { overflow-y: auto; padding: 4px; }
-[data-slot="command-group-label"] {
-  font-size: 0.75rem;
-  line-height: 1rem;
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--color-text-faint);
-  padding: 8px 10px 4px;
-}
-[data-slot="command-item"] {
-  position: relative;
-  min-height: 36px;
-  padding: 6px 10px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 14px;
-  line-height: 20px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-/* Selected: the shared neutral selection fill, no edge rule. */
-[data-slot="command-item"][data-highlighted] {
-  background: var(--color-selected);
-  color: var(--color-text);
-}
-[data-slot="command-item"][data-disabled] {
-  color: var(--color-text-disabled);
-  cursor: not-allowed;
-}
-/* Phones: 44px rows so every command is a comfortable touch target. */
-@media (max-width: 47.99rem) {
-  [data-slot="command-item"] { min-height: 44px; }
-}
-[data-slot="command-empty"][data-empty] { padding: 16px; color: var(--color-text-muted); font-size: 14px; }
-
 /* ── Sonner overrides ──
    Sonner injects its own theme palette (#000 / #fff) at runtime; the extra
    `html` raises specificity so the toast sits on the raised surface. */
 html [data-sonner-toaster][data-sonner-theme] {
   --normal-bg: var(--color-toast-bg);
   --normal-bg-hover: var(--color-panel-strong);
-  --normal-border: var(--color-border-strong);
-  --normal-border-hover: var(--color-border-strong);
+  --normal-border: var(--overlay-line);
+  --normal-border-hover: var(--overlay-line);
   --normal-text: var(--color-text);
 }
 [data-sonner-toaster] [data-sonner-toast] {
   background: var(--color-toast-bg);
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--overlay-line);
   color: var(--color-text);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-overlay);
   font-family: var(--font-sans);
   font-size: 14px;
+}
+/* The action of a plain toast is the ghost button `undoToast` has. */
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button] {
+  height: 2rem;
+  margin: -0.25rem 0;
+  padding: 0 0.75rem;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-accent-text);
+  font-size: 14px;
+  font-weight: 500;
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button]:hover {
+  background: var(--color-overlay-5);
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button]:focus-visible {
+  box-shadow: none;
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+@media (width < 64rem) {
+  html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-button] {
+    height: 2.75rem;
+  }
+}
+/* The close button of a plain toast is the one `undoToast` has: on the right,
+   32px, and 44px for touch. */
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button] {
+  position: static;
+  order: 9;
+  flex-shrink: 0;
+  width: 2rem;
+  height: 2rem;
+  margin: -0.5rem -0.5rem -0.5rem auto;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  transform: none;
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button]:hover {
+  background: var(--color-overlay-5);
+  color: var(--color-text);
+}
+html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button] svg {
+  width: 1rem;
+  height: 1rem;
+}
+@media (width < 64rem) {
+  html [data-sonner-toaster] [data-sonner-toast][data-styled="true"] [data-close-button] {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
 }
 
 /* ── Recharts overrides ──
@@ -593,8 +917,8 @@ html [data-sonner-toaster][data-sonner-theme] {
    the line color carry scale, whatever stroke a caller passes. */
 .recharts-tooltip-wrapper { outline: none !important; }
 .recharts-default-tooltip {
-  background: var(--color-bg-sub) !important;
-  border: 1px solid var(--color-border-strong) !important;
+  background: var(--overlay-fill) !important;
+  border: 1px solid var(--overlay-line) !important;
   border-radius: var(--radius-md) !important;
   box-shadow: var(--shadow-overlay);
   padding: 8px 10px !important;
@@ -763,9 +1087,10 @@ html [data-sonner-toaster][data-sonner-theme] {
 }
 .rdp-root.cclb-calendar .rdp-selected {
   font-size: large;
-  font-weight: bold;
+  font-weight: 600;
 }
 .rdp-root.cclb-calendar .rdp-selected .rdp-day_button {
+  background-color: var(--color-raise-2);
   border-color: var(--color-accent);
 }
 .rdp-root.cclb-calendar .rdp-caption_label {

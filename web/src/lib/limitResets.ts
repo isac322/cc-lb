@@ -221,6 +221,8 @@ export function useClaimLimitReset() {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: LIMIT_RESET_CLAIM_MUTATION_KEY,
+    // The reset dialog reports every outcome itself.
+    meta: { inlineError: true },
     mutationFn: ({
       upstreamId,
       body,

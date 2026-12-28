@@ -157,11 +157,18 @@ async function installPricingFixtures(
       totals: { ...counts, request_count: requestCount, input_tokens: inputTokens, output_tokens: outputTokens, cache_creation_input_tokens: cacheCreationInputTokens, cache_read_input_tokens: cacheReadInputTokens, error_count: errorCount, error_rate: requestCount === 0 ? 0 : errorCount / requestCount, virtual_cost_micros: amount, avg_latency_ms: averageLatencyMs },
       sparkline: { buckets },
     });
-    if (path === '/admin/v1/dashboard/usage') return json({
-      range: '24h', step: 'hour', group_by: url.searchParams.get('group_by') ?? 'principal',
-      window_start_unix_secs: NOW - 86400, window_end_unix_secs: NOW, observed: true,
-      series: [{ key: PRINCIPAL, buckets }],
-    });
+    if (path === '/admin/v1/dashboard/usage') {
+      const usage = {
+        range: '24h', step: 'hour', group_by: url.searchParams.get('group_by') ?? 'principal',
+        window_start_unix_secs: NOW - 86400, window_end_unix_secs: NOW, observed: true,
+        series: [{ key: PRINCIPAL, buckets }],
+      };
+      return json(
+        url.searchParams.get('by_provider') === 'true'
+          ? { providers: { anthropic: { data: usage }, openai: { data: { ...usage, series: [] } } } }
+          : usage,
+      );
+    }
     if (path === '/admin/v1/events/recent') return json({ events: [event], observed: true, count: 1, limit: 200 });
     if (path === '/admin/v1/events/detail') return json(event);
     if (path === '/admin/v1/events/stream') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': connected\n\n' });
@@ -369,20 +376,15 @@ try {
               await installPricingFixtures(page, scenario.state, theme, buckets);
               await page.goto(`${origin}/providers/anthropic?range=24h`);
               await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-              // Until the upstream inventory loads, /providers/$provider renders the
-              // unscoped overview and then remounts as the provider page, which
-              // refetches every panel. Measure only the final provider page.
-              const usageHeading = page.locator('#overview-usage-title');
-              await expect(usageHeading).toHaveText(/^(Anthropic|Usage)$/);
-              await expect(
-                usageHeading.getByRole('img', { name: 'Anthropic provider' }),
-              ).toBeVisible();
-              const cost = page.getByTestId('overview-kpi-cost');
-              await expect(cost.locator('[data-slot="value"]')).not.toBeEmpty();
+              // The first of each pair is the layout before the 2026-12 redesign,
+              // which a base branch may still serve.
+              const cost = page.getByTestId('overview-kpi-cost').or(page.getByTestId('overview-traffic-cost'));
+              await expect(cost).toContainText(/[$—]|unavailable|unknown/i);
               await expect(page.getByTestId('top-principal-row')).toHaveCount(1);
-              if (sdk) {
-                await expect.poll(() => sdk.read({ component: 'radio', label: 'Usage range', selectedLabel: '24h' }), {
-                  message: 'The SDK Usage range should match the 24h URL filter',
+              // Phones choose the range from a select.
+              if (sdk && width >= 640) {
+                await expect.poll(() => sdk.read({ component: 'radio', label: 'Time range', selectedLabel: '24h' }), {
+                  message: 'The SDK time range should match the 24h URL filter',
                 }).toHaveLength(1);
               }
               await page.evaluate(() => document.fonts.ready);
@@ -390,19 +392,19 @@ try {
               await centerAndAssertUsableViewport(page, cost, `Cost KPI ${scenario.name} ${width}px ${theme}`);
               const overviewFile = `overview-${scenario.name}-${width}-${theme}.png`;
               await page.screenshot({ path: resolve(outputRoot, overviewFile), fullPage: false, animations: 'disabled' });
-              const principals = page.getByRole('region', { name: 'Top principals' });
+              const principals = page.locator('section', { has: page.getByRole('heading', { name: 'Top principals' }) }).last();
               await expect(principals).toBeVisible();
               await expect(principals.getByTestId('top-principal-row')).toHaveCount(1);
               await centerAndAssertUsableViewport(page, principals, `Top principals ${scenario.name} ${width}px ${theme}`);
               const principalsFile = `principals-${scenario.name}-${width}-${theme}.png`;
               await page.screenshot({ path: resolve(outputRoot, principalsFile), fullPage: false, animations: 'disabled' });
 
-              await page.goto(`${origin}/?range=24h`);
-              await page.getByRole('row', { name: 'View request pricing-event' }).getByText('pricing-model', { exact: true }).click();
-              const drawer = page.getByRole('dialog', { name: 'Request detail' });
+              await page.goto(`${origin}/providers/anthropic?range=24h`);
+              await page.locator('tr', { hasText: 'pricing-model' }).getByText('pricing-model', { exact: true }).click();
+              const drawer = page.getByRole('dialog', { name: /^Request detail/ }).or(page.getByRole('dialog').filter({ hasText: 'pricing-model' }));
               await expect(drawer).toBeVisible();
               if (sdk) {
-                await expect.poll(() => sdk.read({ component: 'dialog', label: 'Request detail', state: { open: true } }), {
+                await expect.poll(() => sdk.read({ component: 'dialog', state: { open: true } }), {
                   message: 'The SDK should report the request detail drawer as open',
                 }).toHaveLength(1);
               }
@@ -439,7 +441,7 @@ try {
                 }).toHaveLength(1);
               }
               await page.evaluate(() => document.fonts.ready);
-              const credits = usageCard.locator('[data-cell="Credits used"]');
+              const credits = usageCard.locator('[data-cell="Credits used"]').or(usageCard.getByTestId('api-key-credits')).last();
               await expect(credits).toBeVisible();
               const creditsText = await credits.innerText();
               await centerAndAssertUsableViewport(page, credits, `API credits ${scenario.name} ${width}px ${theme}`);

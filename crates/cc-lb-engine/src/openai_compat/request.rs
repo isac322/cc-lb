@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use cc_lb_domain::{
     CoerceOrReject, DropOrReject, EmulateDropOrReject, HostedToolHandling, MetadataHandling,
+    OpenaiOauthCompatPolicy, OptionalFieldHandling,
 };
 use serde_json::{Map, Value, json};
 
@@ -106,9 +107,9 @@ pub(crate) fn uses_automatic_boundaries(body: &Value) -> bool {
             })
 }
 
-fn needs_input_repair(item: &Value, implicit: bool) -> bool {
-    typed_system_message(item)
-        || (implicit
+fn needs_input_repair(item: &Value, system: bool, markers: bool) -> bool {
+    (system && typed_system_message(item))
+        || (markers
             && breakpoint_field(item).is_some_and(|field| {
                 item.get(field)
                     .and_then(Value::as_array)
@@ -116,12 +117,27 @@ fn needs_input_repair(item: &Value, implicit: bool) -> bool {
             }))
 }
 
-pub(super) fn normalize_codex_input(obj: &mut Cow<'_, Map<String, Value>>) {
+pub(super) fn normalize_codex_input(
+    obj: &mut Cow<'_, Map<String, Value>>,
+    policy: &OpenaiOauthCompatPolicy,
+) -> Result<(), super::CompatReject> {
+    use OptionalFieldHandling::{Drop, Passthrough, Reject};
     let implicit = obj
         .get("prompt_cache_options")
         .is_none_or(default_cache_policy);
     if implicit && obj.contains_key("prompt_cache_options") {
-        obj.to_mut().remove("prompt_cache_options");
+        match policy.prompt_cache_options {
+            Drop => {
+                obj.to_mut().remove("prompt_cache_options");
+            }
+            Reject => return Err(reject("prompt_cache_options")),
+            Passthrough => {}
+        }
+    }
+    let system = policy.system_message_type != Passthrough;
+    let markers = implicit && policy.prompt_cache_breakpoint != Passthrough;
+    if !system && !markers {
+        return Ok(());
     }
     // Delay cloning native requests until the first change.
     let Some(first) = obj
@@ -130,32 +146,42 @@ pub(super) fn normalize_codex_input(obj: &mut Cow<'_, Map<String, Value>>) {
         .and_then(|items| {
             items
                 .iter()
-                .position(|item| needs_input_repair(item, implicit))
+                .position(|item| needs_input_repair(item, system, markers))
         })
     else {
-        return;
+        return Ok(());
     };
     if let Some(items) = obj.to_mut().get_mut("input").and_then(Value::as_array_mut) {
-        for item in &mut items[first..] {
-            if typed_system_message(item)
+        for (i, item) in items.iter_mut().enumerate().skip(first) {
+            if system
+                && typed_system_message(item)
                 && let Some(message) = item.as_object_mut()
             {
+                if policy.system_message_type == Reject {
+                    return Err(reject(&format!("input[{i}].type")));
+                }
                 message.remove("type");
             }
-            if implicit
+            if markers
                 && let Some(field) = breakpoint_field(item)
                 && let Some(blocks) = item.get_mut(field).and_then(Value::as_array_mut)
             {
-                for block in blocks {
+                for (j, block) in blocks.iter_mut().enumerate() {
                     if default_marker(block, field)
                         && let Some(part) = block.as_object_mut()
                     {
+                        if policy.prompt_cache_breakpoint == Reject {
+                            return Err(reject(&format!(
+                                "input[{i}].{field}[{j}].prompt_cache_breakpoint"
+                            )));
+                        }
                         part.remove("prompt_cache_breakpoint");
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 pub fn normalize_responses_request(
@@ -329,7 +355,7 @@ pub fn normalize_responses_request(
             ));
         }
     }
-    normalize_codex_input(&mut obj);
+    normalize_codex_input(&mut obj, input.policy)?;
     Ok(Normalized {
         body: match obj {
             Cow::Owned(obj) => Some(Value::Object(obj)),
@@ -620,6 +646,96 @@ mod tests {
         })
         .unwrap();
         assert!(n.body.is_none());
+    }
+
+    #[test]
+    fn responses_field_policies_are_independent_and_report_the_original_path() {
+        use OptionalFieldHandling::{Drop, Passthrough, Reject};
+        let body = json!({
+            "stream":true,"store":false,"prompt_cache_options":{"mode":"implicit"},
+            "input":[{"role":"user","content":"hi"},
+                     {"type":"message","role":"system","content":"Be brief."},
+                     {"type":"function_call_output","call_id":"c","output":[
+                         {"type":"input_text","text":"tool result","prompt_cache_breakpoint":{"mode":"explicit"}}
+                     ]}]
+        });
+        for transport in [Transport::Http, Transport::WebSocket] {
+            let normalize = |body: &Value, policy: &OpenaiOauthCompatPolicy| {
+                normalize_responses_request(NormalizeInput {
+                    body,
+                    policy,
+                    transport,
+                })
+            };
+            let pass = OpenaiOauthCompatPolicy {
+                prompt_cache_options: Passthrough,
+                prompt_cache_breakpoint: Passthrough,
+                system_message_type: Passthrough,
+                ..Default::default()
+            };
+            assert!(normalize(&body, &pass).unwrap().body.is_none());
+            for (policy, param) in [
+                (
+                    OpenaiOauthCompatPolicy {
+                        prompt_cache_options: Reject,
+                        ..pass
+                    },
+                    "prompt_cache_options",
+                ),
+                (
+                    OpenaiOauthCompatPolicy {
+                        prompt_cache_breakpoint: Reject,
+                        ..pass
+                    },
+                    "input[2].output[0].prompt_cache_breakpoint",
+                ),
+                (
+                    OpenaiOauthCompatPolicy {
+                        system_message_type: Reject,
+                        ..pass
+                    },
+                    "input[1].type",
+                ),
+            ] {
+                let err = normalize(&body, &policy).err().unwrap();
+                assert_eq!(err.param, param);
+                assert_eq!(err.code, "unsupported_parameter");
+                assert_eq!(
+                    super::super::compact::compact_request_to_responses(&body, &policy)
+                        .unwrap_err()
+                        .param,
+                    param
+                );
+            }
+            let mixed = OpenaiOauthCompatPolicy {
+                prompt_cache_breakpoint: Drop,
+                ..pass
+            };
+            let sent = normalize(&body, &mixed).unwrap();
+            let mut expected = body.clone();
+            expected["input"][2]["output"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("prompt_cache_breakpoint");
+            assert_eq!(sent.body, Some(expected));
+            assert!(!sent.normalize_response);
+            let strict = OpenaiOauthCompatPolicy {
+                prompt_cache_options: Reject,
+                prompt_cache_breakpoint: Reject,
+                ..pass
+            };
+            for options in [
+                json!({"mode":"explicit"}),
+                json!({"ttl":"12h"}),
+                json!({"mode":"implicit","future":true}),
+                json!(42),
+                Value::Null,
+            ] {
+                let mut custom = body.clone();
+                custom["prompt_cache_options"] = options;
+                assert!(normalize(&custom, &strict).unwrap().body.is_none());
+            }
+        }
     }
 
     #[test]

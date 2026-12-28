@@ -2,20 +2,28 @@ use std::borrow::Cow;
 
 use url::Url;
 
+/// Query parameters that carry a client credential.
+const CREDENTIAL_PARAMS: [&str; 4] = ["key", "api_key", "access_token", "auth_token"];
+
+fn is_credential_param(name: &str) -> bool {
+    CREDENTIAL_PARAMS
+        .iter()
+        .any(|param| name.eq_ignore_ascii_case(param))
+}
+
 fn is_query_api_key_param(segment: &str) -> bool {
     let raw_name = segment.split('=').next().unwrap_or(segment);
     if !raw_name.contains('%') {
-        return raw_name.eq_ignore_ascii_case("key") || raw_name.eq_ignore_ascii_case("api_key");
+        return is_credential_param(raw_name);
     }
     url::form_urlencoded::parse(raw_name.as_bytes())
         .next()
-        .is_some_and(|(name, _)| {
-            name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("api_key")
-        })
+        .is_some_and(|(name, _)| is_credential_param(&name))
 }
 
-/// Removes case-insensitive `key` and `api_key` query parameters (including
-/// percent-encoded parameter names) while preserving all other query segments
+/// Removes case-insensitive credential query parameters (`key`, `api_key`,
+/// `access_token` and `auth_token`, including percent-encoded names and
+/// repeated parameters) while preserving all other query segments
 /// and their order verbatim.
 #[must_use]
 pub fn scrub_query_api_key(query: &str) -> Cow<'_, str> {
@@ -32,8 +40,8 @@ pub fn scrub_query_api_key(query: &str) -> Cow<'_, str> {
     )
 }
 
-/// Removes case-insensitive `key` and `api_key` query parameters (including
-/// percent-encoded parameter names) from a URL while preserving non-secret
+/// Removes the credential query parameters that [`scrub_query_api_key`]
+/// removes from a URL while preserving non-secret
 /// segments verbatim.
 pub fn scrub_url_query_api_key(url: &mut Url) {
     let Some(query) = url.query() else {
@@ -106,6 +114,36 @@ mod tests {
             scrub_query_api_key("foo=a%20b&%66oo=bar"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn scrub_query_api_key_removes_token_segments() {
+        for name in [
+            "access_token",
+            "ACCESS_TOKEN",
+            "%61ccess_token",
+            "access%5Ftoken",
+            "auth_token",
+            "Auth_Token",
+            "auth%5ftoken",
+        ] {
+            assert_eq!(
+                scrub_query_api_key(&format!("a=1&{name}=s1&b=%20&{name}=s2&{name}")),
+                "a=1&b=%20",
+                "{name}"
+            );
+        }
+        for kept in [
+            "access_tokens=1",
+            "my_auth_token=1",
+            "token=1",
+            "%2561ccess_token=1",
+        ] {
+            assert!(
+                matches!(scrub_query_api_key(kept), Cow::Borrowed(_)),
+                "{kept}"
+            );
+        }
     }
 
     #[test]

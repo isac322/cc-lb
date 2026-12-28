@@ -52,6 +52,7 @@ pub(crate) fn api_key_access_response(
                 | UpstreamKind::OpenaiApiKey
                 | UpstreamKind::GeminiApiKey
                 | UpstreamKind::XaiApiKey
+                | UpstreamKind::MuseApiKey
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential
         )
@@ -215,6 +216,7 @@ mod tests {
             UpstreamKind::AnthropicOauth,
             UpstreamKind::OpenaiOauth,
             UpstreamKind::GeminiOauth,
+            UpstreamKind::MuseOauth,
         ] {
             assert_eq!(
                 api_key_access_response(&record(kind), Some(&details())),
@@ -232,6 +234,7 @@ mod tests {
         for (kind, provider) in [
             (UpstreamKind::OpenaiApiKey, Provider::Openai),
             (UpstreamKind::GeminiApiKey, Provider::Gemini),
+            (UpstreamKind::MuseApiKey, Provider::Muse),
         ] {
             let mut details = details();
             details.provider = Some(provider);

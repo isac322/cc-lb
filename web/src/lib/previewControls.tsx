@@ -177,6 +177,7 @@ const SUBSETS = [
   { value: 'openai', label: 'OpenAI only' },
   { value: 'gemini', label: 'Gemini only' },
   { value: 'xai', label: 'xAI only' },
+  { value: 'muse', label: 'Muse only' },
   { value: 'anthropic,openai', label: 'Anthropic + OpenAI' },
 ];
 const SELECT_CLASS =

@@ -1495,9 +1495,9 @@ test('UI-02 preserves the real stale-revision 409 toggle behavior', async ({
         exact: true,
       }).click();
       const settings = page.getByRole('dialog', { name: 'Cache keepalive settings' });
-      const draft = settings.getByRole('switch', { name: 'Cache keepalive enabled' });
+      const draft = settings.getByRole('switch', { name: 'Keep idle caches alive' });
       await expect(draft).toBeChecked();
-      const target = { component: 'switch', label: 'Cache keepalive enabled' };
+      const target = { component: 'switch', label: 'Keep idle caches alive' };
       await expect.poll(() => sdk.read(target)).toMatchObject([{ checked: true }]);
       const [{ ref }] = await sdk.read(target);
       expect(await sdk.act({

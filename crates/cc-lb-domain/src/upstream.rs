@@ -35,6 +35,12 @@ pub enum Upstream {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_url: Option<Url>,
     },
+    /// Direct Muse (Meta Model API) endpoint.
+    MuseDirect {
+        /// Operator-configured base URL override for this upstream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<Url>,
+    },
 }
 
 /// Provider implemented by an upstream.
@@ -49,6 +55,8 @@ pub enum Provider {
     Gemini,
     /// xAI API provider.
     Xai,
+    /// Muse (Meta Model API) provider.
+    Muse,
 }
 
 impl Provider {
@@ -59,6 +67,7 @@ impl Provider {
             Self::Openai => "openai",
             Self::Gemini => "gemini",
             Self::Xai => "xai",
+            Self::Muse => "muse",
         }
     }
 }
@@ -194,6 +203,10 @@ pub enum UpstreamKind {
     XaiApiKey,
     /// xAI OAuth subscription upstream.
     XaiOauth,
+    /// Muse (Meta Model API) API-key upstream.
+    MuseApiKey,
+    /// Muse Code OAuth subscription upstream.
+    MuseOauth,
 }
 impl UpstreamKind {
     /// Returns the provider implemented by this upstream.
@@ -206,6 +219,7 @@ impl UpstreamKind {
             | Self::VertexApiKey
             | Self::VertexCredential => Provider::Gemini,
             Self::XaiApiKey | Self::XaiOauth => Provider::Xai,
+            Self::MuseApiKey | Self::MuseOauth => Provider::Muse,
         }
     }
 
@@ -216,11 +230,14 @@ impl UpstreamKind {
             | Self::OpenaiApiKey
             | Self::GeminiApiKey
             | Self::XaiApiKey
+            | Self::MuseApiKey
             | Self::VertexApiKey
             | Self::VertexCredential => CredentialKind::ApiKey,
-            Self::AnthropicOauth | Self::OpenaiOauth | Self::GeminiOauth | Self::XaiOauth => {
-                CredentialKind::Oauth
-            }
+            Self::AnthropicOauth
+            | Self::OpenaiOauth
+            | Self::GeminiOauth
+            | Self::XaiOauth
+            | Self::MuseOauth => CredentialKind::Oauth,
         }
     }
 
@@ -237,21 +254,26 @@ impl UpstreamKind {
             Self::VertexCredential => "vertex_credential",
             Self::XaiApiKey => "xai_api_key",
             Self::XaiOauth => "xai_oauth",
+            Self::MuseApiKey => "muse_api_key",
+            Self::MuseOauth => "muse_oauth",
         }
     }
 
     /// Returns the default [`CredentialMode`] for newly created records of this kind.
     pub const fn default_credential_mode(self) -> CredentialMode {
         match self {
-            Self::AnthropicOauth | Self::OpenaiOauth | Self::GeminiOauth | Self::XaiOauth => {
-                CredentialMode::Oauth
-            }
+            Self::AnthropicOauth
+            | Self::OpenaiOauth
+            | Self::GeminiOauth
+            | Self::XaiOauth
+            | Self::MuseOauth => CredentialMode::Oauth,
             Self::AnthropicApiKey
             | Self::OpenaiApiKey
             | Self::GeminiApiKey
             | Self::VertexApiKey
             | Self::VertexCredential
-            | Self::XaiApiKey => CredentialMode::StoredSecret,
+            | Self::XaiApiKey
+            | Self::MuseApiKey => CredentialMode::StoredSecret,
         }
     }
 
@@ -355,11 +377,12 @@ pub const BUILTIN_SUBSCRIPTION_PREFERENCE_ID: Uuid = Uuid::from_u128(2);
 pub const BUILTIN_SUBSCRIPTION_PREFERENCE_NAME: &str = "subscription-preference";
 /// Providers whose subscription quota semantics are supported by the built-in
 /// subscription-preference filter (single source of truth for runtime and admin).
-pub const BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS: [Provider; 4] = [
+pub const BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS: [Provider; 5] = [
     Provider::Anthropic,
     Provider::Openai,
     Provider::Gemini,
     Provider::Xai,
+    Provider::Muse,
 ];
 
 /// Anthropic request/response header naming the workspace an org-scoped API key acts in.
@@ -375,7 +398,7 @@ pub const ANTHROPIC_IDENTITY_HEADERS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::UpstreamKind;
-    use crate::{CredentialKind, Provider};
+    use crate::{CredentialKind, CredentialMode, Provider};
 
     #[test]
     fn anthropic_api_key_has_provider_neutral_classification() {
@@ -413,6 +436,38 @@ mod tests {
         assert_eq!(UpstreamKind::AnthropicApiKey.as_str(), "anthropic_api_key");
         assert_eq!(UpstreamKind::AnthropicOauth.as_str(), "anthropic_oauth");
     }
+    #[test]
+    fn muse_kinds_map_to_provider_credential_and_mode() {
+        for (kind, credential, mode, wire_name) in [
+            (
+                UpstreamKind::MuseApiKey,
+                CredentialKind::ApiKey,
+                CredentialMode::StoredSecret,
+                "muse_api_key",
+            ),
+            (
+                UpstreamKind::MuseOauth,
+                CredentialKind::Oauth,
+                CredentialMode::Oauth,
+                "muse_oauth",
+            ),
+        ] {
+            assert_eq!(kind.provider(), Provider::Muse);
+            assert_eq!(kind.credential_kind(), credential);
+            assert_eq!(kind.default_credential_mode(), mode);
+            assert_eq!(kind.as_str(), wire_name);
+            assert_eq!(
+                serde_json::to_value(kind).expect("kind serializes"),
+                wire_name
+            );
+            assert!(!kind.supports_wif());
+        }
+        assert_eq!(
+            serde_json::to_value(Provider::Muse).expect("provider serializes"),
+            Provider::Muse.as_str()
+        );
+    }
+
     #[test]
     fn qa_kind_1_all_eight_kinds_keep_provider_credential_and_wire_mappings() {
         let mappings = [
@@ -497,6 +552,8 @@ mod tests {
             UpstreamKind::VertexCredential,
             UpstreamKind::XaiApiKey,
             UpstreamKind::XaiOauth,
+            UpstreamKind::MuseApiKey,
+            UpstreamKind::MuseOauth,
         ];
         for variant in expected_variants {
             match variant {
@@ -509,7 +566,9 @@ mod tests {
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential
                 | UpstreamKind::XaiApiKey
-                | UpstreamKind::XaiOauth => {}
+                | UpstreamKind::XaiOauth
+                | UpstreamKind::MuseApiKey
+                | UpstreamKind::MuseOauth => {}
             }
         }
 

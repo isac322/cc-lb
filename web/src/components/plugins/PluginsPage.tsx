@@ -1,333 +1,293 @@
-import { useNavigate } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
+import { ChevronLeft, Eraser } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { isPermissionDenied } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
+import { failureText } from '../../lib/errors';
 import {
   useDefaultPluginChain,
+  useGcPlugins,
   usePluginRegistry,
-  useUploadWasm,
 } from '../../lib/queries';
 import { Route } from '../../routes/plugins';
-import { HelpIcon } from '../ui/HelpIcon';
+import { ImpactDialog } from '../kit/ImpactDialog';
+import { OverflowMenu } from '../kit/OverflowMenu';
+import { PAGE_TITLE_ID } from '../layout/pageTitle';
+import { useShellTitle } from '../layout/shellTitle';
+import { LoadFailure } from '../ui/LoadFailure';
 import { DocumentFrame } from '../ui/PageFrame';
 import { PermissionState } from '../ui/PermissionState';
-import {
-  Badge,
-  Button,
-  Modal,
-  Notice,
-  Section,
-  Skeleton,
-} from '../ui/primitives';
-import { BackToCatalogLink } from './BackToCatalogLink';
+import { Button, EmptyState, Skeleton } from '../ui/primitives';
 import { DefaultPluginChainsEditor } from './DefaultPluginChainsEditor';
 import { PluginCatalog } from './PluginCatalog';
 import { PluginDetail } from './PluginDetail';
-import { PluginUploadCard } from './PluginUploadCard';
+import { PluginUploadDialog } from './PluginUploadDialog';
 
-function PluginDetailSkeleton() {
+function DetailSkeleton() {
   return (
     <div
+      role="status"
       aria-busy="true"
       aria-label="Loading plugin details"
-      className="space-y-12"
-      role="status"
+      className="flex flex-col gap-10"
     >
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-x-10 gap-y-12">
-        <div className="lg:col-span-2 space-y-12">
-          <Section title="What this plugin does">
-            <div className="space-y-5 min-h-64">
-              <div className="space-y-2">
-                <Skeleton className="h-4 w-24" />
-                <Skeleton className="h-16" />
-              </div>
-              <div className="space-y-2">
-                <Skeleton className="h-4 w-16" />
-                <Skeleton className="h-16" />
-              </div>
-              <div className="space-y-2">
-                <Skeleton className="h-4 w-32" />
-                <Skeleton className="h-7 w-40" />
-              </div>
-            </div>
-          </Section>
-
-          <Section title="Used by">
-            <div className="min-h-28">
-              <Skeleton className="h-20" />
-            </div>
-          </Section>
-
-          <Section title="Use this plugin">
-            <div className="space-y-4 min-h-32">
-              <Skeleton className="h-10" />
-              <div className="flex flex-wrap gap-3">
-                <Skeleton className="h-9 w-48" />
-                <Skeleton className="h-9 w-44" />
-              </div>
-            </div>
-          </Section>
-        </div>
-
-        <div className="space-y-12">
-          <Section title="File details">
-            <div className="space-y-3 min-h-64">
-              <div className="flex justify-between">
-                <Skeleton className="h-4 w-20" />
-                <Skeleton className="h-4 w-16" />
-              </div>
-              <div className="flex justify-between">
-                <Skeleton className="h-4 w-12" />
-                <Skeleton className="h-4 w-20" />
-              </div>
-              <div className="flex justify-between">
-                <Skeleton className="h-4 w-16" />
-                <Skeleton className="h-4 w-32" />
-              </div>
-              <div className="flex justify-between">
-                <Skeleton className="h-4 w-20" />
-                <Skeleton className="h-4 w-24" />
-              </div>
-              <div className="flex justify-between">
-                <Skeleton className="h-4 w-16" />
-                <Skeleton className="h-4 w-32" />
-              </div>
-            </div>
-          </Section>
-
-          <Section title="Manage this plugin">
-            <div className="space-y-6 min-h-72">
-              <Skeleton className="h-16" />
-              <Skeleton className="h-20" />
-              <Skeleton className="h-16" />
-            </div>
-          </Section>
-        </div>
+      <div className="flex flex-col gap-3">
+        <Skeleton className="h-7 w-56" />
+        <Skeleton className="h-4 w-full max-w-md" />
       </div>
+      {[4, 3, 2].map((rows) => (
+        <div key={rows}>
+          <Skeleton className="h-5 w-32" />
+          <div className="mt-4 border-t border-row">
+            {Array.from({ length: rows }).map((_, index) => (
+              <div
+                key={index}
+                className="flex h-12 items-center gap-6 border-b border-row"
+              >
+                <Skeleton className="h-4 w-24" />
+                <Skeleton className="h-4 w-full max-w-sm" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
 
-function PluginsCatalogFrame({
-  activeTab,
-  libraryCount,
-  onSelectPlugin,
-  onUpload,
-  onChangeTab,
-  uploadModal,
+/** "Clean up old uploads", behind the page's overflow menu. */
+function CleanUpDialog({
+  open,
+  onClose,
 }: {
-  activeTab: 'library' | 'defaults';
-  libraryCount: number | undefined;
-  onSelectPlugin: (id: string) => void;
-  onUpload?: () => void;
-  onChangeTab: (next: 'library' | 'defaults') => void;
-  uploadModal: React.ReactNode;
+  open: boolean;
+  onClose: () => void;
 }) {
-  const defaultRouterChain = useDefaultPluginChain('router');
-  const defaultShapeChain = useDefaultPluginChain('shape');
-  const defaultCount =
-    (defaultRouterChain.data?.entries.length ?? 0) +
-    (defaultShapeChain.data?.entries.length ?? 0);
-
+  const gc = useGcPlugins();
+  const close = () => {
+    gc.reset();
+    onClose();
+  };
   return (
-    <DocumentFrame<'library' | 'defaults'>
-      title="Plugins"
-      tabs={{
-        idPrefix: 'plugins',
-        ariaLabel: 'Plugins views',
-        value: activeTab,
-        onChange: onChangeTab,
-        trailingLink: {
-          to: '/principals',
-          label: 'Principals',
-        },
-        items: [
-          {
-            value: 'library',
-            label: 'Library',
-            trailing:
-              libraryCount !== undefined ? (
-                <Badge tone="neutral">{libraryCount}</Badge>
-              ) : undefined,
+    <ImpactDialog
+      open={open}
+      title="Clean up old uploads?"
+      stops={['Deletes files that no listed plugin uses.']}
+      lost={['To get one back, upload it again.']}
+      confirmLabel="Clean up old uploads"
+      pending={gc.isPending}
+      error={
+        gc.error && failureText('The old uploads were not deleted', gc.error)
+      }
+      onCancel={close}
+      onConfirm={() => {
+        if (gc.isPending) return;
+        gc.mutate(undefined, {
+          onSuccess: ({ count }) => {
+            close();
+            toast.success(
+              count === 0
+                ? 'There were no old uploads to delete'
+                : `Deleted ${count} old ${count === 1 ? 'upload' : 'uploads'}`,
+            );
           },
-          {
-            value: 'defaults',
-            label: 'Default chains',
-            trailing:
-              defaultRouterChain.data !== undefined &&
-              defaultShapeChain.data !== undefined ? (
-                <Badge tone="neutral">{defaultCount}</Badge>
-              ) : undefined,
-          },
-        ],
+        });
       }}
-    >
-      {activeTab === 'defaults' ? (
-        isPermissionDenied(defaultRouterChain.error) ||
-        isPermissionDenied(defaultShapeChain.error) ? (
-          <PermissionState />
-        ) : (
-          <DefaultPluginChainsEditor onNavigateToPlugin={onSelectPlugin} />
-        )
-      ) : (
-        <PluginCatalog onSelectPlugin={onSelectPlugin} onUpload={onUpload} />
-      )}
-      {uploadModal}
-    </DocumentFrame>
+    />
   );
 }
 
 export function PluginsPage() {
   const can = useOrdinaryPermission();
   const canUpload = can('plugins:upload');
-  const { plugin: selectedPluginId, action, tab } = Route.useSearch();
+  const { plugin: selectedId, action, tab } = Route.useSearch();
   const navigate = useNavigate({ from: Route.id });
-  const reg = usePluginRegistry();
-  const upload = useUploadWasm();
-  const handledUploadAction = useRef(false);
+  const registry = usePluginRegistry();
+  const router = useDefaultPluginChain('router');
+  const shape = useDefaultPluginChain('shape');
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [cleanUpOpen, setCleanUpOpen] = useState(false);
 
-  const activeTab = tab === 'defaults' ? 'defaults' : 'library';
-  const denied = isPermissionDenied(reg.error);
-  const libraryCount = denied ? undefined : reg.data?.entries.length;
-
-  const setSelectedPluginId = (id: string | null) => {
-    navigate({
-      search: (previous) => ({
-        ...previous,
-        plugin: id || undefined,
+  const select = useCallback(
+    (id: string | undefined, { replace = false } = {}) =>
+      void navigate({
+        replace,
+        search: (previous) => ({ ...previous, plugin: id }),
+        // Going back, focus brings the row left into view.
+        resetScroll: id !== undefined,
       }),
-    });
-  };
+    [navigate],
+  );
 
+  // Leaving a plugin hands focus back to where it was opened from.
+  const openId = useRef(selectedId);
   useEffect(() => {
-    if (action !== 'upload') {
-      handledUploadAction.current = false;
-      return;
-    }
-    if (canUpload) setUploadOpen(true);
-  }, [action, canUpload]);
+    const left = openId.current;
+    openId.current = selectedId;
+    if (!left || selectedId) return;
+    const opener =
+      document.querySelector<HTMLElement>(
+        `[data-plugin-id="${CSS.escape(left)}"]`,
+      ) ?? document.getElementById(PAGE_TITLE_ID);
+    opener?.focus();
+  }, [selectedId]);
 
-  const consumeUploadAction = useCallback(() => {
-    if (action !== 'upload' || handledUploadAction.current) return;
-    handledUploadAction.current = true;
-    navigate({
+  // `?action=upload` opens the dialog once and leaves the address.
+  useEffect(() => {
+    if (action !== 'upload') return;
+    if (canUpload) setUploadOpen(true);
+    void navigate({
       replace: true,
       search: (previous) => ({ ...previous, action: undefined }),
     });
-  }, [action, navigate]);
+  }, [action, canUpload, navigate]);
 
-  const selectedPlugin = reg.data?.entries.find(
-    (p) => p.id === selectedPluginId,
+  const selected = registry.data?.entries.find(
+    (plugin) => plugin.id === selectedId,
   );
+  useShellTitle(null, selected?.name);
 
-  const handleUploaded = (id: string) => {
-    setUploadOpen(false);
-    setSelectedPluginId(id);
-  };
-
-  const hasRegistryData = reg.data !== undefined;
-  const detailLoading =
-    Boolean(selectedPluginId) &&
-    (Boolean(reg.isLoading) || (Boolean(reg.isPending) && !hasRegistryData));
-  const detailError =
-    Boolean(selectedPluginId) && Boolean(reg.isError) && !hasRegistryData;
-  const backToCatalog = () => setSelectedPluginId(null);
-
-  const uploadModal = (
-    <Modal
-      open={canUpload && uploadOpen}
+  const uploadDialog = canUpload ? (
+    <PluginUploadDialog
+      open={uploadOpen}
       onOpenChange={setUploadOpen}
-      preventDismiss={upload.isPending}
-      size="md"
-      title="Upload plugin"
-    >
-      <PluginUploadCard
-        upload={upload}
-        bare
-        autoFocus
-        onAutoFocus={consumeUploadAction}
-        onUploaded={handleUploaded}
-      />
-    </Modal>
-  );
+      onUploaded={(id) => {
+        setUploadOpen(false);
+        select(id);
+      }}
+    />
+  ) : null;
 
-  if (selectedPluginId && denied) {
+  if (selectedId) {
     return (
       <DocumentFrame
-        back={<BackToCatalogLink onBack={backToCatalog} />}
         title="Plugins"
-      >
-        <PermissionState />
-      </DocumentFrame>
-    );
-  }
-
-  if (detailLoading || detailError || selectedPlugin) {
-    return (
-      <DocumentFrame
-        back={<BackToCatalogLink onBack={backToCatalog} />}
-        title={
-          selectedPlugin ? (
-            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="break-all">{selectedPlugin.name}</span>
-              {selectedPlugin.is_builtin ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <Badge tone="neutral">Built-in</Badge>
-                  <HelpIcon
-                    label="Built-in plugin"
-                    text="Built-in plugins cannot be edited or deleted."
-                  />
-                </span>
-              ) : null}
-            </span>
-          ) : detailError ? (
-            'Plugins'
-          ) : (
-            <>
-              <span className="sr-only">Loading plugin</span>
-              <Skeleton as="span" className="block h-7 w-52 max-w-full" />
-            </>
-          )
+        back={
+          <Link
+            to="/plugins"
+            search={{ plugin: undefined, action: undefined, tab }}
+            resetScroll={false}
+            className="-mt-2 -mb-3 -ml-1 flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 lg:min-h-8"
+          >
+            <ChevronLeft
+              aria-hidden="true"
+              className="size-4"
+              strokeWidth={1.75}
+            />
+            {tab === 'defaults' ? 'Defaults for new principals' : 'All plugins'}
+          </Link>
         }
       >
-        {detailLoading ? (
-          <PluginDetailSkeleton />
-        ) : detailError ? (
-          <Notice
-            tone="danger"
-            title="Could not load plugin library"
+        {selected ? (
+          <PluginDetail
+            plugin={selected}
+            // Nothing is left to come back to.
+            onDeleted={() => select(undefined, { replace: true })}
+          />
+        ) : isPermissionDenied(registry.error) ? (
+          <PermissionState />
+        ) : registry.data ? (
+          <EmptyState
+            headingLevel={2}
+            title="This plugin no longer exists"
             action={
-              <Button size="sm" onClick={() => void reg.refetch()}>
-                Retry
+              <Button onClick={() => select(undefined)}>
+                Show all plugins
               </Button>
             }
-          >
-            Check the admin connection and try again.
-          </Notice>
-        ) : selectedPlugin ? (
-          <PluginDetail plugin={selectedPlugin} onBack={backToCatalog} />
-        ) : null}
-        {uploadModal}
+          />
+        ) : registry.isError ? (
+          <LoadFailure
+            what="the plugin library"
+            error={registry.error}
+            onRetry={registry.refetch}
+            retrying={registry.isFetching}
+          />
+        ) : (
+          <DetailSkeleton />
+        )}
+        {uploadDialog}
       </DocumentFrame>
     );
   }
 
+  const activeTab = tab === 'defaults' ? 'defaults' : 'library';
+  const defaults =
+    router.data && shape.data
+      ? router.data.entries.length + shape.data.entries.length
+      : undefined;
+  const canClean = can('plugins:delete');
   return (
-    <PluginsCatalogFrame
-      activeTab={activeTab}
-      libraryCount={libraryCount}
-      onSelectPlugin={setSelectedPluginId}
-      onUpload={canUpload ? () => setUploadOpen(true) : undefined}
-      onChangeTab={(nextTab) => {
-        void navigate({
-          search: (previous) => ({
-            ...previous,
-            tab: nextTab === 'defaults' ? 'defaults' : undefined,
+    <DocumentFrame<'library' | 'defaults'>
+      title="Plugins"
+      actions={
+        activeTab === 'library' && (canUpload || canClean) ? (
+          <div className="flex flex-wrap items-center gap-2 max-sm:mt-2">
+            {/* An empty library offers the upload itself. */}
+            {canUpload && registry.data?.entries.length !== 0 ? (
+              <Button variant="primary" onClick={() => setUploadOpen(true)}>
+                Upload plugin
+              </Button>
+            ) : null}
+            {canClean ? (
+              <OverflowMenu
+                label="More plugin actions"
+                items={[
+                  {
+                    id: 'clean-up',
+                    label: 'Clean up old uploads',
+                    icon: <Eraser aria-hidden="true" />,
+                    onSelect: () => setCleanUpOpen(true),
+                  },
+                ]}
+              />
+            ) : null}
+          </div>
+        ) : undefined
+      }
+      tabs={{
+        idPrefix: 'plugins',
+        ariaLabel: 'Plugin views',
+        value: activeTab,
+        onChange: (next) =>
+          void navigate({
+            search: (previous) => ({
+              ...previous,
+              tab: next === 'defaults' ? 'defaults' : undefined,
+            }),
           }),
-        });
+        trailingLink:
+          activeTab === 'defaults'
+            ? { to: '/principals', label: 'Principals' }
+            : undefined,
+        items: [
+          {
+            value: 'library',
+            label: 'Library',
+            trailing: registry.data?.entries.length,
+          },
+          {
+            value: 'defaults',
+            label: 'Defaults for new principals',
+            trailing: defaults,
+          },
+        ],
       }}
-      uploadModal={uploadModal}
-    />
+    >
+      {activeTab === 'library' ? (
+        <PluginCatalog
+          onSelectPlugin={(id) => select(id)}
+          onUpload={canUpload ? () => setUploadOpen(true) : undefined}
+        />
+      ) : isPermissionDenied(router.error) ||
+        isPermissionDenied(shape.error) ? (
+        <PermissionState />
+      ) : (
+        <DefaultPluginChainsEditor onNavigateToPlugin={(id) => select(id)} />
+      )}
+      {uploadDialog}
+      <CleanUpDialog open={cleanUpOpen} onClose={() => setCleanUpOpen(false)} />
+    </DocumentFrame>
   );
 }

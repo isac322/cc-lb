@@ -1,7 +1,10 @@
 use serde_json::{Map, Value, json};
 
 /// Translate the public compact request into a Codex Responses request.
-pub fn compact_request_to_responses(body: &Value) -> Result<Value, super::CompatReject> {
+pub fn compact_request_to_responses(
+    body: &Value,
+    policy: &cc_lb_domain::OpenaiOauthCompatPolicy,
+) -> Result<Value, super::CompatReject> {
     if body
         .get("previous_response_id")
         .is_some_and(|v| !v.is_null())
@@ -41,7 +44,7 @@ pub fn compact_request_to_responses(body: &Value) -> Result<Value, super::Compat
     out.insert("store".into(), Value::Bool(false));
     out.insert("stream".into(), Value::Bool(true));
     let mut out = std::borrow::Cow::Owned(out);
-    super::request::normalize_codex_input(&mut out);
+    super::request::normalize_codex_input(&mut out, policy)?;
     Ok(Value::Object(out.into_owned()))
 }
 
@@ -94,7 +97,9 @@ mod tests {
     use super::*;
     #[test]
     fn string_input_is_wrapped_and_triggered() {
-        let v = compact_request_to_responses(&json!({"model":"m","input":"hi"})).unwrap();
+        let v =
+            compact_request_to_responses(&json!({"model":"m","input":"hi"}), &Default::default())
+                .unwrap();
         assert_eq!(
             v["input"].as_array().unwrap().last().unwrap()["type"],
             "compaction_trigger"
@@ -106,7 +111,7 @@ mod tests {
     #[test]
     fn compact_preserves_system_instructions_before_the_trigger() {
         let request = json!({"input":[{"type":"message","role":"system","content":"Be brief."}]});
-        let sent = compact_request_to_responses(&request).unwrap();
+        let sent = compact_request_to_responses(&request, &Default::default()).unwrap();
         assert_eq!(
             sent["input"],
             json!([{"role":"system","content":"Be brief."},{"type":"compaction_trigger"}])
@@ -118,14 +123,14 @@ mod tests {
         let mut body = json!({"prompt_cache_key":"stable","input":[
             {"role":"user","content":[{"type":"input_text","text":"q","prompt_cache_breakpoint":{"mode":"explicit"}}]}
         ]});
-        let implicit = compact_request_to_responses(&body).unwrap();
+        let implicit = compact_request_to_responses(&body, &Default::default()).unwrap();
         assert_eq!(
             implicit["input"][0]["content"][0],
             json!({"type":"input_text","text":"q"})
         );
         assert_eq!(implicit["prompt_cache_key"], "stable");
         body["prompt_cache_options"] = json!({"mode":"explicit"});
-        let explicit = compact_request_to_responses(&body).unwrap();
+        let explicit = compact_request_to_responses(&body, &Default::default()).unwrap();
         assert_eq!(explicit["input"][0], body["input"][0]);
         assert_eq!(
             explicit["prompt_cache_options"],
@@ -135,8 +140,11 @@ mod tests {
 
     #[test]
     fn previous_response_is_rejected() {
-        let e = compact_request_to_responses(&json!({"model":"m","previous_response_id":"r"}))
-            .unwrap_err();
+        let e = compact_request_to_responses(
+            &json!({"model":"m","previous_response_id":"r"}),
+            &Default::default(),
+        )
+        .unwrap_err();
         assert_eq!(e.param, "previous_response_id");
     }
     #[test]

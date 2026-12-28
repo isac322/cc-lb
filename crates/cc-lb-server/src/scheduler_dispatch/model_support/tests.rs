@@ -19,7 +19,58 @@ fn bundle(profile: GeminiOAuthProfile) -> OAuthTokenBundle {
         oauth_profile: profile,
         scopes: vec![],
         never_refresh: true,
+        muse: None,
     }
+}
+
+#[test]
+fn muse_catalog_uses_the_exchanged_key_without_client_identity() {
+    let mut bundle = bundle(GeminiOAuthProfile::GeminiCli);
+    let base = Url::parse("https://api.meta.ai/").unwrap();
+    assert!(
+        muse_oauth_catalog_request(&base, "/v1/models", &bundle).is_none(),
+        "the OAuth token must not reach the inference host"
+    );
+    bundle.muse = Some(cc_lb_aead::MuseMintedKey {
+        api_key: "LLM_1_test".to_owned(),
+        minted_at_unix_secs: 1,
+        api_origin: "https://api.meta.ai".to_owned(),
+    });
+    for path in MUSE_CATALOG_PATHS {
+        let request = muse_oauth_catalog_request(&base, path, &bundle).unwrap();
+        assert_eq!(request.method(), Method::GET);
+        assert_eq!(request.uri(), format!("https://api.meta.ai{path}").as_str());
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer LLM_1_test");
+        assert!(request.headers()[AUTHORIZATION].is_sensitive());
+        assert_eq!(request.headers().len(), 2);
+    }
+}
+
+#[test]
+fn muse_catalogs_merge_client_metadata_by_model_id() {
+    let models = serde_json::json!({"object": "list", "data": [{"id": "a"}, {"id": "b"}]});
+    let client = serde_json::json!({"object": "list", "data": [
+        {"id": "b", "metadata": {"muse-code": {"modalities": {"input": ["text"]}}}},
+        {"id": "client-only"},
+    ]});
+    let merged = merge_muse_catalogs(Some(models.clone()), Some(client.clone())).unwrap();
+    assert_eq!(
+        merged["data"],
+        serde_json::json!([
+            {"id": "a"},
+            {"id": "b", "metadata": {"muse-code": {"modalities": {"input": ["text"]}}}},
+            {"id": "client-only"},
+        ])
+    );
+    assert_eq!(
+        merge_muse_catalogs(Some(models.clone()), None),
+        Some(models)
+    );
+    assert_eq!(
+        merge_muse_catalogs(None, Some(client.clone())),
+        Some(client)
+    );
+    assert_eq!(merge_muse_catalogs(None, None), None);
 }
 
 #[test]

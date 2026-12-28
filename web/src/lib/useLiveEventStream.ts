@@ -486,7 +486,9 @@ export function useLiveEventStream(
 
     const update = parsed.data;
     if (update.phase === 'final') {
-      lastCursorRef.current = update.payload.cursor.toString();
+      // The payload cursor of a locally published final can sit above events that
+      // other replicas have not delivered. Only the frame id is a safe bookmark.
+      if (msg.id) lastCursorRef.current = msg.id;
     }
 
     return upsertLiveEvent(

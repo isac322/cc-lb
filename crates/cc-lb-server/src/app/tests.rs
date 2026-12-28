@@ -4,6 +4,9 @@ mod realtime_websocket_tests {
 mod websocket_handshake_tests {
     include!("../app_websocket_handshake_tests.rs");
 }
+mod vertex_live_location_tests {
+    include!("../app_vertex_live_location_tests.rs");
+}
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
@@ -942,24 +945,28 @@ fn request_body_caps_select_files_and_messages_independently() {
     };
 
     // When / Then
-    assert_eq!(caps.for_path("/v1/messages"), 3);
-    assert_eq!(caps.for_path("/v1/files"), 7);
-    assert_eq!(caps.for_path("/v1/files/id/content"), 7);
+    assert_eq!(caps.for_path("/v1/messages", None), 3);
+    assert_eq!(caps.for_path("/v1/files", None), 7);
+    assert_eq!(caps.for_path("/v1/files/id/content", None), 7);
     for path in [
         "/v1/audio/transcriptions",
         "/v1/audio/translations",
         "/v1/images/edits",
         "/v1/images/variations",
     ] {
-        assert_eq!(caps.for_path(path), 7, "{path}");
+        assert_eq!(caps.for_path(path, None), 7, "{path}");
     }
-    assert_eq!(caps.for_path("/v1/models"), 3);
+    assert_eq!(caps.for_path("/v1/models", None), 3);
+    let muse = Some(cc_lb_domain::Provider::Muse);
+    assert_eq!(caps.for_path("/v1/containers/cntr_1/files", muse), 7);
+    assert_eq!(caps.for_path("/v1/containers/cntr_1/files", None), 3);
+    assert_eq!(caps.for_path("/v1/asr/transcribe", muse), 7);
 }
 
 #[tokio::test]
 async fn body_too_large_response_reuses_anthropic_error_shape() {
     // Given / When
-    let response = body_too_large_response(cc_lb_domain::Provider::Anthropic);
+    let response = body_too_large_response(cc_lb_domain::Provider::Anthropic, "/v1/messages");
     let status = response.status();
     let content_type = response.headers()[axum::http::header::CONTENT_TYPE].clone();
     let body = response
@@ -1251,6 +1258,58 @@ fn pricing_limit_cost_estimator_uses_batch_fallback() {
 }
 
 #[test]
+fn pricing_limit_cost_estimator_reserves_audio_at_audio_rates() {
+    const MODEL: &str = "gemini/gemini-audio-test";
+    let mut snapshot = cc_lb_pricing::CatalogSnapshot::empty_cost_disabled();
+    snapshot.status = cc_lb_pricing::CatalogStatus::Ok;
+    snapshot.raw_json = serde_json::to_vec(&serde_json::json!({MODEL: {
+        "litellm_provider": "gemini",
+        "input_cost_per_token": 1e-6,
+        "output_cost_per_token": 2e-6,
+        "input_cost_per_audio_token": 3e-6,
+        "output_cost_per_audio_token": 12e-6,
+    }}))
+    .unwrap();
+    snapshot.models.insert(
+        MODEL.to_owned(),
+        cc_lb_pricing::Pricing {
+            native: None,
+            model: MODEL.to_owned(),
+            input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(1),
+            output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(2),
+            input_image_per_million_usd: None,
+            output_image_per_million_usd: None,
+            image_price_micros_usd: None,
+            by_tier: BTreeMap::new(),
+        },
+    );
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    catalog.install_snapshot(snapshot);
+    let estimator = PricingLimitCostEstimator { catalog };
+
+    let cost = |output_may_be_audio| {
+        cc_lb_engine::LimitCostEstimator::estimate_max_with_modalities_for_context(
+            &estimator,
+            "gemini-audio-test",
+            cc_lb_pricing::ModalityAdmissionEstimate {
+                input: cc_lb_lifecycle::ModalityCounts {
+                    text: Some(1_000_000),
+                    audio: Some(1_000_000),
+                    ..Default::default()
+                },
+                max_output_tokens: 1_000_000,
+                output_may_be_audio,
+                ..Default::default()
+            },
+            None,
+            cc_lb_pricing::PricingContext::Gemini,
+        )
+    };
+    assert_eq!(cost(false), Some(6_000_000));
+    assert_eq!(cost(true), Some(16_000_000));
+}
+
+#[test]
 fn default_fallback_contains_current_anthropic_pricing() {
     let catalog = cc_lb_pricing::PriceCatalog::new_empty();
     let clock = cc_lb_clock::SystemClock;
@@ -1273,6 +1332,14 @@ fn default_fallback_contains_current_anthropic_pricing() {
             20_000_000,
             1_000_000,
             50_000_000,
+        ),
+        (
+            "claude-opus-5-6",
+            4_000_000,
+            5_000_000,
+            8_000_000,
+            200_000,
+            20_000_000,
         ),
         (
             "claude-opus-5-5",
@@ -1321,6 +1388,14 @@ fn default_fallback_contains_current_anthropic_pricing() {
             10_000_000,
             500_000,
             25_000_000,
+        ),
+        (
+            "claude-sonnet-5-6",
+            2_000_000,
+            2_500_000,
+            4_000_000,
+            100_000,
+            10_000_000,
         ),
         (
             "claude-sonnet-5-5",
@@ -1586,6 +1661,7 @@ fn default_fallback_preserves_existing_ok_snapshot() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        openai_audio_rates: Default::default(),
         xai_model_metadata: HashMap::new(),
         status: cc_lb_pricing::CatalogStatus::Ok,
     });
@@ -2787,6 +2863,105 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
     }
 }
 
+#[tokio::test]
+async fn muse_scope_authenticates_before_rejecting_unsupported_routes_without_polling_body() {
+    let mut state = websocket_test_state(
+        Vec::new(),
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let lifecycle = Arc::try_unwrap(state.lifecycle)
+        .unwrap_or_else(|_| panic!("private fixture lifecycle must have one owner"));
+    state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+    let router = proxy_router(state, 30);
+    let unauthenticated = [
+        ("POST", "/muse/v1/messages"),
+        ("POST", "/muse/v1/messages/count_tokens"),
+        ("POST", "/muse/v1/responses"),
+        ("GET", "/muse/v1/responses/resp_1"),
+        ("POST", "/muse/v1/chat/completions"),
+        ("POST", "/muse/v1/images/edits"),
+        ("POST", "/muse/v1/videos"),
+        ("POST", "/muse/v1/files"),
+        ("GET", "/muse/v1/containers"),
+        ("POST", "/muse/v1/asr/transcribe"),
+        ("POST", "/muse/v1/3d/generation"),
+        ("GET", "/muse/v1/status"),
+        ("GET", "/muse/muse-code/models"),
+        ("GET", "/muse-code/models"),
+        ("POST", "/muse-code/search"),
+        ("POST", "/muse-code/browser_open"),
+        ("GET", "/muse/nonexistent"),
+        ("POST", "/muse/v1/oauth/token"),
+    ]
+    .map(|(method, path)| (false, method, path));
+    let unsupported = [
+        ("POST", "/muse/v1/responses/compact"),
+        ("GET", "/muse/v1/responses"),
+        ("PUT", "/muse/v1/messages"),
+        ("POST", "/muse/v1/messages/batches"),
+        ("POST", "/muse/v1/embeddings"),
+        ("POST", "/muse/v1/asr/realtime"),
+        ("DELETE", "/muse/v1/voice/realtime"),
+        ("GET", "/muse/api/oauth/usage"),
+        ("POST", "/muse-code/key"),
+        ("POST", "/muse-code/logout"),
+        ("POST", "/muse/muse-code/key"),
+    ]
+    .map(|(method, path)| (true, method, path));
+    for (authenticated, method, path) in unauthenticated.into_iter().chain(unsupported) {
+        let mut request = Request::builder().method(method).uri(path);
+        if authenticated {
+            request = request.header("x-api-key", TEST_KEY.plaintext.as_str());
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from_stream(stream::once(panic_when_polled())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, error_type) = if authenticated {
+            (StatusCode::NOT_FOUND, "operation_not_supported")
+        } else {
+            (StatusCode::UNAUTHORIZED, "authentication_error")
+        };
+        assert_eq!(response.status(), status, "{method} {path}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        // Only Messages routes use the Anthropic envelope.
+        assert_eq!(
+            body.get("type").is_some(),
+            path.starts_with("/muse/v1/messages"),
+            "{method} {path}"
+        );
+        assert_eq!(body["error"]["type"], error_type, "{method} {path}");
+        let mut terminal_count = 0;
+        while let Ok(event) = events.try_recv() {
+            if let LifecycleEvent::RequestTerminated {
+                ingress_provider, ..
+            } = event
+            {
+                terminal_count += 1;
+                assert_eq!(
+                    ingress_provider,
+                    Some(cc_lb_domain::Provider::Muse),
+                    "{method} {path}"
+                );
+            }
+        }
+        assert_eq!(terminal_count, 1, "{method} {path}");
+    }
+}
+
 struct XaiWebSocketTestSigner(cc_lb_signers::ProviderKeyKind);
 
 impl ApiKeyAwareSignerFactory for XaiWebSocketTestSigner {
@@ -3000,12 +3175,12 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
                 LifecycleEvent::RequestTerminated {
                     event_id,
                     reason,
-                    connection_reused,
+                    attempt_timings,
                     ..
                 } if event_id != first_event => {
                     assert_eq!(continuation.as_ref(), Some(&event_id));
                     assert_eq!(reason, cc_lb_lifecycle::TerminationReason::Success);
-                    assert_eq!(connection_reused, Some(true));
+                    assert_eq!(attempt_timings.connection_reused, Some(true));
                     break;
                 }
                 _ => {}

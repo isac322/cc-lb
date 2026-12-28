@@ -37,6 +37,7 @@ pub(super) fn publish_renewal_lifecycle(
         stream: input.stream,
         source_kind: Some("renewal".to_owned()),
         source_ref_id: Some(input.source_ref_id.to_owned()),
+        ingress_provider: None,
         event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
         protocol: None,
     });
@@ -157,6 +158,7 @@ pub(super) fn publish_renewal_lifecycle(
             provider_session_id: None,
             provider_connection_id: None,
             inter_token_avg_ms: None,
+            first_meaningful_output_ms: None,
         }),
     });
     event_bus.publish_lifecycle(LifecycleEvent::RequestTerminated {
@@ -172,18 +174,16 @@ pub(super) fn publish_renewal_lifecycle(
         upstream_body_ms: None,
         first_body_chunk_ms: None,
         first_content_delta_ms: None,
-        dns_ms: None,
-        connect_ms: None,
-        connection_reused: None,
         internal_errors: Vec::new(),
         io_timings: Default::default(),
+        ingress_provider: None,
         event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
         funding_attempt: Some(1),
         funding_ambiguous: false,
         funding: input.usage.funding,
         funding_response_id: None,
         upstream_kind: Some(upstream_kind_label(input.upstream.kind).to_owned()),
-        upstream_ttfb_ms: None,
+        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
     });
 }
@@ -215,6 +215,8 @@ fn upstream_kind_label(kind: UpstreamKind) -> &'static str {
         UpstreamKind::VertexCredential => "vertex_credential",
         UpstreamKind::XaiApiKey => "xai_api_key",
         UpstreamKind::XaiOauth => "xai_oauth",
+        UpstreamKind::MuseApiKey => "muse_api_key",
+        UpstreamKind::MuseOauth => "muse_oauth",
     }
 }
 

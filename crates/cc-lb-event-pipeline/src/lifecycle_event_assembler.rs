@@ -10,9 +10,9 @@ use cc_lb_lifecycle::{
 };
 use cc_lb_observability::EngineMetricsHook;
 use cc_lb_request_log::{
-    CostBreakdown as LifecycleCostBreakdown, HarnessIdentity, RequestCacheBreakpoint,
-    RequestDiagnostics, RequestDiagnosticsRecord, RequestDiagnosticsSource, RequestEventKind,
-    RequestEventPartial, RequestEventUpdate, RequestProtocol,
+    AudioActivity, AudioEvidence, CostBreakdown as LifecycleCostBreakdown, HarnessIdentity,
+    RequestCacheBreakpoint, RequestDiagnostics, RequestDiagnosticsRecord, RequestDiagnosticsSource,
+    RequestEventKind, RequestEventPartial, RequestEventUpdate, RequestProtocol,
 };
 use cc_lb_routing_trace::RoutingTrace;
 use cc_lb_storage_api::{CacheKeepaliveEvidenceRow, RequestEvent, RequestEventStore};
@@ -197,6 +197,7 @@ struct Partial {
     request_id: Option<String>,
     source_kind: Option<String>,
     event_kind: Option<RequestEventKind>,
+    ingress_provider: Option<cc_lb_domain::Provider>,
     protocol: Option<RequestProtocol>,
     source_ref_id: Option<String>,
     ts_ms: u64,
@@ -204,6 +205,7 @@ struct Partial {
     stream: bool,
     parse: Option<ParseInfo>,
     auth: Option<AuthInfo>,
+    auth_ms: Option<u64>,
     route: Option<RouteInfo>,
     terminal_upstream_kind: Option<String>,
     upstream_response_status: Option<u16>,
@@ -265,6 +267,7 @@ struct Partial {
     stream_last_content_delta_ms: Option<u64>,
     stream_message_stop_ms: Option<u64>,
     stream_first_output_ms: Option<u64>,
+    first_meaningful_output_ms: Option<u64>,
     stream_last_chunk_ms: Option<u64>,
     stream_total_ms: Option<u64>,
     stream_content_delta_count: Option<u64>,
@@ -344,6 +347,8 @@ impl Partial {
             source_kind: self.source_kind.clone(),
             source_ref_id: self.source_ref_id.clone(),
             event_kind: self.event_kind,
+            audio_activity: self.audio_activity(),
+            ingress_provider: self.ingress_provider,
             protocol: self.protocol,
             ts: ts_ms / 1_000,
             ts_ms,
@@ -418,6 +423,17 @@ impl Partial {
             cache_write_input_tokens: self.usage.cache_write_input_tokens,
             cache_write_input_tokens_30m: self.usage.cache_write_input_tokens_30m,
             cache_write_input_tokens_12h: self.usage.cache_write_input_tokens_12h,
+            input_audio_tokens: self.usage.modalities.and_then(|split| split.input.audio),
+            cache_read_audio_tokens: self
+                .usage
+                .modalities
+                .and_then(|split| split.cache_read.audio),
+            tool_use_prompt_audio_tokens: self
+                .usage
+                .modalities
+                .and_then(|split| split.tool_input.audio),
+            output_audio_tokens: self.usage.modalities.and_then(|split| split.output.audio),
+            first_meaningful_output_ms: self.first_meaningful_output_ms,
             thinking_tokens: (self.usage_seen && self.usage.thinking_tokens > 0)
                 .then_some(self.usage.thinking_tokens),
             service_tier: self.usage.service_tier.clone(),
@@ -438,6 +454,7 @@ impl Partial {
                     .filter(|map| !map.is_empty())
                     .cloned()
             }),
+            media_usage: self.usage.media_usage.clone(),
             thinking_budget_tokens: self.thinking_budget_tokens,
             reasoning_effort: self.reasoning_effort.clone(),
             thinking_level: self.thinking_level.clone(),
@@ -454,7 +471,11 @@ impl Partial {
                 .io_timings
                 .response_body_downstream_poll_gap_ms,
             retry_overhead_ms: self.io_timings.retry_overhead_ms,
-            auth_ms: self.auth.as_ref().and_then(|auth| auth.auth_ms),
+            auth_ms: self
+                .auth
+                .as_ref()
+                .and_then(|auth| auth.auth_ms)
+                .or(self.auth_ms),
             route_ms,
             limit_reserve_ms: self.limit_reserve_ms,
             json_parse_ms: self.json_parse_ms,
@@ -482,6 +503,36 @@ impl Partial {
             .as_ref()
             .and_then(|route| route.model.as_deref())
             .or_else(|| self.parse.as_ref().and_then(|parse| parse.model.as_deref()))
+    }
+
+    fn audio_activity(&self) -> Option<AudioActivity> {
+        // Gemini's generation endpoint names its provider. Chat and embedding
+        // kinds are shared with other providers, so the route decides.
+        let gemini = match self.event_kind? {
+            RequestEventKind::GeminiGenerateContent => true,
+            RequestEventKind::ChatCompletions | RequestEventKind::Embeddings => self
+                .route
+                .as_ref()
+                .and_then(|route| route.upstream_kind.as_deref())
+                .is_some_and(|kind| kind.starts_with("gemini_") || kind.starts_with("vertex_")),
+            _ => false,
+        };
+        if !gemini || self.source_kind.as_deref() == Some("renewal") {
+            return None;
+        }
+        let split = self.usage.modalities.unwrap_or_default();
+        let reported = |tokens: Option<u64>| tokens.is_some_and(|tokens| tokens > 0);
+        AudioActivity::classify(AudioEvidence {
+            model: self.model(),
+            live: self
+                .parse
+                .as_ref()
+                .is_some_and(|parse| parse.request_kind.as_deref() == Some("live")),
+            consumed_audio: reported(split.input.audio)
+                || reported(split.cache_read.audio)
+                || reported(split.tool_input.audio),
+            produced_audio: reported(split.output.audio),
+        })
     }
 
     fn cost_options(&self) -> CostBreakdownOptions {
@@ -601,7 +652,8 @@ impl Partial {
 /// - `ParseCompleted{Err}` / `AuthCompleted{Err}`: failure payloads are
 ///   committed as terminal causes by the producer; no partial update.
 /// - `AuthenticationCompleted`: principal identity is already carried by
-///   `AuthCompleted`; this variant is metrics-only.
+///   `AuthCompleted`; its timing is published with the final write.
+/// - `ModelResolved`: the model is published with the usage that follows.
 /// - `LimitDecision`: quota decisions do not change the published row shape.
 /// - `UpstreamAttempt`: attempt counters are internal bookkeeping.
 /// - `RequestLogUpstreamErrorObserved`: merged into `stream_error_*` fields
@@ -630,6 +682,7 @@ fn partial_emit_trigger(event: &LifecycleEvent) -> Option<PartialTrigger> {
         LifecycleEvent::ParseCompleted { result: Err(_), .. }
         | LifecycleEvent::AuthCompleted { result: Err(_), .. }
         | LifecycleEvent::AuthenticationCompleted { .. }
+        | LifecycleEvent::ModelResolved { .. }
         | LifecycleEvent::LimitDecision { .. }
         | LifecycleEvent::UpstreamAttempt { .. }
         | LifecycleEvent::RequestLogUpstreamErrorObserved { .. }
@@ -679,8 +732,10 @@ fn publish_usage_partial(
     partial: &mut Partial,
     now: Instant,
     now_ms: u64,
+    first_response: bool,
 ) {
-    if partial.usage_partial_due_at(now) {
+    // The first response time appears once; no later report would repeat it soon.
+    if first_response || partial.usage_partial_due_at(now) {
         if bus.is_some() {
             partial.record_usage_partial_emit_at(now);
         }
@@ -1200,6 +1255,32 @@ async fn force_flush_terminations(
     }
 }
 
+/// A terminal event with a TTFB describes one whole attempt, so it replaces the
+/// recorded one. A retry can end before its response starts, and mixing it with
+/// the previous attempt would count that attempt twice. Without a TTFB, the
+/// terminal values only fill gaps.
+fn apply_terminal_attempt_timings(
+    partial: &mut Partial,
+    timings: &cc_lb_lifecycle::AttemptStageTimings,
+) {
+    if timings.upstream_ttfb_ms.is_some() {
+        partial.shape_ms = timings.shape_ms;
+        partial.sign_ms = timings.sign_ms;
+        partial.upstream_ttfb_ms = timings.upstream_ttfb_ms;
+        partial.bulkhead_wait_ms = timings.bulkhead_wait_ms;
+        partial.dns_ms = timings.dns_ms;
+        partial.connect_ms = timings.connect_ms;
+        partial.connection_reused = timings.connection_reused;
+        return;
+    }
+    partial.shape_ms = partial.shape_ms.or(timings.shape_ms);
+    partial.sign_ms = partial.sign_ms.or(timings.sign_ms);
+    partial.bulkhead_wait_ms = partial.bulkhead_wait_ms.or(timings.bulkhead_wait_ms);
+    partial.dns_ms = partial.dns_ms.or(timings.dns_ms);
+    partial.connect_ms = partial.connect_ms.or(timings.connect_ms);
+    partial.connection_reused = partial.connection_reused.or(timings.connection_reused);
+}
+
 fn apply_setup_timings(partial: &mut Partial, timings: &cc_lb_lifecycle::RequestSetupTimings) {
     partial.json_parse_ms = partial.json_parse_ms.or(timings.json_parse_ms);
     partial.cache_structure_ms = partial.cache_structure_ms.or(timings.cache_structure_ms);
@@ -1275,14 +1356,12 @@ async fn handle_event(
         finalize_ms,
         proxy_setup_ms,
         setup_timings,
-        upstream_ttfb_ms,
+        attempt_timings,
         upstream_body_ms,
-        dns_ms,
-        connect_ms,
-        connection_reused,
         io_timings,
         internal_errors,
         event_kind,
+        ingress_provider,
         funding_attempt,
         funding_ambiguous,
         funding,
@@ -1306,13 +1385,10 @@ async fn handle_event(
             partial.finalize_ms = *finalize_ms;
             partial.proxy_setup_ms = *proxy_setup_ms;
             apply_setup_timings(&mut partial, setup_timings);
-            partial.upstream_ttfb_ms = *upstream_ttfb_ms;
             partial.upstream_body_ms = *upstream_body_ms;
             // Orphan rows have no prior `UpstreamResponseStarted`, so the
             // terminal snapshot is the only carrier of connection timings.
-            partial.dns_ms = *dns_ms;
-            partial.connect_ms = *connect_ms;
-            partial.connection_reused = *connection_reused;
+            apply_terminal_attempt_timings(&mut partial, attempt_timings);
             partial.internal_errors = internal_errors.clone();
             if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
                 partial.funding_attempt = terminal_attempt;
@@ -1329,6 +1405,7 @@ async fn handle_event(
             // Terminal-carried classification is the only metadata left when
             // `RequestStarted` was dropped on the writer channel.
             partial.event_kind = *event_kind;
+            partial.ingress_provider = *ingress_provider;
             partial.protocol = *protocol;
             publish_partial(bus, &partial, PartialTrigger::RequestTerminated, now_ms);
             write_finalized_rows(
@@ -1352,19 +1429,15 @@ async fn handle_event(
         partial.finalize_ms = partial.finalize_ms.or(*finalize_ms);
         partial.proxy_setup_ms = partial.proxy_setup_ms.or(*proxy_setup_ms);
         apply_setup_timings(&mut partial, setup_timings);
-        partial.upstream_ttfb_ms = partial.upstream_ttfb_ms.or(*upstream_ttfb_ms);
         partial.upstream_body_ms = partial.upstream_body_ms.or(*upstream_body_ms);
-        // Terminal-carried connection timings fill gaps only: a successful
-        // `UpstreamResponseStarted` already recorded the authoritative values.
-        partial.dns_ms = partial.dns_ms.or(*dns_ms);
-        partial.connect_ms = partial.connect_ms.or(*connect_ms);
-        partial.connection_reused = partial.connection_reused.or(*connection_reused);
+        apply_terminal_attempt_timings(&mut partial, attempt_timings);
         merge_io_timings(&mut partial.io_timings, *io_timings);
         partial.internal_errors = internal_errors.clone();
         // Terminal kind is a fallback only: a classification already merged
         // from `RequestStarted` (including renewal precedence) stays
         // authoritative.
         partial.event_kind = partial.event_kind.or(*event_kind);
+        partial.ingress_provider = partial.ingress_provider.or(*ingress_provider);
         partial.protocol = partial.protocol.or(*protocol);
         if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
             if terminal_attempt >= partial.funding_attempt {
@@ -1428,11 +1501,14 @@ async fn handle_event(
             .entry(event_id.clone())
             .or_insert_with(|| Partial::new(now, event_id.clone()));
         partial.touch(now);
+        let had_first_response = partial.first_meaningful_output_ms.is_some();
         merge(partial, event);
 
         if let Some(trigger) = trigger {
             if trigger == PartialTrigger::UsageObserved {
-                publish_usage_partial(bus, partial, now, now_ms);
+                let first_response =
+                    !had_first_response && partial.first_meaningful_output_ms.is_some();
+                publish_usage_partial(bus, partial, now, now_ms, first_response);
             } else {
                 publish_partial(bus, partial, trigger, now_ms);
             }
@@ -1481,8 +1557,6 @@ async fn handle_event(
 /// - `ParseCompleted{Err}` / `AuthCompleted{Err}`: the failure payload is
 ///   committed as the terminal cause by the producer (`terminate_failure` /
 ///   `terminate_body_too_large`); the assembler does not re-derive it.
-/// - `AuthenticationCompleted`: principal identity is already carried by
-///   `AuthCompleted`; this variant is metrics-only.
 /// - `LimitDecision{non-Reserved}`: `Rejected` reasons are committed as
 ///   terminal causes by the producer; only `Reserved.limit_reserve_ms` is a
 ///   row field.
@@ -1500,9 +1574,11 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             source_kind,
             source_ref_id,
             event_kind,
+            ingress_provider,
             protocol,
             ..
         } => {
+            partial.ingress_provider = ingress_provider;
             partial.request_id = Some(request_id);
             partial.ts_ms = ts_ms;
             partial.stream = stream;
@@ -1553,6 +1629,14 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     .clone()
                     .or_else(|| info.routing_trace.clone());
                 partial.route = Some(info);
+            }
+        }
+        LifecycleEvent::ModelResolved { model, .. } => {
+            if let Some(parse) = &mut partial.parse {
+                parse.model = Some(model.clone());
+            }
+            if let Some(route) = &mut partial.route {
+                route.model = Some(model);
             }
         }
         LifecycleEvent::LimitDecision {
@@ -1667,6 +1751,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             source: _source,
             ..
         } => {
+            partial.first_meaningful_output_ms = partial
+                .first_meaningful_output_ms
+                .or(usage.first_meaningful_output_ms);
             let prior_tool_use_prompt_tokens = partial.usage.tool_use_prompt_tokens;
             let incoming_tool_use_prompt_tokens = usage.tool_use_prompt_tokens;
             let prior_server_side_tool_usage = partial
@@ -1679,7 +1766,11 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 .as_ref()
                 .filter(|map| !map.is_empty())
                 .cloned();
+            let prior_media_usage = partial.usage.media_usage.take();
+            let prior_history_unreported = partial.usage.input_history_unreported;
             partial.usage = usage;
+            partial.usage.media_usage = partial.usage.media_usage.take().or(prior_media_usage);
+            partial.usage.input_history_unreported |= prior_history_unreported;
             partial.usage.tool_use_prompt_tokens =
                 incoming_tool_use_prompt_tokens.or(prior_tool_use_prompt_tokens);
             partial.usage.server_side_tool_usage =
@@ -1702,7 +1793,12 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                         .as_ref()
                         .filter(|map| !map.is_empty())
                         .cloned();
+                    let prior_media_usage = partial.usage.media_usage.take();
+                    let prior_history_unreported = partial.usage.input_history_unreported;
                     partial.usage = success.usage;
+                    partial.usage.media_usage =
+                        partial.usage.media_usage.take().or(prior_media_usage);
+                    partial.usage.input_history_unreported |= prior_history_unreported;
                     partial.usage.tool_use_prompt_tokens =
                         incoming_tool_use_prompt_tokens.or(prior_tool_use_prompt_tokens);
                     partial.usage.server_side_tool_usage =
@@ -1718,6 +1814,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.stream_last_content_delta_ms = success.stream_last_content_delta_ms;
                 partial.stream_message_stop_ms = success.stream_message_stop_ms;
                 partial.stream_first_output_ms = success.first_body_chunk_ms;
+                partial.first_meaningful_output_ms = success
+                    .first_meaningful_output_ms
+                    .or(partial.first_meaningful_output_ms);
                 partial.stream_last_chunk_ms = success.stream_last_chunk_ms;
                 partial.stream_total_ms = success.stream_total_ms;
                 partial.stream_content_delta_count = success.content_delta_count;
@@ -1738,6 +1837,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     partial.stream_body_chunk_count.or(error.body_chunk_count);
                 partial.stream_first_output_ms =
                     partial.stream_first_output_ms.or(error.first_body_chunk_ms);
+                partial.first_meaningful_output_ms = error
+                    .first_meaningful_output_ms
+                    .or(partial.first_meaningful_output_ms);
                 partial.stream_last_chunk_ms =
                     partial.stream_last_chunk_ms.or(error.stream_last_chunk_ms);
                 partial.stream_total_ms = partial.stream_total_ms.or(error.stream_total_ms);
@@ -1776,9 +1878,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
         LifecycleEvent::Priced { cost, .. } => {
             partial.cost = Some(cost);
         }
-        // Intentional no-op: principal identity is already carried by
-        // `AuthCompleted`; this variant is metrics-only.
-        LifecycleEvent::AuthenticationCompleted { .. } => {}
+        // Principal identity is carried by `AuthCompleted`. A request that ends
+        // while its body is read has only this event to report its timing.
+        LifecycleEvent::AuthenticationCompleted { auth_ms, .. } => partial.auth_ms = auth_ms,
     }
 }
 
@@ -1872,7 +1974,11 @@ fn finalize_base(
         })
         .unwrap_or_default();
     let model = route_model.or_else(|| partial.parse.as_ref().and_then(|p| p.model.clone()));
-    let auth_ms = partial.auth.as_ref().and_then(|a| a.auth_ms);
+    let auth_ms = partial
+        .auth
+        .as_ref()
+        .and_then(|a| a.auth_ms)
+        .or(partial.auth_ms);
     let routing_trace = partial.routing_trace.clone().or(route_routing_trace);
     let identity = partial
         .parse
@@ -1912,6 +2018,8 @@ fn finalize_base(
         request_id,
         source_kind: partial.source_kind.clone(),
         event_kind: partial.event_kind,
+        audio_activity: partial.audio_activity(),
+        ingress_provider: partial.ingress_provider,
         protocol,
         source_ref_id: partial.source_ref_id.clone(),
         principal_id,
@@ -1959,6 +2067,19 @@ fn finalize_base(
         cache_write_input_tokens: partial.usage.cache_write_input_tokens,
         cache_write_input_tokens_30m: partial.usage.cache_write_input_tokens_30m,
         cache_write_input_tokens_12h: partial.usage.cache_write_input_tokens_12h,
+        input_audio_tokens: partial.usage.modalities.and_then(|split| split.input.audio),
+        cache_read_audio_tokens: partial
+            .usage
+            .modalities
+            .and_then(|split| split.cache_read.audio),
+        tool_use_prompt_audio_tokens: partial
+            .usage
+            .modalities
+            .and_then(|split| split.tool_input.audio),
+        output_audio_tokens: partial
+            .usage
+            .modalities
+            .and_then(|split| split.output.audio),
         thinking_budget_tokens: partial.thinking_budget_tokens,
         reasoning_effort: partial.reasoning_effort.clone(),
         thinking_level: partial.thinking_level.clone(),
@@ -1983,6 +2104,7 @@ fn finalize_base(
                 .filter(|map| !map.is_empty())
                 .cloned()
         }),
+        media_usage: partial.usage.media_usage.clone(),
         thinking_tokens: (partial.usage.thinking_tokens > 0)
             .then_some(partial.usage.thinking_tokens),
         service_tier: partial.usage.service_tier.clone(),
@@ -2045,6 +2167,7 @@ fn finalize_base(
             .stream_message_stop_ms
             .or_else(|| diagnostics.and_then(|d| d.message_stop_ms)),
         stream_first_output_ms: partial.stream_first_output_ms,
+        first_meaningful_output_ms: partial.first_meaningful_output_ms,
         stream_last_chunk_ms: partial.stream_last_chunk_ms,
         stream_total_ms: partial.stream_total_ms,
         content_delta_count: partial.stream_content_delta_count,
@@ -2306,6 +2429,24 @@ mod tests {
 
     fn noop_metrics() -> Arc<dyn EngineMetricsHook> {
         Arc::new(NoopMetricsHook)
+    }
+
+    #[test]
+    fn terminal_attempt_timings_replace_those_of_an_earlier_attempt() {
+        let mut partial = Partial {
+            upstream_ttfb_ms: Some(900),
+            sign_ms: Some(3),
+            ..Partial::default()
+        };
+        apply_terminal_attempt_timings(
+            &mut partial,
+            &cc_lb_lifecycle::AttemptStageTimings {
+                upstream_ttfb_ms: Some(40),
+                ..Default::default()
+            },
+        );
+        assert_eq!(partial.upstream_ttfb_ms, Some(40));
+        assert_eq!(partial.sign_ms, None);
     }
 
     #[test]
@@ -2917,21 +3058,19 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: None,
                         funding_ambiguous: false,
                         funding: None,
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: None,
                     },
                 )
@@ -3014,21 +3153,19 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: None,
                         funding_ambiguous: false,
                         funding: None,
                         funding_response_id: None,
                         upstream_kind: Some("openai_key".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: None,
                     },
                 )
@@ -3075,6 +3212,7 @@ mod tests {
                 stream: true,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             })
@@ -3131,21 +3269,19 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous,
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: Some("resp_ws_1".to_owned()),
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             })
             .await
@@ -3274,6 +3410,7 @@ mod tests {
                     stream_inter_output_avg_ms: Some(11),
                     provider_session_id: Some("session-before-cancel".to_owned()),
                     provider_connection_id: Some("connection-before-cancel".to_owned()),
+                    first_meaningful_output_ms: Some(29),
                 }),
             },
         );
@@ -3311,6 +3448,7 @@ mod tests {
         assert_eq!(event.body_bytes, Some(123));
         assert_eq!(event.body_chunk_count, Some(7));
         assert_eq!(event.stream_first_output_ms, Some(12));
+        assert_eq!(event.first_meaningful_output_ms, Some(29));
         assert_eq!(event.stream_last_chunk_ms, Some(34));
         assert_eq!(event.stream_total_ms, Some(56));
         assert_eq!(event.ping_count, Some(2));
@@ -3355,21 +3493,19 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -3439,17 +3575,15 @@ mod tests {
                 upstream_body_ms: Some(41),
                 first_body_chunk_ms: Some(0),
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -3476,17 +3610,15 @@ mod tests {
                 upstream_body_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -3541,6 +3673,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -3567,21 +3700,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3619,6 +3750,7 @@ mod tests {
                 stream: false,
                 source_kind: Some("proxy".to_owned()),
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             })
@@ -3647,17 +3779,15 @@ mod tests {
                 upstream_body_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             })
             .await
@@ -3694,6 +3824,7 @@ mod tests {
             stream: false,
             source_kind: Some("proxy".to_owned()),
             source_ref_id: Some("ingress-123".to_owned()),
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -3713,17 +3844,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3735,6 +3864,158 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source_kind.as_deref(), Some("proxy"));
         assert_eq!(rows[0].source_ref_id.as_deref(), Some("ingress-123"));
+    }
+
+    #[tokio::test]
+    async fn the_first_response_time_is_published_once_despite_the_throttle() {
+        use cc_lb_control::event_bus::InMemoryBus;
+
+        let bus = InMemoryBus::new();
+        let mut updates = bus.subscribe();
+        let event_id = eid("live-first-response-throttle");
+        let mut partials = HashMap::from([(event_id.clone(), Partial::orphan(event_id.clone()))]);
+        let store = CapturingStore::default();
+        let metrics = noop_metrics();
+        let mut writer = RowWriter::default();
+        for (input_tokens, first_meaningful_output_ms) in
+            [(1, None), (2, Some(640)), (3, Some(640))]
+        {
+            // Keep the throttle closed however slowly the test runs.
+            partials
+                .get_mut(&event_id)
+                .expect("active partial")
+                .record_usage_partial_emit_at(Instant::now() + Duration::from_secs(3_600));
+            handle_event(
+                &store,
+                Some(&bus),
+                metrics.as_ref(),
+                &mut writer,
+                &mut partials,
+                8,
+                LifecycleEvent::UsageObserved {
+                    event_id: event_id.clone(),
+                    usage: UsageSnapshot {
+                        input_tokens,
+                        first_meaningful_output_ms,
+                        ..Default::default()
+                    },
+                    source: UsageSource::NonStreamBody,
+                },
+            )
+            .await;
+        }
+        let mut published = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            if let RequestEventUpdate::Partial(partial) = update {
+                published.push((partial.input_tokens, partial.first_meaningful_output_ms));
+            }
+        }
+        assert_eq!(published, [(Some(2), Some(640))]);
+    }
+
+    #[test]
+    fn live_first_response_reaches_the_active_row_and_the_terminal_value_wins() {
+        let event_id = eid("live-first-response");
+        let mut partial = Partial::orphan(event_id.clone());
+        let observe = |first_meaningful_output_ms| LifecycleEvent::UsageObserved {
+            event_id: event_id.clone(),
+            usage: UsageSnapshot {
+                first_meaningful_output_ms,
+                ..Default::default()
+            },
+            source: UsageSource::MessageDelta,
+        };
+        let complete = |first_meaningful_output_ms| LifecycleEvent::StreamCompleted {
+            event_id: event_id.clone(),
+            result: Ok(StreamSuccess {
+                first_meaningful_output_ms,
+                ..Default::default()
+            }),
+        };
+        merge(&mut partial, observe(None));
+        assert_eq!(partial.snapshot_partial(0).first_meaningful_output_ms, None);
+        merge(&mut partial, observe(Some(640)));
+        // Later reports that omit the time do not erase it.
+        merge(&mut partial, observe(None));
+        merge(&mut partial, complete(None));
+        assert_eq!(
+            partial.snapshot_partial(0).first_meaningful_output_ms,
+            Some(640)
+        );
+        merge(&mut partial, complete(Some(641)));
+        let finished = finalize_base(&partial, &TerminationReason::Success, 101, 1, false);
+        assert_eq!(finished.first_meaningful_output_ms, Some(641));
+    }
+
+    #[test]
+    fn gemini_audio_input_is_a_classified_subset_in_active_and_final_rows() {
+        // Measured: gemini-3.8-flash with a spoken prompt, 107 of 110 tokens.
+        let partial = Partial {
+            event_kind: Some(RequestEventKind::GeminiGenerateContent),
+            usage_seen: true,
+            usage: UsageSnapshot {
+                input_tokens: 110,
+                output_tokens: 39,
+                thinking_tokens: 25,
+                modalities: Some(cc_lb_lifecycle::ModalityUsage {
+                    input: cc_lb_lifecycle::ModalityCounts {
+                        text: Some(3),
+                        audio: Some(107),
+                        ..Default::default()
+                    },
+                    cache_read: cc_lb_lifecycle::ModalityCounts {
+                        audio: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let active = partial.snapshot_partial(0);
+        let finished = finalize_base(&partial, &TerminationReason::Success, 200, 1, false);
+        assert_eq!(active.input_tokens, Some(110));
+        assert_eq!(active.input_audio_tokens, Some(107));
+        assert_eq!(active.audio_activity, Some(AudioActivity::Understanding));
+        assert_eq!(
+            finished.event_kind,
+            Some(RequestEventKind::GeminiGenerateContent)
+        );
+        assert_eq!(finished.input_tokens, Some(110));
+        assert_eq!(finished.input_audio_tokens, Some(107));
+        assert_eq!(finished.cache_read_audio_tokens, Some(0));
+        assert_eq!(finished.output_audio_tokens, None);
+        assert_eq!(finished.audio_activity, active.audio_activity);
+
+        // Embedding paths are shared, so the served upstream decides.
+        for (upstream_kind, expected) in [
+            ("vertex_credential", Some(AudioActivity::Understanding)),
+            ("openai_api_key", None),
+        ] {
+            let embedding = Partial {
+                event_kind: Some(RequestEventKind::Embeddings),
+                usage_seen: true,
+                usage: partial.usage.clone(),
+                route: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "upstream_id": Uuid::nil(),
+                        "upstream_name": "embedding",
+                        "upstream_kind": upstream_kind,
+                    }))
+                    .expect("route info"),
+                ),
+                ..Default::default()
+            };
+            assert_eq!(embedding.snapshot_partial(0).audio_activity, expected);
+        }
+
+        // The same evidence from another provider's endpoint stays unclassified.
+        let responses = Partial {
+            event_kind: Some(RequestEventKind::OpenaiResponses),
+            ..partial
+        };
+        assert_eq!(responses.snapshot_partial(0).audio_activity, None);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3751,6 +4032,7 @@ mod tests {
             stream: false,
             source_kind: Some("proxy".to_owned()),
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::CountTokens),
             protocol: None,
         })
@@ -3770,17 +4052,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3808,6 +4088,7 @@ mod tests {
             source_kind: Some("renewal".to_owned()),
             source_ref_id: Some("session:9".to_owned()),
             // A renewal replaying /v1/messages must not land as messages.
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             protocol: None,
         })
@@ -3827,17 +4108,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3873,17 +4152,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3922,17 +4199,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3975,17 +4250,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4014,6 +4287,7 @@ mod tests {
             stream: false,
             source_kind: Some("renewal".to_owned()),
             source_ref_id: Some("session:7".to_owned()),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Renewal),
             protocol: None,
         })
@@ -4033,17 +4307,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4069,6 +4341,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4094,21 +4367,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4139,6 +4410,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4167,17 +4439,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4221,17 +4491,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }
@@ -4244,6 +4512,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         }
@@ -4506,6 +4775,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4527,21 +4797,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4571,21 +4839,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4624,9 +4890,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: Some(5),
-            connect_ms: Some(18),
-            connection_reused: Some(false),
             internal_errors: vec![InternalError {
                 stage: cc_lb_domain::InternalErrorStage::Relay,
                 kind: cc_lb_domain::InternalErrorKind::Unavailable,
@@ -4636,13 +4899,19 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings {
+                dns_ms: Some(5),
+                connect_ms: Some(18),
+                connection_reused: Some(false),
+                ..Default::default()
+            },
             protocol: None,
         })
         .await
@@ -4675,6 +4944,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4709,21 +4979,19 @@ mod tests {
             first_content_delta_ms: None,
             // Terminal snapshot carries nothing for this attempt — the
             // response-started values must survive.
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4760,21 +5028,19 @@ mod tests {
             finalize_ms: Some(1),
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: Some(3),
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: Some(4),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4786,6 +5052,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -4836,6 +5103,7 @@ mod tests {
                 stream: false,
                 source_kind: Some("renewal".to_owned()),
                 source_ref_id: Some("orphan-session:1".to_owned()),
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -4943,6 +5211,7 @@ mod tests {
                 stream: true,
                 source_kind: Some("proxy".to_owned()),
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5007,9 +5276,6 @@ mod tests {
                 duration_ms: 360_000,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -5018,13 +5284,14 @@ mod tests {
                 request_body_read_ms: None,
                 request_body_bytes: None,
                 finalize_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -5108,6 +5375,7 @@ mod tests {
                 stream: true,
                 source_kind: Some("proxy".to_owned()),
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5223,6 +5491,7 @@ mod tests {
                 stream: false,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5264,6 +5533,7 @@ mod tests {
                 stream: false,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5295,6 +5565,7 @@ mod tests {
                 stream: false,
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 protocol: None,
             },
@@ -5325,21 +5596,19 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -5387,6 +5656,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -5402,21 +5672,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -5466,6 +5734,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -5595,6 +5864,7 @@ mod tests {
                 request_id: format!("req-{event_id}"),
                 source_kind: None,
                 source_ref_id: None,
+                ingress_provider: None,
                 event_kind: None,
                 ts_ms: 1_730_000_000_000,
                 stream: false,
@@ -5631,21 +5901,19 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
                 io_timings: Default::default(),
                 upstream_body_ms: None,
+                ingress_provider: None,
                 event_kind: None,
                 funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             })
             .await
@@ -5712,6 +5980,7 @@ mod tests {
             request_id: "req-classification-parity".to_owned(),
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             ts_ms: 1_730_000_000_000,
             stream: false,
@@ -5756,21 +6025,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -5877,6 +6144,7 @@ mod tests {
             stream: true,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -6012,9 +6280,6 @@ mod tests {
             finalize_ms: Some(3),
             first_body_chunk_ms: Some(11),
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -6030,13 +6295,14 @@ mod tests {
                 retry_overhead_ms: None,
             },
             upstream_body_ms: Some(12),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -6191,6 +6457,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -6225,17 +6492,15 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -6302,6 +6567,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         });
@@ -6356,21 +6622,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         });
 
@@ -6738,21 +7002,19 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }
@@ -7113,6 +7375,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         };
@@ -7768,6 +8031,7 @@ mod tests {
                     stream: protocol != Some(RequestProtocol::Http),
                     source_kind: source_kind.map(str::to_owned),
                     source_ref_id: None,
+                    ingress_provider: None,
                     event_kind: None,
                     protocol,
                 },
@@ -7830,21 +8094,19 @@ mod tests {
                     finalize_ms: None,
                     first_body_chunk_ms: None,
                     first_content_delta_ms: None,
-                    dns_ms: None,
-                    connect_ms: None,
-                    connection_reused: None,
                     internal_errors: Vec::new(),
                     proxy_setup_ms: None,
                     setup_timings: Default::default(),
                     io_timings: Default::default(),
                     upstream_body_ms: None,
+                    ingress_provider: None,
                     event_kind: None,
                     funding_attempt: None,
                     funding_ambiguous: false,
                     funding: None,
                     funding_response_id: None,
                     upstream_kind: None,
-                    upstream_ttfb_ms: None,
+                    attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                     protocol,
                 },
             )
@@ -7863,10 +8125,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn terminal_upstream_ttfb_fills_gap_without_overwriting_started_value() {
-        for (started_ttfb, terminal_ttfb, expected_ttfb) in
-            [(None, Some(116), Some(116)), (Some(42), Some(99), Some(42))]
-        {
+    async fn terminal_upstream_ttfb_describes_the_reported_attempt() {
+        for (started_ttfb, terminal_ttfb, expected_ttfb) in [
+            (None, Some(116), Some(116)),
+            (Some(42), Some(99), Some(99)),
+            (Some(42), None, Some(42)),
+        ] {
             let store = CapturingStore::default();
             let metrics = noop_metrics();
             let event_id = eid(&format!("ttfb-{started_ttfb:?}-{terminal_ttfb:?}"));
@@ -7892,15 +8156,19 @@ mod tests {
                     finalize_ms: Some(1),
                     first_body_chunk_ms: Some(0),
                     first_content_delta_ms: None,
-                    dns_ms: Some(7),
-                    connect_ms: Some(19),
-                    connection_reused: Some(false),
                     internal_errors: Vec::new(),
                     proxy_setup_ms: Some(2),
                     setup_timings: Default::default(),
                     io_timings: Default::default(),
-                    upstream_ttfb_ms: terminal_ttfb,
+                    attempt_timings: cc_lb_lifecycle::AttemptStageTimings {
+                        upstream_ttfb_ms: terminal_ttfb,
+                        dns_ms: Some(7),
+                        connect_ms: Some(19),
+                        connection_reused: Some(false),
+                        ..Default::default()
+                    },
                     upstream_body_ms: Some(50),
+                    ingress_provider: None,
                     event_kind: None,
                     funding_attempt: None,
                     funding_ambiguous: false,
@@ -7934,6 +8202,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         });
@@ -7944,6 +8213,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         });
@@ -7982,15 +8252,13 @@ mod tests {
             proxy_setup_ms: None,
             setup_timings: cc_lb_lifecycle::RequestSetupTimings::default(),
             io_timings: cc_lb_lifecycle::RequestIoTimings::default(),
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             upstream_body_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             first_content_delta_ms: None,
             first_body_chunk_ms: None,
             finalize_ms: None,
             internal_errors: Vec::new(),
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
@@ -8169,21 +8437,19 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: Some(2),
                         funding_ambiguous: false,
                         funding: Some(RequestFunding::CreditsEstimated),
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
                     },
                 ] {
@@ -8249,21 +8515,19 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: Some(1),
                         funding_ambiguous: false,
                         funding: Some(RequestFunding::CreditsEstimated),
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                     },
                 ] {
@@ -8314,21 +8578,19 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
                         io_timings: Default::default(),
                         upstream_body_ms: None,
+                        ingress_provider: None,
                         event_kind: None,
                         funding_attempt: Some(1),
                         funding_ambiguous: false,
                         funding: None,
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                     },
                 ] {
@@ -8400,6 +8662,7 @@ mod tests {
             stream: false,
             source_kind: Some("proxy".into()),
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -8437,9 +8700,6 @@ mod tests {
             duration_ms: 120,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -8448,13 +8708,14 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: Some("xai_oauth".into()),
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -8490,6 +8751,122 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn media_usage_persists_to_final_and_partial_events() {
+        use cc_lb_control::event_bus::InMemoryBus;
+
+        let storage = Arc::new(CapturingStore::default());
+        let bus = Arc::new(InMemoryBus::new());
+        let mut updates_rx = bus.subscribe();
+        let (tx, rx) = mpsc::channel(16);
+        let handle = spawn_request_event_assembler(
+            rx,
+            storage.clone(),
+            Some(bus.clone() as Arc<dyn RequestEventBus>),
+            noop_metrics(),
+        );
+
+        let media_usage = cc_lb_lifecycle::MediaUsage {
+            images: Some(2),
+            web_search_queries: Some(0),
+            ..Default::default()
+        };
+        tx.send(LifecycleEvent::RequestStarted {
+            event_id: "evt-muse-media".into(),
+            request_id: "req-muse-media".into(),
+            ts_ms: 1_765_000_000_000,
+            stream: false,
+            source_kind: Some("proxy".into()),
+            source_ref_id: None,
+            ingress_provider: Some(cc_lb_domain::Provider::Muse),
+            event_kind: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::UsageObserved {
+            event_id: "evt-muse-media".into(),
+            source: UsageSource::NonStreamBody,
+            usage: UsageSnapshot {
+                media_usage: Some(media_usage.clone()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        // Final usage without media units must not erase the observed ones.
+        tx.send(LifecycleEvent::StreamCompleted {
+            event_id: "evt-muse-media".into(),
+            result: Ok(cc_lb_lifecycle::StreamSuccess {
+                usage_present: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::Priced {
+            event_id: "evt-muse-media".into(),
+            cost: CostBreakdown {
+                total_micros: Some(20_000),
+                cost_source: Some("catalog".to_owned()),
+                ..CostBreakdown::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::RequestTerminated {
+            event_id: "evt-muse-media".into(),
+            reason: TerminationReason::Success,
+            client_status: 200,
+            duration_ms: 120,
+            first_body_chunk_ms: None,
+            first_content_delta_ms: None,
+            internal_errors: Vec::new(),
+            proxy_setup_ms: None,
+            request_body_read_ms: None,
+            request_body_bytes: None,
+            finalize_ms: None,
+            setup_timings: Default::default(),
+            io_timings: Default::default(),
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
+            upstream_body_ms: None,
+            ingress_provider: None,
+            event_kind: None,
+            funding_attempt: None,
+            funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: Some("muse_api_key".into()),
+            protocol: None,
+        })
+        .await
+        .unwrap();
+
+        drop(tx);
+        handle.shutdown().await;
+
+        let rows = storage.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost_usd_micros, Some(20_000));
+        assert_eq!(rows[0].cost_source.as_deref(), Some("catalog"));
+        assert_eq!(rows[0].media_usage, Some(media_usage.clone()));
+        assert_eq!(rows[0].ingress_provider, Some(cc_lb_domain::Provider::Muse));
+
+        let (mut saw_partial, mut saw_final) = (false, false);
+        while let Ok(update) = updates_rx.try_recv() {
+            match update {
+                RequestEventUpdate::Partial(partial) => {
+                    saw_partial |= partial.media_usage.as_ref() == Some(&media_usage);
+                }
+                RequestEventUpdate::Final(final_update) => {
+                    assert_eq!(final_update.event.media_usage, Some(media_usage.clone()));
+                    saw_final = true;
+                }
+            }
+        }
+        assert!(saw_partial && saw_final);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn empty_server_side_tool_usage_is_omitted_and_non_empty_usage_survives_empty_priced() {
         let storage = Arc::new(CapturingStore::default());
         let (tx, rx) = mpsc::channel(16);
@@ -8503,6 +8880,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -8538,9 +8916,6 @@ mod tests {
             duration_ms: 10,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -8549,13 +8924,14 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -8570,6 +8946,7 @@ mod tests {
             stream: false,
             source_kind: None,
             source_ref_id: None,
+            ingress_provider: None,
             event_kind: None,
             protocol: None,
         })
@@ -8604,9 +8981,6 @@ mod tests {
             duration_ms: 10,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -8615,13 +8989,14 @@ mod tests {
             setup_timings: Default::default(),
             io_timings: Default::default(),
             upstream_body_ms: None,
+            ingress_provider: None,
             event_kind: None,
             funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await

@@ -1,49 +1,13 @@
 import { type HTMLAttributes, type ReactNode, useMemo } from 'react';
 import TimeAgo, { type Formatter } from 'react-timeago';
-import { makeIntlFormatter } from 'react-timeago/defaultFormatter';
-import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
+import { useLocale } from '../../lib/locale';
+import {
+  ago,
+  compactDuration,
+  isKoreanLocale,
+  useNumbers,
+} from '../../lib/numbers';
 import { cx, Hint } from './primitives';
-
-function isKoreanLocale(locale: string): boolean {
-  return locale.toLowerCase().startsWith('ko');
-}
-
-const KO_UNIT: Record<string, string> = {
-  year: '년',
-  month: '개월',
-  week: '주',
-  day: '일',
-  hour: '시간',
-  minute: '분',
-  second: '초',
-};
-
-const EN_COMPACT_UNIT: Record<string, string> = {
-  year: 'y',
-  month: 'mo',
-  week: 'w',
-  day: 'd',
-  hour: 'h',
-  minute: 'm',
-  second: 's',
-};
-
-function compactDuration(value: number, unit: string, locale: string): string {
-  if (isKoreanLocale(locale)) {
-    return `${value}${KO_UNIT[unit] ?? unit}`;
-  }
-  return `${value}${EN_COMPACT_UNIT[unit] ?? unit}`;
-}
-
-function makeCompactRelativeFormatter(locale: string): Formatter {
-  return (value, unit, suffix) => {
-    const duration = compactDuration(value, unit, locale);
-    if (isKoreanLocale(locale)) {
-      return suffix === 'from now' ? `${duration} 후` : `${duration} 전`;
-    }
-    return suffix === 'from now' ? `in ${duration}` : `${duration} ago`;
-  };
-}
 
 export type ResetTimeParts = {
   prefix: string;
@@ -100,6 +64,12 @@ function validDate(ts: Date | number | null | undefined): Date | null {
   return Number.isFinite(date.getTime()) ? date : null;
 }
 
+/** Written when the hint opens, so "Today" is never yesterday's. */
+function Moment({ date }: { date: Date }) {
+  const { exactMoment } = useNumbers();
+  return exactMoment(date.getTime() / 1000);
+}
+
 function ResetPartsContainer({
   children,
   ...props
@@ -124,16 +94,11 @@ export function ResetCountdownParts({
   renderParts: (parts: ResetTimeParts) => ReactNode;
 }) {
   const { effective: locale } = useLocale();
-  const { effective: timezone } = useTimezone();
   const date = useMemo(() => validDate(ts), [ts]);
   const formatter = useMemo<Formatter>(
     () => (value, unit, suffix) =>
       renderParts(formatResetParts(value, unit, suffix, locale, compact)),
     [compact, locale, renderParts],
-  );
-  const abs = useMemo(
-    () => (date ? formatAbsolute(date, locale, timezone) : ''),
-    [date, locale, timezone],
   );
 
   if (!date) {
@@ -141,50 +106,37 @@ export function ResetCountdownParts({
   }
 
   return (
-    <Hint label={abs} side="top">
+    <Hint label={<Moment date={date} />} side="top">
       <TimeAgo
         component={ResetPartsContainer}
         date={date}
         formatter={formatter}
-        title={abs}
+        title=""
       />
     </Hint>
   );
 }
 
+/** `4m ago`, `in 2h`: the words of `ago`, kept current. */
 export function RelativeTime({
   ts,
   className,
-  compact = false,
 }: {
   ts: Date | number | null | undefined;
   className?: string;
-  compact?: boolean;
 }) {
   const { effective: locale } = useLocale();
-  const { effective: timezone } = useTimezone();
   const date = useMemo(() => validDate(ts), [ts]);
-  const formatter = useMemo(
-    () =>
-      compact
-        ? makeCompactRelativeFormatter(locale)
-        : makeIntlFormatter({ locale, numeric: 'auto', style: 'long' }),
-    [locale, compact],
-  );
-  const abs = useMemo(
-    () => (date ? formatAbsolute(date, locale, timezone) : ''),
-    [date, locale, timezone],
+  const formatter = useMemo<Formatter>(
+    () => (_value, _unit, _suffix, epochMs) =>
+      ago((Date.now() - epochMs) / 1000, { locale }),
+    [locale],
   );
   if (!date) return <span className={cx('text-text-faint', className)}>—</span>;
   return (
-    <Hint label={abs}>
+    <Hint label={<Moment date={date} />}>
       <span className={cx('cursor-help', className)}>
-        <TimeAgo
-          component="span"
-          date={date}
-          formatter={formatter}
-          title={abs}
-        />
+        <TimeAgo component="span" date={date} formatter={formatter} title="" />
       </span>
     </Hint>
   );
@@ -200,28 +152,18 @@ export function ResetCountdown({
   compact?: boolean;
 }) {
   const { effective: locale } = useLocale();
-  const { effective: timezone } = useTimezone();
   const date = useMemo(() => validDate(ts), [ts]);
   const formatter = useMemo(
     () => makeResetFormatter(locale, compact),
     [locale, compact],
   );
-  const abs = useMemo(
-    () => (date ? formatAbsolute(date, locale, timezone) : ''),
-    [date, locale, timezone],
-  );
 
   if (!date) return <span className={cx('text-text-faint', className)}>—</span>;
 
   return (
-    <Hint label={abs} side="top">
+    <Hint label={<Moment date={date} />} side="top">
       <span className={cx('cursor-help', className)}>
-        <TimeAgo
-          component="span"
-          date={date}
-          formatter={formatter}
-          title={abs}
-        />
+        <TimeAgo component="span" date={date} formatter={formatter} title="" />
       </span>
     </Hint>
   );

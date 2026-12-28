@@ -18,6 +18,7 @@ pub(crate) enum ProviderFamily {
     Openai,
     Gemini,
     Xai,
+    Muse,
 }
 
 impl ProviderFamily {
@@ -27,9 +28,12 @@ impl ProviderFamily {
             Self::Openai => "openai",
             Self::Gemini => "gemini",
             Self::Xai => "xai",
+            Self::Muse => "muse",
         }
     }
 
+    /// Endpoint kinds that place an unrouted row in this provider's scope when
+    /// the row predates the recorded ingress provider.
     fn unrouted_event_kinds(self) -> &'static [RequestEventKind] {
         use RequestEventKind::{
             Audio, ChatCompletions, CodexAuxiliary, Completions, CountTokens, Embeddings, Files,
@@ -71,6 +75,20 @@ impl ProviderFamily {
                 Models,
                 Other,
             ],
+            // Every Muse row records its ingress provider.
+            Self::Muse => &[],
+        }
+    }
+}
+
+impl From<ProviderFamily> for Provider {
+    fn from(family: ProviderFamily) -> Self {
+        match family {
+            ProviderFamily::Anthropic => Self::Anthropic,
+            ProviderFamily::Openai => Self::Openai,
+            ProviderFamily::Gemini => Self::Gemini,
+            ProviderFamily::Xai => Self::Xai,
+            ProviderFamily::Muse => Self::Muse,
         }
     }
 }
@@ -82,6 +100,7 @@ impl From<Provider> for ProviderFamily {
             Provider::Openai => Self::Openai,
             Provider::Gemini => Self::Gemini,
             Provider::Xai => Self::Xai,
+            Provider::Muse => Self::Muse,
         }
     }
 }
@@ -102,6 +121,7 @@ pub(crate) fn parse_provider_families(
             "openai" => ProviderFamily::Openai,
             "gemini" => ProviderFamily::Gemini,
             "xai" => ProviderFamily::Xai,
+            "muse" => ProviderFamily::Muse,
             _ => return Err(ParseProvidersError),
         };
         families.insert(family);
@@ -118,6 +138,7 @@ pub(crate) fn parse_provider_families(
 pub(crate) struct ProviderScope {
     pub(crate) upstream_ids: Option<Vec<Uuid>>,
     pub(crate) unrouted_event_kinds: Option<Vec<RequestEventKind>>,
+    pub(crate) ingress_providers: Vec<Provider>,
     pub(crate) family_by_upstream: HashMap<Uuid, ProviderFamily>,
 }
 
@@ -180,6 +201,12 @@ pub(crate) async fn resolve_provider_scope(
     Ok(ProviderScope {
         upstream_ids,
         unrouted_event_kinds,
+        ingress_providers: families
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(Provider::from)
+            .collect(),
         family_by_upstream,
     })
 }
@@ -1242,6 +1269,10 @@ mod tests {
                 "{family:?} scope excludes unrouted {kind:?} events"
             );
         }
+        assert!(
+            ProviderFamily::Muse.unrouted_event_kinds().is_empty(),
+            "rows without a recorded ingress provider predate Muse"
+        );
     }
 
     #[test]

@@ -1,0 +1,72 @@
+{
+  "pr": 1604,
+  "baseSource": "e657341adc09f6e1ae3cb99712e42211f462c828",
+  "afterSource": "9aee74fea5e452ca008066289f458914c0fde616",
+  "surface": "Muse (Meta) provider page, subscription and API-key upstream details, request log",
+  "widths": [
+    390,
+    768,
+    1440
+  ],
+  "heights": [
+    844,
+    1024,
+    900
+  ],
+  "fixture": "Disposable local SQLite instance with real Muse traffic; the account email and name are replaced in the page before capture",
+  "backend": "Admin web served by cc-lb built from afterSource",
+  "captureScript": "Playwright script that measures page overflow and collects page errors for 12 routes at 3 widths in both themes; 72 of 72 passed and 10 are committed",
+  "browser": "Chromium headless shell",
+  "checks": [
+    {
+      "name": "after-provider-1440",
+      "outcome": "passed",
+      "details": "1440x900 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-provider-768",
+      "outcome": "passed",
+      "details": "768x1024 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-provider-390",
+      "outcome": "passed",
+      "details": "390x844 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-subscription-1440",
+      "outcome": "passed",
+      "details": "1440x900 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-subscription-768",
+      "outcome": "passed",
+      "details": "768x1024 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-subscription-390",
+      "outcome": "passed",
+      "details": "390x844 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-api-key-1440",
+      "outcome": "passed",
+      "details": "1440x900 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-api-key-768",
+      "outcome": "passed",
+      "details": "768x1024 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-api-key-390",
+      "outcome": "passed",
+      "details": "390x844 dark: no horizontal page overflow, no element past the viewport, no page error."
+    },
+    {
+      "name": "after-logs-1440-light",
+      "outcome": "passed",
+      "details": "1440x900 light: no horizontal page overflow, no element past the viewport, no page error."
+    }
+  ]
+}
