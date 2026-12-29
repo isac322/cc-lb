@@ -1501,7 +1501,8 @@ For Anthropic OAuth, `POST /admin/v1/upstreams/{id}/subscription-metadata/refres
 requires `upstreams:probe_stored` and uses the stored access token. If it has
 expired or will expire within 60 seconds, the route returns
 `409 stale_oauth_credential` without calling the provider or refreshing the
-token. Reconnect the upstream if its credentials need replacement. The
+token. A short-lived token that cannot be refreshed earlier is still used until
+its refresh is due. Reconnect the upstream if its credentials need replacement. The
 metadata GET reads storage without contacting the provider.
 
 OpenAI sign-in reads the account name and identity from display-only token
