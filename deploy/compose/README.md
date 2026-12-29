@@ -15,6 +15,12 @@ export CC_LB_ADMIN_TOKEN="change-me-admin-token"
 docker compose -f deploy/compose/docker-compose.split.yml up --build
 ```
 
+Services restart until PostgreSQL is reachable. `docker compose down` keeps the database; add `-v` to delete it. Stopping waits up to 90 seconds for open streams.
+
+Use PostgreSQL. A build that also includes SQLite accepts it, but separate files are never shared, and with one shared file admin changes, including key revocation, can take more than a minute to reach the proxy.
+
+Keep at least one `proxy-worker` or `worker` running. Without one, requests to a subscription with an expired token can wait up to 60 seconds.
+
 ## Building Individual Image Targets
 
 ```bash
@@ -22,8 +28,8 @@ docker compose -f deploy/compose/docker-compose.split.yml up --build
 docker buildx build --target distroless -t cc-lb .
 
 # Data-plane proxy/worker binary (`cc-lb-proxy`, no Admin/SPA code compiled)
-docker buildx build --target proxy -t cc-lb-proxy .
+docker buildx build --target proxy --build-arg FEATURES=postgres -t cc-lb-proxy .
 
 # Control-plane admin binary (`cc-lb-admin`, no Proxy/Engine/Wasmtime router compiled)
-docker buildx build --target admin -t cc-lb-admin .
+docker buildx build --target admin --build-arg FEATURES=postgres -t cc-lb-admin .
 ```
