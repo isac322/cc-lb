@@ -20,7 +20,7 @@ First create the upstream without a credential:
 curl -fsS -i -X POST http://127.0.0.1:9090/admin/v1/upstreams \
   -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"primary-api-key","kind":"anthropic_api_key","base_url":"https://api.anthropic.com"}'
+  -d '{"name":"primary-api-key","kind":"anthropic_api_key"}'
 ```
 
 Use a standard Console API key, such as a workspace key `sk-ant-api03-…` or
@@ -38,6 +38,8 @@ replace the placeholder with the real key:
 ```json
 {"api_key_value":"<PROVIDER_API_KEY>"}
 ```
+
+To use a custom endpoint, add `"base_url":"https://gateway.example.com"` to this file. The create request does not accept it.
 
 ```bash
 UPSTREAM_ID='<id from create response>'
@@ -59,7 +61,7 @@ Keep the file out of source control and remove it after installing the key.
 ## Create an OpenAI, Gemini, xAI, or Muse API-key upstream
 
 Use the same `POST /admin/v1/upstreams` request with the body for your provider.
-Omit `base_url` to use the listed default. OpenAI and Gemini accept an optional
+Each uses the listed default unless you send `base_url` with the key. OpenAI and Gemini accept an optional
 non-empty `project_id`. None of these kinds use `workspace_id`.
 
 | Provider | Create body | Default `base_url` |
