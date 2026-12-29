@@ -160,14 +160,15 @@ jobs:
       - promtool
     # release-plz owns literal crate versions. A dedicated release PR may bump
     # the shared workspace version for cc-lb-server after strict validation.
-    # release-plz's own PRs remain exempt.
+    # release-plz's own PRs remain exempt; a server release title never is.
     if: >-
       always() &&
       !cancelled() &&
       (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') &&
       needs.promtool.result != 'skipped' &&
       github.event_name == 'pull_request' &&
-      !startsWith(github.head_ref, 'release-plz-')
+      (!startsWith(github.head_ref, 'release-plz-') ||
+      startsWith(github.event.pull_request.title, 'chore: release cc-lb v'))
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
@@ -1065,8 +1066,10 @@ jobs:
           # code change.
           docs_only=false
           [[ $changes == success && $code != true ]] && docs_only=true
+          server_release=false
+          [[ ${PR_TITLE,,} == "chore: release cc-lb v"* ]] && server_release=true
           guard_skip_ok=false
-          if $docs_only || ! $is_pr || [[ ${HEAD_REF,,} == "release-plz-"* ]]; then
+          if $docs_only || ! $is_pr || { [[ ${HEAD_REF,,} == "release-plz-"* ]] && ! $server_release; }; then
             guard_skip_ok=true
           fi
           skip_ok() {
@@ -1077,7 +1080,7 @@ jobs:
               seed-cov-cache) $docs_only || { $is_pr && [[ $changes == success && $code == true && $cov_cache_hit == true ]]; } ;;
               release-pr-artifacts | release-docker-build)
                 # Its own `if:`, or a legitimately skipped guard it needs.
-                ! $is_pr || [[ ${PR_TITLE,,} != "chore: release cc-lb v"* ]] ||
+                ! $is_pr || ! $server_release ||
                   { [[ $(result_of guard-crate-versions) == skipped ]] && $guard_skip_ok; } ;;
               *) $docs_only ;;
             esac
