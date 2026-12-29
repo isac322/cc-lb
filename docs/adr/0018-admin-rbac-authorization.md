@@ -12,7 +12,7 @@ ADR 0012 gives the admin API a verified, provider-neutral `AdminIdentity` but in
 
 ### 1. Request authorization and rollout modes
 
-Keep the existing `AdminIdentity` boundary and credential arbitration. Missing, invalid, or ambiguous credentials are rejected as before. One default-deny middleware matches the HTTP method and the router's matched path before reading the body; inherited `HEAD` uses the `GET` mapping. Each ordinary route has one permission and one response shape for all callers. Missing mappings fail closed in every mode, and a test fails if an authenticated admin route has no mapping. A body field or query flag never substitutes for a grant; reject privileged inputs that belong on another route. Filters narrow data, not access. The UI presents the server's decisions and is not an authorizer.
+Keep the existing `AdminIdentity` boundary and credential arbitration. Missing, invalid, or ambiguous credentials are rejected as before. One default-deny middleware matches the HTTP method and the router's matched path before reading the body; inherited `HEAD` uses the `GET` mapping. Each ordinary route has one permission and one response shape for all callers. Missing mappings fail closed in every mode, and a test fails if an authenticated admin route has no mapping. This applies to registered routes. A path or method that matches no route returns 404 or 405 after authentication, without a policy check. A body field or query flag never substitutes for a grant; reject privileged inputs that belong on another route. Filters narrow data, not access. The UI presents the server's decisions and is not an authorizer.
 
 | Mode | Mapped ordinary admin routes for an eligible, authenticated actor |
 |---|---|

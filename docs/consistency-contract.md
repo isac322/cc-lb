@@ -1,6 +1,6 @@
 # Admin consistency contract
 
-This document states what a successful admin response, or a completed background operation, guarantees in cc-lb today. It covers the admin API, the in-memory routing view, the configuration editor, the scheduler, OAuth token refresh, the price catalog, request events, and subscription quota observations. It describes shipped behavior, including known gaps. Use it to decide what a client or test may rely on immediately and what it must wait for.
+This document states what a successful admin response, or a completed background operation, guarantees in cc-lb today. It covers the admin API, the in-memory routing view, the configuration editor, the scheduler, OAuth token refresh, the price catalog, request events, rolling limits, and subscription quota observations. It describes shipped behavior, including known gaps. Use it to decide what a client or test may rely on immediately and what it must wait for.
 
 ## Guarantee classes
 
@@ -28,6 +28,7 @@ Each operation is described with one of three classes, or with a hybrid that nam
 | Asynchronous Muse jobs | Cost of videos and background Responses | Async best-effort, recorded at most once | Nothing at proxy response time | A later request that observes the job's final usage |
 | Dashboards | Summary and usage reads | Read of a materialized rollup | Not applicable | Usage rollup job every 30 s (3 s jitter); 2 s response cache |
 | Subscription quotas | Observations from upstream headers | Async best-effort for the serving replica's cache and for persistence | Nothing at proxy response time | Lifecycle subscriber updates the cache; batched writer (256 rows or 100 ms); Postgres peers hydrate on a single best-effort `NOTIFY`; every reconcile pass also attempts a hydrate from storage, independent of the view hash |
+| Rolling limits | Request, token and cost caps on proxy requests | Local admission; usage shared asynchronously | Nothing at admission; usage is written about once per second | Each replica writes its usage and reads its peers' about every second. Until then it can admit requests the shared total would refuse; in a simultaneous burst, up to its remaining cap. With more than 250 limited keys on a replica, each further 250 add about a second. On PostgreSQL, concurrency caps are checked in the database at admission |
 | Upstream availability | Overload isolation (503/529, connect, bulkhead, in-band overload) & cooldowns | Serving replica memory-first (zero DB I/O on proxy path); async best-effort persistence & cluster fanout | In-memory state on the handling replica | `UpstreamHealthSync` coalesced store write + compact `cclb_upstream_health_changed` `pg_notify`; Postgres `try_acquire_upstream_probe_lease` coordinates single-probe Half-Open recovery across replicas |
 | Gemini model cooldowns | A Gemini `429` cools down that model, service tier, and kind of operation (generation, token counting, or cache creation) on one upstream, or on every credential of the same Vertex project and location. Cache creation also avoids an upstream whose generation is cooling down, because the cache pins later requests there. A `429` that names a project-wide limit or spending cap also cools down the whole upstream. The cooldown lasts as long as `Retry-After` or the error body asks, or 60 seconds when neither gives a delay. A daily quota cools down for at least 60 seconds even when its body asks for less | Serving replica memory (up to 1,024 entries) | In-memory state on the handling replica | Best-effort Postgres `NOTIFY` on `cc_lb_gemini_cooldowns_v1`. Without `Retry-After`, peers are told after the error body has been read. Nothing is stored: a restarted replica, or one that missed the message, learns from its own `429`. A success clears the cooldown only on the replica that served it; other replicas wait for it to expire |
 
@@ -241,8 +242,13 @@ Code: `crates/cc-lb-signer-anthropic-oauth/src/lib.rs`, `crates/cc-lb-server/src
 **Lazy refresh on the proxy path: strict sync for the token.** When signing fails with `ExpiredToken`, `LazyRefreshSigner` takes a per-upstream in-process lock, so one refresh runs per upstream on each replica. It then calls `refresh_one`:
 
 - Credentials marked `never_refresh` (long-lived tokens) fail immediately and are never sent to the token endpoint.
-- Otherwise `ApalisLazyRefreshClaimGuard` enqueues an `OAuthRefresh` job keyed by upstream and token expiry. The idempotency key makes concurrent replicas share one job. The caller then polls `read_oauth_token_generation` once a second for up to 60 s, until the generation advances or the job reaches a terminal state. When it sees a terminal state, it re-reads the generation before reporting failure.
-- If the wait times out or fails, the caller falls back to an in-process refresh.
+- Otherwise `ApalisLazyRefreshClaimGuard` enqueues an `OAuthRefresh` job keyed by upstream, token expiry, and token generation, so concurrent replicas share one job. A refresh lease in the database allows one token exchange at a time per upstream.
+- The caller waits only while a refresh is running or due. It checks once a second for up to 60 s, until the token generation advances.
+- If the last attempt failed and the next one is not due, the caller fails at once and sends nothing to the token endpoint. This applies while a retry is scheduled, and while the lease is kept after an attempt with an unknown result.
+- If the job has ended, or the 60 s pass, the caller refreshes in process, provided it can take the lease. If it cannot, it fails.
+- Callers on one replica that queued behind a failed refresh share that failure.
+
+After a failure, the request moves to another eligible upstream. A request bound to provider-owned state does not move and returns `502`, as does a request with no other upstream.
 
 The refresh flow commits the new encrypted token in one transaction through `complete_refresh` or `complete_split_refresh`. That transaction increments `oauth_token_generation`, clears `last_apply_error`, and (on Postgres) sends `NOTIFY`. Only then does the signer rebuild from storage and sign the request.
 
@@ -393,8 +399,9 @@ native-write lower bounds during mixed-version writes. Historical rollups
 without that evidence do not promise an exact reconstructed effective total.
 
 The UI shows unavailable prices as a neutral dash and a reason. Partial
-amounts are known subtotals with a plus sign. Unknown prices never appear as
-free usage in charts, cost shares or request details.
+aggregates show the plain known sum plus `N unpriced` or `Partly priced`. A
+leading `+` marks a single request whose total is missing. Unknown prices never
+appear as free usage in charts, cost shares or request details.
 
 
 ## Subscription quota observations

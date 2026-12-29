@@ -57,6 +57,18 @@ or invalid filter outputs return HTTP `502` without dispatching upstream
 or falling back to raw passthrough, and Wasmtime store/instance pool
 saturation returns HTTP `503` with `Retry-After: 1`.
 
+A plugin that cannot be loaded also fails closed, for example when it was built
+for cc-lb 2.x. In the router chain it blocks every request of that principal. In
+the shape slot it blocks the providers it declares, or every provider when cc-lb
+cannot read the declaration. These requests return `502` and nothing is sent
+upstream. The server log names the plugin and the reason. To recover, upload a
+working build with the same name and a higher version, or detach the plugin.
+
+Response hooks behave differently. If `transform_response` fails, the client
+receives the original provider response. If `transform_sse_event` fails, the
+stream ends with an error event and the failing event is not sent. Do not rely
+on `transform_response` alone to keep data from clients.
+
 ## Quick Start
 
 Create a Rust library crate that builds to `wasm32-unknown-unknown`:
@@ -84,18 +96,17 @@ cc-lb-plugin-wire = "0.10"
 cc-lb-pdk-wasmtime = "0.3"
 ```
 
-> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and
-> `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata with Filter V3/V4
-> (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks.
-> Shape V3 support and matching `WireSchema` fingerprints require a `cc-lb`
-> server built from `master` commit `708dfdf2` or later (or an upcoming server
-> release including it). Filter V4 (`wire = 4`) requires a server build with
-> the `now_unix_millis` layout. Rebuild any V4 plugin compiled before that field
-> was added; the host rejects its older fingerprint. The `muse` provider and
-> Filter V5 (`wire = 5`) require upcoming releases of these crates and of the
-> server that include Muse support. If you target `cc-lb-v2.2.1`, follow the
-> [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md)
-> (Filter/Shape Wire V1 and `cc_lb.plugin.v1`).
+> **Server compatibility:** These plugins emit `cc_lb.plugin.v2` metadata and
+> require cc-lb 3.0.0 or later. `cc-lb-plugin-wire` 0.10 and
+> `cc-lb-pdk-wasmtime` 0.3 build Filter V3; Filter V4 and V5 and the `muse`
+> provider need later versions of both crates. Both also build Shape V2/V3
+> (`wire = 2` or `3`) and V2 transform hooks. cc-lb 2.x accepts only
+> `cc_lb.plugin.v1` plugins; for those, follow the
+> [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md).
+>
+> Every plugin crate must start with
+> `#![cfg_attr(target_arch = "wasm32", no_std)]`, because the PDK supplies the
+> panic handler for wasm32.
 
 Minimal Anthropic filter plugin:
 
@@ -156,7 +167,7 @@ Handlers live inside that module and are annotated with `#[handler(...)]`.
 
 Required plugin metadata:
 
-- `name`: stable plugin identity; must match the admin upload `name` field.
+- `name`: stable plugin identity; uploading the same name again replaces the plugin.
 - `version`: plugin package or artifact version.
 - `description`: short operator-facing summary.
 - `usage`: operator-facing deployment guidance.
@@ -174,6 +185,8 @@ For example, this complete plugin exports request shaping for Anthropic and
 OpenAI without claiming any response-transform or Gemini capability:
 
 ```rust
+#![cfg_attr(target_arch = "wasm32", no_std)]
+
 extern crate alloc;
 
 use alloc::{format, string::String};
@@ -212,10 +225,10 @@ mod provider_request_shaper {
     }
 
     fn shape_at(base: &str, req: ShapeRequest) -> ShapeResponse {
-        let suffix = if base.contains("chatgpt.com/backend-api/codex") && req.path == "/v1/responses" {
+        let suffix = if base.contains("chatgpt.com/backend-api/codex") && &*req.path == "/v1/responses" {
             "/responses"
         } else {
-            req.path.as_str()
+            &*req.path
         };
         let mut url: String = format!("{base}{suffix}");
         if let Some(query) = req.query.as_deref().filter(|query| !query.is_empty()) {
@@ -430,9 +443,14 @@ model the actual provider upstream.
 Here is an example of a complete shape plugin that shapes requests and provides explicit no-op handlers for response transformation:
 
 ```rust
+#![cfg_attr(target_arch = "wasm32", no_std)]
+
+extern crate alloc;
+
+use alloc::{boxed::Box, format};
 use cc_lb_pdk_wasmtime::{cc_lb_plugin, handler};
 use cc_lb_plugin_wire::v2::{
-    Header, ShapeRequest, ShapeResponse,
+    ShapeRequest, ShapeResponse,
     TransformResponseRequest, TransformResponseResult,
     TransformSseEventRequest, TransformSseEventResult,
 };
@@ -457,10 +475,7 @@ mod request_only_shaper {
         ShapeResponse {
             url: Box::from(format!("https://api.anthropic.com{}", req.path)),
             method: req.method,
-            headers: Box::from([Header {
-                name: Box::from("content-type"),
-                value: Box::from(&b"application/json"[..]),
-            }]),
+            headers: req.headers,
             body: req.body,
         }
     }
@@ -595,7 +610,7 @@ the requested hook and wire version. Mismatches are rejected as `invalid_wasm`.
 Static metadata and fingerprints do not catch every integration bug. The host
 therefore runs `admit_wasm` for uploads, which compiles the module and executes
 a canonical sample payload for each declared hook and wire version. Filter
-probes use a V3 request with `service_tier = Some("priority")` and explicit
+probes use a request in the declared version with `service_tier = Some("priority")` and explicit
 provider-native pricing context.
 
 The runtime probe catches issues such as:
@@ -630,11 +645,14 @@ target/wasm32-unknown-unknown/release/<crate_name>.wasm
 
 ## Uploading
 
-> Uploading `cc_lb.plugin.v2` / Filter V3 / Shape V2–V3 plugins requires a
-> `cc-lb` server supporting those hook versions and matching `WireSchema`
-> fingerprints (`master` commit `708dfdf2` or later; on earlier builds verify
-> supported hook versions and fingerprints first). Tagged `cc-lb-v2.2.1` servers
-> enforce V1 and reject these uploads.
+> A plugin built for cc-lb 2.x is rejected with `invalid_wasm`. If one is still
+> attached after an upgrade, requests from the principals that use it fail with
+> `502` until you upload a rebuilt plugin with the same `name` and a higher
+> `version`. The upload replaces the old plugin wherever it is attached.
+> cc-lb 2.x rejects the rebuilt plugin, so upload it after the upgrade.
+>
+> A replacement must keep every slot in which the plugin is attached. Otherwise
+> the upload returns `409` `wasm_upload_conflict`.
 
 Upload through the admin API:
 
@@ -727,8 +745,7 @@ fn plugin_passes_boundary_smoke() {
 current host can inspect, compile, fingerprint-check, and probe the plugin.
 
 `run()` builds a live runtime session and performs ABI round-trips using a
-canonical payload for each hook's declared wire version (V3 for filter; V2 for
-shape-family hooks). Provider-selected suites use the provider-native fixture
+canonical payload for each hook's declared wire version. Provider-selected suites use the provider-native fixture
 for each selected hook. It proves the boundary works; it does not replace
 semantic tests for your plugin's routing or shaping behavior.
 

@@ -27,7 +27,7 @@ Plugin wire schemas do not change: project/location stay signer-owned. Vertex is
 
 ## Upgrade and downgrade rule
 
-Upgrade every replica before creating any Vertex row. Mixed-version operation is unsupported because old binaries cannot parse Vertex kinds. The admin DELETE endpoint soft-deletes upstream rows; before downgrading, delete every Vertex upstream through the admin API, then use an approved database maintenance procedure to hard-delete the corresponding soft-deleted rows from `upstream_spec_v1` (after checking references; configured foreign-key child rows cascade) and verify no Vertex rows remain. Do not leave Vertex rows for an old binary to encounter.
+Upgrade every replica before creating any Vertex row. Mixed-version operation is unsupported because old binaries cannot parse Vertex kinds. A downgrade means restoring the pre-upgrade backup.
 
 ## Rejected alternatives and decision log
 

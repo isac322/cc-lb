@@ -12,6 +12,8 @@ Temporary window exhaustion returns `429` with `x-should-retry: true`, `Retry-Af
 
 A reduced cold allowance below a positive configured cap remains temporary and retryable if the request fits the configured cap. A configured Requests cap of zero cannot admit a request requiring one. These rules require no database migration.
 
+With several replicas, rolling limits are shared about once per second, so a burst across replicas can briefly exceed a cap. See the [consistency contract](./consistency-contract.md).
+
 When every subscription that could serve a request has used up its quota and no API key can take over, cc-lb answers `429` instead of sending the request. The log records it as `route_no_upstream_after_filter`. The error is the one the provider's own clients stop on:
 
 - OpenAI: `usage_limit_reached` with `resets_at` (Unix seconds) and `resets_in_seconds`. On a Responses WebSocket the same error arrives as an `error` event with `status: 429`.
@@ -207,16 +209,16 @@ For the JSON/SSE mismatch described above and incomplete Gemini generation SSE e
 
 On proxy request timeout, Gemini HTTP routes return HTTP `504` with a Gemini `DEADLINE_EXCEEDED` JSON error. Other HTTP routes return plain `request timed out`.
 
-Realtime and Live WebSockets authenticate the proxy client before upgrade and select one eligible upstream for the connection lifetime: an API-key upstream, or for Gemini Live also a `vertex_credential` upstream; OAuth subscriptions are not eligible. A connection never reconnects or fails over to another credential. Text, binary, ping, and pong frames retain their payloads, except that Gemini Live sessions on the Developer API address served by Vertex AI rename `usageMetadata.candidatesTokenCount` and `candidatesTokensDetails` to the Developer API names `responseTokenCount` and `responseTokensDetails`. Client/provider close frames retain their explicit code and reason while propagating tunnel shutdown. A later connection failure closes the tunnel rather than returning a new HTTP response.
+Realtime and Live WebSockets authenticate the proxy client before upgrade and select one eligible upstream for the connection lifetime: an API-key upstream, for OpenAI Realtime also an eligible ChatGPT subscription, or for Gemini Live also a `vertex_credential` upstream. If cc-lb cannot sign with the selected upstream, it tries up to two others before it connects. An open connection never reconnects or moves to another credential. Text, binary, ping, and pong frames retain their payloads, except that Gemini Live sessions on the Developer API address served by Vertex AI rename `usageMetadata.candidatesTokenCount` and `candidatesTokensDetails` to the Developer API names `responseTokenCount` and `responseTokensDetails`. Client/provider close frames retain their explicit code and reason while propagating tunnel shutdown. A later connection failure closes the tunnel rather than returning a new HTTP response.
 For OpenAI realtime transcription, connect to `/openai/v1/realtime?intent=transcription` without `model`, as OpenAI requires, and name the model in `session.update`. The request log shows the model that OpenAI confirms. cc-lb cannot check that model before it connects, so it refuses these sessions with `400` for a principal with a model allowlist, and with a limit error for a key with a cost limit. Subscription upstreams serve them only when `openai_oauth_compat.transcription` is `enabled`; the Codex alias is unaffected.
 
 OpenAI transcription usage is recorded as OpenAI reports it, in seconds of audio or in tokens, and priced from the catalog. A realtime session adds up every transcript. In a conversation session, transcripts are priced at the transcription model's rate, separately from the conversation. A file's size does not bound its duration, so cc-lb refuses a model billed by duration, such as `gpt-transcribe`, for a key with a cost limit.
 
-Realtime and Live WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error of every socket except Gemini Live, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a WebSocket, failures close it without reconnecting or failing over.
+Realtime and Live WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, shared with HTTP requests to the same upstream. Provider `5xx` responses, transport failures, and timeouts count toward that breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error of every socket except Gemini Live, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a WebSocket, failures close it without reconnecting or failing over.
 
 Gemini Live sends no JSON error message after the upgrade, because Google's SDKs do not treat one as a failure. cc-lb closes with a short reason and Google's documented code: `1007` for `400`, `1008` for other `4xx` and `501`, and `1011` for `429` and other `5xx`. The request log keeps status `101` and the error code. The setup message must arrive within 30 seconds, and a principal can have at most 256 connections waiting for setup; further ones get HTTP `429`.
 
-Gemini Live clients can authenticate with a header or with the `key` query parameter that Google's JavaScript SDK uses. Conflicting keys return `401`. cc-lb removes `key`, `api_key`, `access_token`, and `auth_token` before plugins and the provider see the request.
+Gemini Live clients can authenticate with a header or with the `key` query parameter that Google's JavaScript SDK uses. Other Gemini requests must send the key in a header; cc-lb does not accept `?key=` there. Conflicting keys return `401`. cc-lb removes `key`, `api_key`, `access_token`, and `auth_token` before plugins and the provider see the request.
 
 Token and cost limits apply during a Gemini Live session. The session keeps one reservation for work the provider has not reported yet, and moves each usage report out of it as actual use. When a limit is used up while work is outstanding, cc-lb delivers the provider message that reached it and closes with `1011` and the limit's reason. With nothing outstanding, the session stays open until the next client message with content; that message is not sent and the session closes the same way. The session's request and concurrency slot count once. Limits are read when the session starts, so later edits apply to the next connection.
 
@@ -509,9 +511,9 @@ passed current client-key, principal, model, operation, owner-affinity, and quot
 checks. A revoked key or disabled principal can therefore block a later turn on
 an already-open client connection. Provider connection failures after `101`
 arrive as WebSocket errors or connection closure, not a new HTTP response.
-Responses WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker, with the same failure policy as HTTP requests. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a response (after `response.queued`, `response.created`, or `response.in_progress` is emitted), failures close it without reconnecting or failing over. Local admission rejections do not trigger pre-dispatch recovery. Before a response begins on a healthy replacement path: pre-dispatch recovery (`fail_dispatch_with_recovery`) handles upstream `429` and `401` errors, signing failures (`upstream_signing_failed`), open circuit breakers, and connect/preparation failures — evicting Codex backend `previous_response_id` owners (`store != true`, with `conversation`, `compaction`, and account-owned references absent) with `400 previous_response_not_found` when a healthy OAuth replacement exists, or stripping unavailable `reasoning.encrypted_content` under `[upstream_affinity] unavailable_openai_reasoning_owner = "strip_and_failover"` (default) when slot capacity or a reusable/coalescable socket permits. Separately, on an already-open provider socket before `response.queued`, `response.created`, `response.in_progress`, or any forwarded provider frame, provider rate/usage-limit `error` frames (`429`) can retire an idle failed socket and re-dispatch eligible unchained turns (including `reasoning.encrypted_content`-only turns under `strip_and_failover` and ordinary unpinned turns without account-owned references) when slot capacity or a reusable/coalescable socket permits, or evict Codex backend `previous_response_id` owners with `400 previous_response_not_found` when a healthy OAuth replacement exists; otherwise the original provider `429` is relayed unchanged. Under `"fail_closed"`, when no slot or replacement exists, or on public `/v1/responses` continuations, failures remain pinned without failing over. If all provider connections, active turns, and live response owners on an OAuth session upstream close, subsequent independent full-history turns on the downstream socket can select another eligible upstream, while continuations referencing an unavailable `previous_response_id` continue to return `400 previous_response_not_found`.
+Responses WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, shared with HTTP requests to the same upstream, with the same failure policy as HTTP requests. Provider `5xx` responses, transport failures, and timeouts count toward that breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a response (after `response.queued`, `response.created`, or `response.in_progress` is emitted), failures close it without reconnecting or failing over. Local admission rejections do not trigger pre-dispatch recovery. Before a response begins on a healthy replacement path: pre-dispatch recovery (`fail_dispatch_with_recovery`) handles upstream `429` and `401` errors, signing failures (`upstream_signing_failed`), open circuit breakers, and connect/preparation failures — evicting Codex backend `previous_response_id` owners (`store != true`, with `conversation`, `compaction`, and account-owned references absent) with `400 previous_response_not_found` when a healthy OAuth replacement exists, or stripping unavailable `reasoning.encrypted_content` under `[upstream_affinity] unavailable_openai_reasoning_owner = "strip_and_failover"` (default) when slot capacity or a reusable/coalescable socket permits. Separately, on an already-open provider socket before `response.queued`, `response.created`, `response.in_progress`, or any forwarded provider frame, provider rate/usage-limit `error` frames (`429`) can retire an idle failed socket and re-dispatch eligible unchained turns (including `reasoning.encrypted_content`-only turns under `strip_and_failover` and ordinary unpinned turns without account-owned references) when slot capacity or a reusable/coalescable socket permits, or evict Codex backend `previous_response_id` owners with `400 previous_response_not_found` when a healthy OAuth replacement exists; otherwise the original provider `429` is relayed unchanged. Under `"fail_closed"`, when no slot or replacement exists, or on public `/v1/responses` continuations, failures remain pinned without failing over. If all provider connections, active turns, and live response owners on an OAuth session upstream close, subsequent independent full-history turns on the downstream socket can select another eligible upstream, while continuations referencing an unavailable `previous_response_id` continue to return `400 previous_response_not_found`.
 
-Pre-dispatch Responses WebSocket candidate failover tries at most 3 distinct upstream attempts within a 30 s total connect budget (15 s per-attempt timeout covering setup, lazy OAuth refresh cancellation-safety waits, and the upstream handshake; OpenAI Realtime and Gemini Live keep their 30 s connect timeout). Candidates whose upstream-scoped local WebSocket circuit breaker is already open or whose unpinned fallback subscription quota is freshly exhausted are skipped immediately without consuming a connect attempt slot, and on public `/v1/responses` the final attempt is reserved for an eligible API-key candidate when one remains (while native Codex remains OAuth-only).
+Pre-dispatch Responses WebSocket candidate failover tries at most 3 distinct upstream attempts within a 30 s total connect budget (15 s per-attempt timeout covering setup, lazy OAuth refresh cancellation-safety waits, and the upstream handshake; OpenAI Realtime and Gemini Live keep their 30 s connect timeout). Candidates whose upstream-scoped local circuit breaker is already open or whose unpinned fallback subscription quota is freshly exhausted are skipped immediately without consuming a connect attempt slot, and on public `/v1/responses` the final attempt is reserved for an eligible API-key candidate when one remains (while native Codex remains OAuth-only).
 
 Ordinary `response.create` messages require an explicit, non-empty `model`.
 cc-lb does not infer a missing model from a stored prompt or an account default.
@@ -684,7 +686,9 @@ otherwise it is `unknown`, even with zero recorded tokens and cost or a mix
 of only unpriced and unmetered requests. Known positive subtotals stay visible,
 and a priced zero with an unclassified remainder is still partial.
 The UI displays `unpriced` and `unknown` as a dash with `List price unavailable`
-or `Price unknown`, and partial subtotals with `+`.
+or `Price unknown`. A partial aggregate shows the plain known sum plus
+`N unpriced` or `Partly priced`. A leading `+` marks a single request whose
+total is missing, never a sum.
 Indeterminate amounts do not contribute a fabricated zero to cost shares.
 
 Storage upgrades add zero-default classification counters; ordinary rollup
@@ -837,14 +841,14 @@ If an operator keeps a local proxy client key file such as `~/.config/cc-lb/prox
 | POST | `/admin/v1/upstreams` | Bearer | UpstreamCreateBody | UpstreamResponse | `conflict`, `invalid_location`, `invalid_input` |
 | GET | `/admin/v1/upstreams` | Bearer | None | List of UpstreamResponse | None |
 | GET | `/admin/v1/upstreams/{id}` | Bearer | None | UpstreamResponse | `upstream_not_found` |
-| PUT | `/admin/v1/upstreams/{id}` | Bearer | UpstreamUpdateBody | UpstreamResponse | `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
-| PATCH | `/admin/v1/upstreams/{id}` | Bearer | UpstreamPatchBody (`enabled`, `warmup_enabled`, `name`, ...) | UpstreamResponse | `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
+| PUT | `/admin/v1/upstreams/{id}` | Bearer + `If-Match` | UpstreamUpdateBody | UpstreamResponse | `if_match_required`, `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
+| PATCH | `/admin/v1/upstreams/{id}` | Bearer + `If-Match` | UpstreamPatchBody (`enabled`, `warmup_enabled`, `name`, ...) | UpstreamResponse | `if_match_required`, `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
 | PUT | `/admin/v1/upstreams/{id}/api-key` | Bearer + `If-Match` | PutApiKeyBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_api_key_upstream`, `invalid_input`, remediation codes |
 | PUT | `/admin/v1/upstreams/{id}/google-credential` | Bearer + `If-Match` | PutGoogleCredentialBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_vertex_credential_upstream`, `invalid_input` |
 | PUT | `/admin/v1/upstreams/{id}/oauth-credential` | Bearer + `If-Match` | PutOAuthCredentialBody | UpstreamResponse | `if_match_required`, `stale_revision`, `unexpected_oauth_tokens`, `invalid_oauth_tokens` |
 | PUT | `/admin/v1/upstreams/{id}/destination` | Bearer + `If-Match` | `{"base_url":"…"}` or `{"clear_base_url":true}` | UpstreamResponse | `if_match_required`, `stale_revision`, `conflicting_base_url`, `invalid_input`, provider check errors |
-| POST | `/admin/v1/upstreams/{id}/subscription-metadata/refresh` | Bearer | None | SubscriptionMetadataResponse | `not_oauth_upstream`, `stale_oauth_credential`, `metadata_refresh_timeout`, `oauth_refresh_failed` |
-| DELETE | `/admin/v1/upstreams/{id}` | Bearer | None | None | `referenced_by`, `stale_revision` |
+| POST | `/admin/v1/upstreams/{id}/subscription-metadata/refresh` | Bearer | None | SubscriptionMetadataResponse | `not_oauth_upstream` (any kind other than Anthropic OAuth, including other subscriptions, or no stored credential), `stale_oauth_credential`, `metadata_refresh_timeout`, `oauth_refresh_failed` |
+| DELETE | `/admin/v1/upstreams/{id}` | Bearer + `If-Match` | None | None | `if_match_required`, `referenced_by`, `stale_revision` |
 | POST | `/admin/v1/upstreams/preflight` | Bearer | PreflightRequest | PreflightResponse | `missing_api_key`, `invalid_input` |
 | POST | `/admin/v1/upstreams/{id}/preflight` | Bearer | None | PreflightResponse | `not_api_key_upstream`, `upstream_not_found`, `api_key_credential_decrypt_failed` |
 | GET | `/admin/v1/upstreams/{id}/workspaces` | Bearer | None | `{"workspaces":[{"id","name"}]}` | `not_api_key_upstream`, `non_anthropic_base_url`, `workspace_list_denied`, `probe_unreachable`, `api_key_credential_decrypt_failed` |
@@ -934,7 +938,7 @@ Vertex offers different models in different locations. `fallback_locations` list
 - With a `vertex_credential` upstream, `GET /gemini/v1beta/models` combines the model lists of all allowed locations. cc-lb drops a model from the list only when Google refuses its metadata, or both generation and Live, in every listed location that offers it. A model on the list can still be unavailable to your project.
 - Preflight checks only the primary location. Changing the list keeps existing cached-content bindings; changing the primary invalidates them.
 
-Upgrade every replica before you set `fallback_locations`. Older replicas ignore the list and send every request to the primary location. Clear the list before a downgrade.
+Upgrade every replica before you set `fallback_locations`.
 
 #### Install or replace upstream credentials
 
@@ -942,7 +946,7 @@ Credential writers require a current `If-Match` and map to `upstream_credentials
 
 - `PUT /admin/v1/upstreams/{id}/api-key`: send `{"api_key_value":"<PROVIDER_API_KEY>"}` for Anthropic, OpenAI, Gemini, xAI, Muse, or Vertex API-key upstreams. On Anthropic, also send `workspace_id` to use an org-scoped key in a `wrkspc_…` workspace. Use `clear_workspace_id: true` to remove the previous selection; do not send both fields. cc-lb sends the selection as `anthropic-workspace-id` on proxied requests. A key bound to one workspace rejects an explicit selection.
 - `PUT /admin/v1/upstreams/{id}/google-credential`: send `google_credential` as a JSON string and `vertex_credential_type` matching the supplied credential. This route only accepts `vertex_credential` upstreams. It can change the stored type and credential in one write.
-- `PUT /admin/v1/upstreams/{id}/wif-credential`: send `{"wif_config":...}` to bind or update workload identity federation (atomically replacing any stored secret, clearing stale `vertex.credential_type`, and syncing `vertex.quota_project_id` on Vertex upstreams). On `vertex_credential` upstreams, optional `vertex_project_id`, `vertex_location`, and `fallback_locations` update the target in the same write.
+- `PUT /admin/v1/upstreams/{id}/wif-credential`: send `{"wif_config":...}` to bind or update workload identity federation (atomically replacing any stored secret, clearing stale `vertex.credential_type`, and syncing `vertex.quota_project_id` on Vertex upstreams). On `vertex_credential` upstreams, optional `vertex_project_id`, `vertex_location`, and `fallback_locations` update the target in the same write. Declare the server's workload identities first; see [Upstream workload identity](../site/src/content/docs/reference/configuration.md#upstream-workload-identity).
 - `PUT /admin/v1/upstreams/{id}/oauth-credential`: send the [OAuth bundle import body](#cliapi-oauth-bundle-import) for an OpenAI, Gemini, xAI, or Muse OAuth upstream.
 
 All four install routes accept optional `base_url` to set a custom destination or `clear_base_url: true` to switch to the provider default. Omit both to keep the current destination. cc-lb checks the proposed credential against the requested destination before committing both in one write. An OAuth import without a destination change retains its existing local bundle validation. The API-key, Google, and WIF writers accept `skip_preflight: true` to store a locally valid configuration without a provider check.
@@ -1110,10 +1114,10 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
 | POST | `/admin/v1/principals` | Bearer | CreatePrincipalBody | PrincipalResponse | `conflict` |
 | GET | `/admin/v1/principals` | Bearer | None | List of PrincipalResponse | None |
 | GET | `/admin/v1/principals/{id}` | Bearer | None | PrincipalResponse | `unknown_principal` |
-| PATCH | `/admin/v1/principals/{id}` | Bearer | UpdatePrincipalBody | PrincipalResponse | `stale_revision` |
-| DELETE | `/admin/v1/principals/{id}` | Bearer | None | None | `stale_revision` |
-| POST | `/admin/v1/principals/{id}/enable` | Bearer | None | PrincipalResponse | `stale_revision` |
-| POST | `/admin/v1/principals/{id}/disable` | Bearer | None | PrincipalResponse | `stale_revision` |
+| PATCH | `/admin/v1/principals/{id}` | Bearer + `If-Match` | UpdatePrincipalBody | PrincipalResponse | `if_match_required`, `stale_revision` |
+| DELETE | `/admin/v1/principals/{id}` | Bearer + `If-Match` | None | None | `if_match_required`, `stale_revision` |
+| POST | `/admin/v1/principals/{id}/enable` | Bearer + `If-Match` | None | PrincipalResponse | `if_match_required`, `stale_revision` |
+| POST | `/admin/v1/principals/{id}/disable` | Bearer + `If-Match` | None | PrincipalResponse | `if_match_required`, `stale_revision` |
 | PUT | `/admin/v1/principals/{id}/allowed_models` | Bearer | AllowedModelsBody | PrincipalResponse | `stale_revision` |
 | PUT | `/admin/v1/principals/{id}/cache-keepalive` | Bearer + `If-Match` | CacheKeepaliveBody | PrincipalResponse | `if_match_required`, `stale_revision` |
 
@@ -1127,6 +1131,8 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
   "default_limits": []
 }
 ```
+
+Unknown fields are rejected with `422`.
 
 #### CacheKeepaliveBody
 
@@ -1227,7 +1233,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 | DELETE | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | None | None | `referenced_by`, `stale_revision` |
 | POST | `/admin/v1/plugins/registry/{id}/delete-with-references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
 | GET | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | None | ChainListResponse | None |
-| POST | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | InsertChainBody | PluginChainEntry | `conflict` |
+| POST | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | InsertChainBody | PluginChainEntry | `conflict`, `unknown_registry_entry` |
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision` |
 | GET | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | PluginChainEntry | `unknown_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
@@ -1295,8 +1301,6 @@ When replacing or clearing an occupied default Shape slot, supply both `expected
 
 `PUT /admin/v1/plugins/default-chains/shape` requires an explicit `wasm_registry_id` field: pass a UUID to set or replace the singleton Shape template, or pass explicit `null` to clear it; omitting `wasm_registry_id` returns `400 missing_wasm_registry_id`.
 
-Database migrations in `cc-lb` are forward-only (see [request diagnostics runbook](runbook/request-diagnostics.md)): once an upgraded replica applies PostgreSQL migration `0185`, older binaries fail embedded SQLx migration verification with `VersionMissing` if restarted or rolled back against that database. Upgrade all replicas forward-only to `0185+` before editing default principal chains on a shared PostgreSQL deployment.
-
 `GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` and the current chain and warmup references. To remove the plugin and those references, send that value as `X-Reference-Fingerprint` and the plugin's current `ETag` as `If-Match` to `POST /admin/v1/plugins/registry/{id}/delete-with-references`. The route requires `plugin_chains:update` and rejects stale fingerprints with `409 references_changed`. Plain DELETE requires `plugins:delete` and rejects `?cascade=references` with `400 invalid_cascade`.
 
 ### Status and Export API
@@ -1356,7 +1360,6 @@ destination, send only `oauth_tokens` from this CLI create file:
     "access_token": "<ACCESS_TOKEN>",
     "refresh_token": "<REFRESH_TOKEN>",
     "expires_at_unix_secs": 1760000000,
-    "refresh_token_expires_at_unix_secs": 1770000000,
     "account_id": "<OPTIONAL_ACCOUNT_ID>",
     "scopes": ["openid"],
     "never_refresh": false
@@ -1413,7 +1416,6 @@ The existing Gemini CLI profile behavior is unchanged: enterprise grants retain 
     "access_token": "<ACCESS_TOKEN>",
     "refresh_token": "<REFRESH_TOKEN>",
     "expires_at_unix_secs": 1760000000,
-    "refresh_token_expires_at_unix_secs": 1770000000,
     "oauth_profile": "antigravity",
     "scopes": ["openid"],
     "never_refresh": false
@@ -1691,13 +1693,20 @@ cc-lb always stores the access-token lifetime the token endpoint actually return
 Long-lived credentials still store the refresh token returned with the grant, but cc-lb never uses it: redeeming it would make Anthropic revoke the 365-day access token and hand back a short-lived one. When Anthropic rejects a long-lived credential with `401`, on a proxied request or the periodic usage poll, cc-lb records the reconnect-required state, routing stops selecting the upstream, and the dashboard surfaces a reconnect prompt; cc-lb does not attempt a rotation as a recovery path. Re-running the connect/reconnect flow requests a long-lived credential again, so an upstream returns to `refreshing` mode only when the provider refuses, clamps, or cannot grant the requested scopes.
 ### Refresh Semantics
 
-The system runs a background sweeper every 60 seconds to refresh tokens that expire within 300 seconds. To prevent multiple replicas from refreshing the same token, the replica must claim a 90-second database lease.
+cc-lb schedules a refresh 300 seconds before each access token expires. A watchdog recreates missing refresh jobs (every 9360 seconds by default). A 90-second database lease, renewed while a refresh runs, keeps replicas from using the same refresh token at once.
 
-If the background refresh fails or a token expires before the sweeper runs, the proxy uses a lazy refresh fallback. When a request is signed, the signer checks whether the token is expired or within the 30-second skew window. If so, it triggers an on-demand refresh, updates the database, and retries the request once.
+If the token is expired or within 30 seconds of expiry when a request is signed, the request starts or joins a refresh and continues with the new token.
+
+If a refresh fails temporarily, requests do not wait for the next attempt. They use another eligible upstream, or return `502` if there is none. cc-lb tries again:
+
+- about 90 seconds after a `5xx`, a timeout or a lost connection, because the provider may already have replaced the refresh token, or when another process held the refresh
+- 30 seconds after a `4xx` that does not require reconnecting, or when no connection could be made
+
+With a single upstream, requests can therefore return `502` for that long after the token endpoint recovers, and longer if the refresh job itself keeps failing. After six failed attempts the job ends, and the next request or usage poll for that upstream tries again.
 
 A terminal refresh result (`400 invalid_grant`, `401`, or a known expired refresh token), as well as an HTTP `401` that persists after a forced refresh succeeds on a live request or usage poll, records a reconnect-required state that scheduled, watchdog, and lazy refresh paths honor until the credential is replaced or the account is reconnected. Routing also stops selecting a reconnect-required OAuth upstream; the periodic reconciler picks up the state change on the next successful reconcile or rebuild on every replica. Other `400` responses, network failures, and `5xx` responses remain transient and retry.
 
-Both refresh paths are disabled end to end for `long_lived_365d` credentials: the sweeper never schedules them and the signer never attempts a lazy refresh.
+Both refresh paths are disabled end to end for `long_lived_365d` credentials: cc-lb never schedules a refresh for them and the signer never attempts a lazy refresh.
 
 ## Wasm Upload Workflow
 
@@ -1754,6 +1763,8 @@ Higher semantic versions replace in place without a confirmation round trip. Sam
 
 Retry the same upload with `confirm_replacement=true`, `replace_registry_id`, and `expected_revision` to approve the replacement.
 
+A replacement must keep every slot in which the plugin is attached; otherwise the upload returns `409 wasm_upload_conflict` and changes nothing. If the plugin changed since the confirmation, it returns `409 replacement_confirmation_mismatch`.
+
 ### Validation and Deduplication
 
 - **Size Limit**: The upload is limited to 32 MiB per blob.
@@ -1761,6 +1772,29 @@ Retry the same upload with `confirm_replacement=true`, `replace_registry_id`, an
 - **Wasmtime Validation**: The server inspects the plugin with wasmtime (`inspect_wasm`) to verify required exports (`cc_lb_alloc`, `cc_lb_free`, `memory`, and the per-slot hook), reject disallowed host imports, and confirm the embedded BLAKE3 schema hash matches the slot's wire contract.
 - **SHA-256 Deduplication**: The server computes the SHA-256 hash of the bytes to deduplicate uploads. Same-name/same-SHA uploads are noops; same-name/different-SHA uploads follow the semantic-version replacement policy above.
 - **Reference Counting**: The server computes plugin references from principal plugin-chain rows and upstream warmup dialect plugin rows. A normal delete of a referenced registry entry is blocked with `referenced_by`; an intentional cascade delete requires the latest reference fingerprint and removes all listed references atomically.
+
+## Upgrading
+
+Migrations run at startup and cannot be reversed. An older version does not start on an upgraded database, and one still running may not work correctly. When a release adds migrations:
+
+1. Stop every replica: proxy, admin and worker.
+2. Back up the database. For SQLite, copy the storage and scheduler files, with any `-wal` files beside them.
+3. Start the new version and wait until it is healthy.
+
+With Helm:
+
+```sh
+kubectl scale deployment -l app.kubernetes.io/instance=<release> --replicas=0
+kubectl wait --for=delete pod -l app.kubernetes.io/instance=<release> --timeout=120s
+# Back up the database, then:
+helm upgrade <release> <chart> -f values.yaml
+# Only with autoscaling, which does not start from zero:
+kubectl scale deployment -l app.kubernetes.io/instance=<release> --replicas=<minReplicas>
+```
+
+Do not switch `updateStrategy.type` to `Recreate` for this: the upgrade can fail on releases installed with Helm 4. If a GitOps controller manages the release, pause it first so that it does not scale the Deployment back up.
+
+To go back, stop every replica, restore the backup, and start the old version.
 
 ## Multi-Replica Operations
 

@@ -15,7 +15,7 @@ cc-lb-plugin-wire = "0.10"
 cc-lb-pdk-wasmtime = "0.3"
 ```
 
-> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata and use Filter V3/V4 (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. Shape V3 requires a server built from `master` commit `708dfdf2` or later. Filter V4 requires a server with the `now_unix_millis` layout. Rebuild any V4 plugin compiled before that field was added; the host rejects its older fingerprint. If you target `cc-lb-v2.2.1`, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md) (Wire V1 and `cc_lb.plugin.v1`).
+> **Server compatibility:** These plugins emit `cc_lb.plugin.v2` metadata and require cc-lb 3.0.0 or later. `cc-lb-plugin-wire` 0.10 and `cc-lb-pdk-wasmtime` 0.3 build Filter V3; Filter V4 and V5 and the `muse` provider need later versions of both crates. Both also build Shape V2/V3 (`wire = 2` or `3`) and V2 transform hooks. cc-lb 2.x accepts only `cc_lb.plugin.v1` plugins; for those, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md).
 
 ## Declare plugin metadata
 

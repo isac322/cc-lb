@@ -131,6 +131,8 @@ does not import its applied owner or epoch. New writers never rewrite that
 legacy key; later allocations in an existing v2 namespace ignore legacy changes.
 Housekeeping handles both namespaces with their respective retention rules.
 
+This covers keep-alive ownership only. When a release adds migrations, stop
+every replica first; see [Upgrading](runtime-management.md#upgrading).
 Rolling ownership upgrades are supported from the latest published 2.2.x line
 and current master. A provisional marker temporarily stores its protection
 deadline plus one in raw `first_scheduled_at`, so those versions' ticketed
@@ -350,8 +352,9 @@ promising exact effective-write reconstruction for old rollups. Historical
 renewal rows are not rewritten or re-priced at today's rates.
 
 Overview and estimated API-key usage show `List price unavailable` or
-`Price unknown` with a dash instead of a zero. A partial amount carries `+`
-and an unpriced-request count or `Partly priced`. The request drawer keeps a
+`Price unknown` with a dash instead of a zero. A partial total shows the
+plain known sum plus `N unpriced` or `Partly priced`; a leading `+` marks a
+single request whose total is missing. The request drawer keeps a
 positive recorded total when its category split is missing, with the note
 `Per-category cost not recorded`.
 

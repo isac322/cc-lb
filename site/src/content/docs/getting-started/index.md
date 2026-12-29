@@ -130,6 +130,8 @@ docker run --rm --name cc-lb \
   ghcr.io/isac322/cc-lb:{{CC_LB_VERSION}}
 ```
 
+Set `CC_LB_LISTENER__PUBLIC_PROXY_URL` to the address clients use for the proxy, for example `http://192.168.1.50:8080`. Connect asks for it when unset.
+
 The container exposes the proxy, admin, and metrics listeners. Keep the admin and metrics ports on a private network when the container is not running only on a local host.
 
 ## Split control-plane and data-plane deployment
@@ -151,6 +153,10 @@ cargo build --release -p cc-lb-admin-server --no-default-features --features pos
 docker buildx build --target proxy --build-arg FEATURES=postgres -t cc-lb-proxy .
 docker buildx build --target admin --build-arg FEATURES=postgres -t cc-lb-admin .
 ```
+
+Use PostgreSQL. A build that also includes SQLite accepts it, but separate files are never shared, and with one shared file admin changes, including key revocation, can take more than a minute to reach the proxy.
+
+Keep at least one `proxy-worker` or `worker` running. Without one, requests to a subscription with an expired token can wait up to 60 seconds.
 
 ### Split environment, ports, and config contract
 

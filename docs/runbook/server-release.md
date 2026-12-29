@@ -7,18 +7,24 @@ Server source tags use `cc-lb-vX.Y.Z`. Docker and Helm use the plain `X.Y.Z` ver
 ## Cut a release
 
 1. Create a branch containing only `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` changes.
-2. Set `[workspace.package].version` in the root `Cargo.toml` to the chosen SemVer. Prerelease identifiers are allowed; build metadata (`+...`) is not.
+2. Set `[workspace.package].version` and every internal `version = "<old>"` pin under `[workspace.dependencies]` in the root `Cargo.toml` to the chosen SemVer. Leave the `0.x` plugin crate versions to release-plz. Prerelease identifiers are allowed; build metadata (`+...`) is not.
 3. Refresh `Cargo.lock`:
 
    ```bash
-   cargo metadata --no-deps --format-version 1 > /dev/null
+   cargo metadata --format-version 1 > /dev/null
    ```
 
-4. Move the release notes from `Unreleased` to the chosen version and date.
+   Then check it:
+
+   ```bash
+   cargo metadata --locked --format-version 1 > /dev/null
+   ```
+
+4. Move the release notes from `Unreleased` to the chosen version and date. If the notes exceed GitHub's limit, the Release keeps Breaking, Upgrade notes and Security in full, shortens the rest, and links to the CHANGELOG.
 5. Open the pull request with the exact title `chore: release cc-lb vX.Y.Z`.
 6. Merge only after every required check passes.
 
-The release PR's `verify server release artifacts` check reuses the Garage-backed Buildx cache, smoke-tests the production image, packages and verifies the source-stamped chart, and actionlints the release workflows before merge.
+On the release PR, `verify server release artifacts` builds the release notes, smoke-tests the amd64 production image, verifies the source-stamped chart, and runs actionlint. `release docker build` builds the image from the Docker context on all four architectures, and the split `proxy` and `admin` targets on amd64. `CI gate` requires both.
 
 After merge, `release-server` verifies that the workspace version changed and invokes release-plz. Release-plz creates immutable tag `cc-lb-vX.Y.Z` and a draft GitHub Release. Separate GHA jobs then run in parallel from that tag: `publish-docker` (followed by `publish-chart`) and `publish-auth-cli` (builds 5 platform archives + `SHA256SUMS.txt` and attaches them to the draft Release), and finally `publish-release` prepends the changelog and un-drafts the Release.
 
@@ -126,6 +132,8 @@ gh workflow run release-server.yml \
 ```
 
 Resume fails unless the Release is still draft, the tag points to `target_sha`, and any existing exact image, chart, or draft `cc-lb-auth` Release asset matches the same source revision/SHA-256. Matching artifacts are reused; absent artifacts are published before `publish-release` un-drafts the Release.
+
+`resume` takes the notes script from the dispatched branch and the source from the tag, so a script defect can be fixed on master.
 
 ## Recover a missed automatic run
 

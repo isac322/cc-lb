@@ -17,4 +17,4 @@ Operators manage cc-lb through a database-backed runtime view. The server can ap
 
 SQLite supports local development, CI, and bounded single-node operation via the standalone `cc-lb` binary. PostgreSQL is the supported storage boundary for multi-replica scheduling and for [split control-plane / data-plane deployments](/docs/getting-started/#split-control-plane-and-data-plane-deployment) (`cc-lb-proxy --role proxy-worker|proxy|worker` paired with `cc-lb-admin`) because workers, stateless proxies, and the admin server must observe the same durable queue, `pg_notify` broadcasts, and generation fences.
 
-Plan upgrades around the database migration contract and the published server artifact. Keep a rollback plan for both the binary and schema version.
+Migrations cannot be reversed. Before an upgrade, stop every replica and back up the database; see [Upgrading](/docs/reference/source/runtime-management/#upgrading).

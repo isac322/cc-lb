@@ -80,6 +80,4 @@ Operationally important labels:
 
 ## Rollback
 
-There is no feature flag for live-tail redesign rollback. Rollback means revert the branch and redeploy the old server and frontend together.
-
-Database migration order is safe for rollback: deploy migration, deploy new server, deploy new frontend. If catastrophic behavior appears after deployment, revert the PR, redeploy the old binary and old frontend, and if needed drop the `NOT NULL` constraint from the migration step that made `event_id` mandatory. The earlier schema additions and backfill are backward compatible.
+To roll back, stop every replica, restore the backup taken before the upgrade, and start the old version.

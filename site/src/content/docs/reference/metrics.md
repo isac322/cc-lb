@@ -18,6 +18,14 @@ For example, the per-upstream 429 rate is `sum by (upstream) (rate(cc_lb_request
 
 `cc_lb_stream_terminations_total{outcome,cause,upstream,model}` counts response body outcomes per routed upstream and requested model. Use it with request correlation logs to distinguish an upstream error from a client cancellation.
 
+## Upstream health
+
+`cc_lb_circuit_breaker_state{upstream}` is `0` when the breaker is closed, `1` when it is half-open, and `2` when it is open. The `upstream` label is the upstream ID; `GET /admin/v1/upstreams` lists the IDs. HTTP and WebSocket requests to an upstream share one breaker.
+
+Every upstream has a series, even without traffic. After you delete an upstream, its series reads `0` until the process restarts, and then it is gone.
+
+`cc_lb_upstream_health_transitions_total{upstream,from,to,reason}` counts health changes by upstream ID. `cc_lb_routing_health_panic_total` counts requests routed while every candidate was degraded.
+
 ## Prompt-cache prediction
 
 `cc_lb_cache_prediction_total{outcome}` is a counter that compares the latest successful route prediction with the final observed provider result at request level. It is emitted only when the client status is 200, cache breakpoints are present, and usage is observed.

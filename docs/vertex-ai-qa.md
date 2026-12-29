@@ -26,7 +26,7 @@ The shipped implementation has two Vertex kinds. `vertex_api_key` supports Expre
 - Model listing is a minimal publisher-catalog name/version projection and is not entitlement-aware; a listed model may still be unavailable to the configured project.
 - Explicit cached-content billing remains provider-controlled; cc-lb does not promise cache discounts or provide billing receipts.
 - Use least-privilege service accounts. Vertex is excluded from subscription quota, warmup, keepalive, embeddings, prediction, Files, and OpenAI-compatible routes.
-- The admin DELETE endpoint soft-deletes rows. Before a downgrade, delete Vertex upstreams through the admin API, then use an approved database maintenance procedure to hard-delete corresponding soft-deleted rows from `upstream_spec_v1` after checking references, and verify no Vertex rows remain before starting the old binary.
+- The admin DELETE endpoint soft-deletes rows. A downgrade means restoring the pre-upgrade backup.
 
 The matrix below records the exact automated and manual checks for this contract.
 

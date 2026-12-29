@@ -36,6 +36,6 @@ The [consistency contract source notes](/docs/reference/source/consistency-contr
 
 ## Readiness
 
-`/healthz` on the proxy listener answers `200` once the process is up. `/readyz` answers `200` only when the server has started, at least one principal is active, and at least one upstream is usable: enabled, applied, and, for OAuth, holding decryptable credentials that do not need a reconnect. Otherwise it answers `503` with `reason` set to `draining`, `startup_not_ready`, `no_ready_principal`, or `no_ready_upstream`.
+`/healthz` on the proxy listener answers `200` once the process is up. The admin listener serves `/admin/health` instead. `/readyz` answers `200` only when the server has started, at least one principal is active, and at least one upstream is usable: enabled, applied, and, for OAuth, holding decryptable credentials that do not need a reconnect. Otherwise it answers `503` with `reason` set to `draining`, `startup_not_ready`, `no_ready_principal`, or `no_ready_upstream`.
 
 One broken OAuth upstream does not take a ready instance out of rotation. Routing skips it, and `/readyz` stays `200` with `reason: "oauth_credentials_not_decryptable"`. API-key preflight results, capability snapshots, and usage-report failures are not part of readiness; check them on the upstream instead.
