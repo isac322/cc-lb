@@ -40,7 +40,6 @@ COUNTER_METRICS = {
     "sse_storage_tail_polls_total",
     "sse_partial_notify_sent_total",
     "sse_partial_notify_dropped_total",
-    "sse_notify_http_fetches_total",
     "cc_lb_dropped_events_total",
 }
 GAUGE_METRICS = {
