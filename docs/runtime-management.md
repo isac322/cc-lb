@@ -1778,8 +1778,9 @@ A replacement must keep every slot in which the plugin is attached; otherwise th
 Migrations run at startup and cannot be reversed. An older version does not start on an upgraded database, and one still running may not work correctly. When a release adds migrations:
 
 1. Stop every replica: proxy, admin and worker.
-2. Back up the database. For SQLite, copy the storage and scheduler files, with any `-wal` files beside them.
-3. Start the new version and wait until it is healthy.
+2. Back up the database. For SQLite, copy the storage and scheduler files, with any `-wal` files beside them. Keep the configuration file, or your Helm values, with the backup.
+3. Remove settings that the new version no longer accepts; the CHANGELOG lists them under **Breaking**. `cc-lb config validate --config <file>` with the new version names them.
+4. Start the new version and wait until it is healthy. On a large database, migrations can take minutes; with Helm, raise `probes.startup.failureThreshold` first.
 
 With Helm:
 
@@ -1794,7 +1795,7 @@ kubectl scale deployment -l app.kubernetes.io/instance=<release> --replicas=<min
 
 Do not switch `updateStrategy.type` to `Recreate` for this: the upgrade can fail on releases installed with Helm 4. If a GitOps controller manages the release, pause it first so that it does not scale the Deployment back up.
 
-To go back, stop every replica, restore the backup, and start the old version.
+To go back, stop every replica, restore the backup, and start the old version with the old configuration file.
 
 ## Multi-Replica Operations
 
@@ -1831,8 +1832,10 @@ To change the Antigravity client secret, send
 then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.
 The replacement takes precedence over the file value and is never stored in the draft. Download requires `config:export` and returns TOML with
 secrets restored. Handle the file as a credential. The editor cannot publish
-changes to admin admission, the admin listener address, or the policy database
-target. Manage those settings in the deployment configuration.
+changes to settings that belong to the deployment: `admin.auth`, `upstream_wif`,
+`listener.admin_addr`, `storage.kind`, `storage.path`, `storage.url`, and
+`storage.pool.listener_url`. Save answers 409 `deployment_owned_config` and names
+the setting in `field`. Change it in the deployment configuration and restart.
 
 ## Configuration Restarts and TLS Reloads
 
@@ -1895,6 +1898,6 @@ This section lists common failures and their diagnosis steps.
 
 ### Vertex AI Gemini
 
-The two supported Vertex kinds are `vertex_api_key` (Express or regional project-bound key) and `vertex_credential` (regional service-account, authorized-user, or impersonated-service-account JSON). Vertex preserves Gemini-shaped ingress. Express and regional API-key targets support generate, stream, and countTokens only: Google rejects API keys for cached-content creation, the publisher model catalog, and Live. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live WebSocket routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; project access still controls whether a listed model works. Explicit cached-content billing remains Vertex-controlled, and cc-lb does not promise cache discounts or expose billing receipts. Use least-privilege service accounts. Bedrock, AWS SigV4, ambient ADC/metadata-server credentials, and external-account files remain unsupported. Vertex is excluded from subscription quota, warmup, and keepalive. Upgrade every replica before creating Vertex rows. The admin DELETE endpoint soft-deletes rows, so before downgrading use an approved database maintenance procedure to hard-delete every soft-deleted Vertex row from `upstream_spec_v1` (after checking references; foreign-key child rows cascade where configured), then verify no Vertex rows remain before starting the old binary. See [`vertex-ai-qa.md`](vertex-ai-qa.md).
+The two supported Vertex kinds are `vertex_api_key` (Express or regional project-bound key) and `vertex_credential` (regional service-account, authorized-user, or impersonated-service-account JSON). Vertex preserves Gemini-shaped ingress. Express and regional API-key targets support generate, stream, and countTokens only: Google rejects API keys for cached-content creation, the publisher model catalog, and Live. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live WebSocket routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; project access still controls whether a listed model works. Explicit cached-content billing remains Vertex-controlled, and cc-lb does not promise cache discounts or expose billing receipts. Use least-privilege service accounts. Bedrock, AWS SigV4, ambient ADC/metadata-server credentials, and external-account files remain unsupported. Vertex is excluded from subscription quota, warmup, and keepalive. Upgrade every replica before creating Vertex rows. To go back to a version without Vertex support, restore the backup from before the upgrade, as described in [Upgrading](#upgrading). An older version does not start on an upgraded database, even after the Vertex rows are deleted. See [`vertex-ai-qa.md`](vertex-ai-qa.md).
 
 Creating or updating a Vertex upstream runs a preflight that sends one free `countTokens` request with the stored key or a freshly minted token. It proves authentication, project access, and API enablement. It sends no billed generation request, so a billing problem can pass preflight and surface on the first generation request. Service-account JSON may carry its private key as PKCS#8 (`BEGIN PRIVATE KEY`, the form Google issues) or PKCS#1 (`BEGIN RSA PRIVATE KEY`).

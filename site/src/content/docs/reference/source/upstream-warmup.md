@@ -30,7 +30,7 @@ Only the `antigravity` profile serves the Claude/GPT-OSS group. For a `gemini_cl
 
 An explicitly absent window is excluded. Accounts that report no five-hour limit, such as verified Claude Ultra and OpenAI Pro accounts, warm up on their weekly window.
 
-`warmup_enabled` defaults to `false` for `muse_oauth` and to `true` for the other three OAuth kinds created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. The flag covers every lane of the upstream. Disabled upstreams and upstreams without OAuth credentials do not send warm-up requests. API-key upstreams do not support warm-up. Use the admin API for the toggle, status, manual fire, and history.
+`warmup_enabled` defaults to `false` for `muse_oauth` and to `true` for the other three OAuth kinds created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. The flag covers every lane of the upstream. Upstreams with `warmup_enabled` off and upstreams without OAuth credentials do not send warm-up requests. Warm-up does not check `enabled`: an upstream that is turned off for routing still sends scheduled and manual warm-ups while `warmup_enabled` is on. The admin web turns both off together; an API client must set `warmup_enabled` to `false` as well. API-key upstreams do not support warm-up. Use the admin API for the toggle, status, manual fire, and history.
 
 ### Provider requests and models
 

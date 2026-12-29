@@ -153,7 +153,7 @@ The three Responses input controls accept `drop`, `reject`, or `passthrough`. Th
 
 ## Warm-up
 
-`warmup_enabled` is accepted for OAuth upstreams of kind `anthropic_oauth`, `openai_oauth`, `gemini_oauth`, and `muse_oauth`. `POST /admin/v1/upstreams` and OAuth sign-in create these upstreams with warm-up enabled by default, except `muse_oauth`, where you must turn it on. API-key upstreams reject the field. Warm-up requires stored OAuth credentials; it does not send requests for disabled or credential-less upstreams.
+`warmup_enabled` is accepted for OAuth upstreams of kind `anthropic_oauth`, `openai_oauth`, `gemini_oauth`, and `muse_oauth`. `POST /admin/v1/upstreams` and OAuth sign-in create these upstreams with warm-up enabled by default, except `muse_oauth`, where you must turn it on. API-key upstreams reject the field. Warm-up requires stored OAuth credentials and `warmup_enabled`. It does not check `enabled`: to stop warm-up on an upstream that you turn off, set `warmup_enabled` to `false` too.
 
 The admin upstream detail exposes the Warm-up toggle, status, manual **Fire now** action, and history for supported OAuth upstreams. `warmup_dialect_plugin` is available for all four of these OAuth kinds; the plugin must export the upstream provider's shape hook.
 

@@ -131,11 +131,11 @@ does not import its applied owner or epoch. New writers never rewrite that
 legacy key; later allocations in an existing v2 namespace ignore legacy changes.
 Housekeeping handles both namespaces with their respective retention rules.
 
-This covers keep-alive ownership only. When a release adds migrations, stop
-every replica first; see [Upgrading](runtime-management.md#upgrading).
-Rolling ownership upgrades are supported from the latest published 2.2.x line
-and current master. A provisional marker temporarily stores its protection
-deadline plus one in raw `first_scheduled_at`, so those versions' ticketed
+Stop every replica before you upgrade from 2.2.x, because 3.0 adds migrations;
+see [Upgrading](runtime-management.md#upgrading). Do not run both versions on
+one database. If a 2.2.x replica is still running by mistake, keep-alive
+ownership stays safe: a provisional marker temporarily stores its protection
+deadline plus one in raw `first_scheduled_at`, so the old replica's ticketed
 replacement fence declines rather than reviving it. New readers use the real
 start in `running_since`; finalization and reactivation restore a real
 first-scheduled anchor. Active renewal-duration limits are unchanged.
@@ -144,11 +144,9 @@ A later old-node cache anchor can resume legacy scheduling after protection
 expires. These comparisons use the existing UTC lease clock; keep pod clocks
 synchronized.
 
-Rolling directly from 2.1.x or older can transiently revive an in-request marker
-during the overlap because those writers use different replacement predicates.
-Drain and stop those old pods before starting new writers, or upgrade to 2.2.x
-first. Normal client requests still succeed, but ignoring this recommendation
-can schedule unnecessary renewals from an older snapshot.
+Versions 2.1.x and older use different replacement predicates. One left running
+can revive an in-request marker and schedule unnecessary renewals from an older
+snapshot.
 
 If failover changes or removes a threadless request's eligible cache identity,
 completion retires the original marker with `session_identity_changed` using
