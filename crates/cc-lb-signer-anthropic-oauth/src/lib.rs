@@ -564,9 +564,10 @@ impl PersistedAnthropicOAuthSigner {
         let lock = single_flight::lock_for(&self.refresh_locks, "upstream", &upstream_key);
         let mut slot = lock.lock().await;
 
-        let (oauth_token_generation, current) = self.load_current_tokens().await?;
+        let (record, current) = self.load_current_tokens().await?;
+        let oauth_token_generation = record.oauth_token_generation;
         if self.storage_has_newer_usable_token(&current) {
-            self.sync_cached_state(oauth_token_generation, &current);
+            self.sync_cached_state(&record, &current);
             let forced = self
                 .forced_generations
                 .get(&self.upstream_id)
@@ -601,9 +602,10 @@ impl PersistedAnthropicOAuthSigner {
                 reason: source.to_string(),
             })?;
 
-        let (refreshed_generation, refreshed) = self.load_current_tokens().await?;
+        let (record, refreshed) = self.load_current_tokens().await?;
         if persisted_token_is_usable(refreshed.expires_at_unix_secs, self.clock.as_ref()) {
-            self.sync_cached_state(refreshed_generation, &refreshed);
+            let refreshed_generation = record.oauth_token_generation;
+            self.sync_cached_state(&record, &refreshed);
             self.forced_generations
                 .insert(self.upstream_id, refreshed_generation);
             Ok((refreshed, Some(refreshed_generation)))
@@ -614,24 +616,49 @@ impl PersistedAnthropicOAuthSigner {
         }
     }
 
-    fn sync_cached_state(&self, oauth_token_generation: u64, tokens: &OAuthTokenBundle) {
+    /// Cache the stored token if another task or replica replaced the cached one.
+    async fn adopt_newer_stored_token(&self) -> Result<(), SignerError> {
+        let Some(cached) = &self.cached_state else {
+            return Ok(());
+        };
+        let cached_generation = cached
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .oauth_token_generation;
+        let stored_generation = self
+            .store
+            .read_oauth_token_generation(self.upstream_id)
+            .await
+            .map_err(storage_error_to_signer)?;
+        if stored_generation.is_some_and(|stored| stored > cached_generation) {
+            let (record, tokens) = self.load_stored_tokens().await?;
+            self.sync_cached_state(&record, &tokens);
+        }
+        Ok(())
+    }
+
+    /// Cache `tokens` and the reconnect mark of the `record` that holds them,
+    /// unless the cache already has this generation or a newer one.
+    fn sync_cached_state(&self, record: &UpstreamRecord, tokens: &OAuthTokenBundle) {
         if let Some(cached) = &self.cached_state {
             let mut guard = cached
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if oauth_token_generation >= guard.oauth_token_generation {
+            if record.oauth_token_generation > guard.oauth_token_generation {
                 guard.access_token =
                     SecretString::new(tokens.access_token.clone().into_boxed_str());
                 guard.expires_at_unix_secs = tokens.expires_at_unix_secs;
                 guard.never_refresh = tokens.never_refresh;
-                guard.oauth_token_generation = oauth_token_generation;
-                guard.requires_reconnect = false;
+                guard.oauth_token_generation = record.oauth_token_generation;
+                guard.requires_reconnect = cc_lb_oauth_protocol::refresh_requires_reconnect(
+                    record.last_apply_error.as_deref(),
+                );
             }
         }
     }
 
-    /// Load the stored credential with the token generation it belongs to.
-    async fn load_current_tokens(&self) -> Result<(u64, OAuthTokenBundle), SignerError> {
+    /// Load the stored credential with the record it belongs to.
+    async fn load_stored_tokens(&self) -> Result<(UpstreamRecord, OAuthTokenBundle), SignerError> {
         let record = self
             .store
             .get_by_id(self.upstream_id)
@@ -642,6 +669,13 @@ impl PersistedAnthropicOAuthSigner {
             })?;
         ensure_oauth_upstream_usable(&record, self.allow_disabled_upstream)?;
         let tokens = decrypt_upstream_tokens(&self.aead, &record)?;
+        Ok((record, tokens))
+    }
+
+    /// Like [`Self::load_stored_tokens`], but refuses a refreshable credential
+    /// that needs a reconnect.
+    async fn load_current_tokens(&self) -> Result<(UpstreamRecord, OAuthTokenBundle), SignerError> {
+        let (record, tokens) = self.load_stored_tokens().await?;
         if !tokens.never_refresh
             && cc_lb_oauth_protocol::refresh_requires_reconnect(record.last_apply_error.as_deref())
         {
@@ -649,7 +683,7 @@ impl PersistedAnthropicOAuthSigner {
                 reason: "oauth upstream requires reauthorization".to_owned(),
             });
         }
-        Ok((record.oauth_token_generation, tokens))
+        Ok((record, tokens))
     }
 
     /// Record the same reconnect-required reason the usage poll writes for a
@@ -730,9 +764,17 @@ impl PersistedAnthropicOAuthSigner {
         let Ok(guard) = lock.try_lock_owned() else {
             return;
         };
-        let upstream_id = self.upstream_id;
+        let signer = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
+            let upstream_id = signer.upstream_id;
+            if let Err(error) = signer.adopt_newer_stored_token().await {
+                tracing::debug!(
+                    upstream_id = %upstream_id,
+                    error = %error,
+                    "could not check for a newer stored oauth token",
+                );
+            }
             if let Err(error) = handle.enqueue_only(upstream_id).await {
                 tracing::warn!(
                     upstream_id = %upstream_id,
@@ -1604,6 +1646,168 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer refreshed-access-token")
         );
+    }
+
+    #[tokio::test]
+    async fn soft_refresh_never_overwrites_the_same_or_a_newer_cached_token() {
+        let clock = test_clock();
+        let store = Arc::new(MemoryUpstreamStore::default());
+        let record = create_upstream(&store, "primary").await;
+        let service = aead();
+        let now = now_secs(clock.as_ref());
+        let stored = store
+            .store_oauth_tokens(
+                record.id,
+                record.revision,
+                encrypted_tokens_with_access_token(&service, record.id, "stored", now + 28_800),
+                false,
+            )
+            .await
+            .unwrap();
+        for (cached_generation, requires_reconnect, expected) in [
+            (stored.oauth_token_generation - 1, false, ("stored", false)),
+            (stored.oauth_token_generation, true, ("cached", true)),
+            (stored.oauth_token_generation + 1, false, ("cached", false)),
+        ] {
+            let cached = cached_state(record.id, cached_generation, now + 200, requires_reconnect);
+            let signer = cached_signer(&store, &service, &clock, &cached);
+            signer.adopt_newer_stored_token().await.unwrap();
+            // A slower path that read the same generation earlier.
+            let (record, tokens) = signer.load_current_tokens().await.unwrap();
+            signer.sync_cached_state(&record, &tokens);
+            let guard = cached.read().unwrap();
+            assert_eq!(
+                (guard.access_token.expose_secret(), guard.requires_reconnect),
+                expected,
+                "cached generation {cached_generation}"
+            );
+        }
+    }
+
+    /// Another replica used the new login first, got a 401 and marked it.
+    #[tokio::test]
+    async fn adopting_a_rejected_login_keeps_its_reconnect_mark() {
+        for never_refresh in [false, true] {
+            let clock = test_clock();
+            let store = Arc::new(MemoryUpstreamStore::default());
+            let record = create_upstream(&store, "primary").await;
+            let service = aead();
+            let now = now_secs(clock.as_ref());
+            let tokens = EncryptedOAuthTokens::encrypt(
+                &service,
+                &OAuthTokenBundle {
+                    oauth_profile: Default::default(),
+                    access_token: "rejected".to_owned(),
+                    refresh_token: "refresh-token".to_owned(),
+                    account_id: None,
+                    project_id: None,
+                    expires_at_unix_secs: now + 28_800,
+                    refresh_token_expires_at_unix_secs: None,
+                    scopes: vec!["messages".to_owned()],
+                    never_refresh,
+                    muse: None,
+                },
+                record.id.as_bytes(),
+            )
+            .unwrap();
+            let stored = store
+                .store_oauth_tokens(record.id, record.revision, tokens, never_refresh)
+                .await
+                .unwrap();
+            store
+                .set_status(
+                    record.id,
+                    UpstreamStatusUpdate {
+                        last_apply_error: Some(Some(REJECTED_STATUS_401_REASON.to_owned())),
+                        expected_oauth_token_generation: Some(stored.oauth_token_generation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let cached = cached_state(
+                record.id,
+                stored.oauth_token_generation - 1,
+                now + 200,
+                false,
+            );
+
+            cached_signer(&store, &service, &clock, &cached)
+                .adopt_newer_stored_token()
+                .await
+                .unwrap();
+
+            {
+                let guard = cached.read().unwrap();
+                assert_eq!(
+                    (
+                        guard.access_token.expose_secret(),
+                        guard.oauth_token_generation,
+                        guard.never_refresh,
+                        guard.requires_reconnect,
+                    ),
+                    (
+                        "rejected",
+                        stored.oauth_token_generation,
+                        never_refresh,
+                        true
+                    ),
+                );
+            }
+            let factory = AnthropicOAuthSignerFactory::for_upstream_name(
+                store.clone(),
+                service,
+                "primary",
+                clock,
+            )
+            .with_cached_state(cached);
+            // The next request is refused before it reaches the provider.
+            build_error(&factory).await;
+        }
+    }
+
+    fn cached_state(
+        upstream_id: Uuid,
+        oauth_token_generation: u64,
+        expires_at_unix_secs: u64,
+        requires_reconnect: bool,
+    ) -> SharedAnthropicOAuthState {
+        Arc::new(RwLock::new(AnthropicOAuthCachedState {
+            upstream_id,
+            access_token: SecretString::from("cached"),
+            expires_at_unix_secs,
+            never_refresh: false,
+            oauth_token_generation,
+            spec_revision: 1,
+            enabled: true,
+            deleted: false,
+            requires_reconnect,
+        }))
+    }
+
+    /// The signer a request gets from `cached`.
+    fn cached_signer(
+        store: &Arc<MemoryUpstreamStore>,
+        aead: &Arc<AeadService>,
+        clock: &ClockHandle,
+        cached: &SharedAnthropicOAuthState,
+    ) -> PersistedAnthropicOAuthSigner {
+        let guard = cached.read().unwrap();
+        PersistedAnthropicOAuthSigner {
+            access_token: guard.access_token.clone(),
+            expires_at_unix_secs: guard.expires_at_unix_secs,
+            never_refresh: guard.never_refresh,
+            store: store.clone(),
+            aead: aead.clone(),
+            clock: clock.clone(),
+            upstream_id: guard.upstream_id,
+            refresh_handle: None,
+            refresh_locks: new_refresh_locks(),
+            forced_generations: new_forced_refresh_generations(),
+            allow_disabled_upstream: false,
+            forced_refresh_generation: None,
+            cached_state: Some(cached.clone()),
+        }
     }
 
     #[tokio::test]

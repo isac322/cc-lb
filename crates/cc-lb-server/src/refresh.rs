@@ -17,7 +17,7 @@ use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
 use cc_lb_scheduler::worker::{
     AdaptiveJob, AdaptiveTaskKeyState, SchedulerBackend, SchedulerPushTask,
 };
-use cc_lb_signer_anthropic_oauth::{LazyRefreshError, LazyRefreshHandle};
+use cc_lb_signer_anthropic_oauth::{LazyRefreshError, LazyRefreshHandle, REFRESH_SOFT_BUFFER_SECS};
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
     AuditActorFields, AuditEntry, AuditStore, MetaStore, OAuthRefreshFence, StorageError,
@@ -2499,10 +2499,16 @@ impl LazyRefreshHandle for LazyRefresher {
             // enqueue.
             return Ok(());
         }
+        let expires_at_unix_secs = bundle.expires_at_unix_secs;
+        let now_unix_secs = unix_secs(self.clock.now());
+        if expires_at_unix_secs.saturating_sub(REFRESH_SOFT_BUFFER_SECS) > now_unix_secs {
+            // The caller signed with a token that has since been replaced. Pulling
+            // the new token's job forward would refresh it again.
+            return Ok(());
+        }
         check_refresh_allowed(&self.stores, &upstream, &bundle, &*self.clock)
             .await
             .map_err(lazy_refresh_error)?;
-        let expires_at_unix_secs = bundle.expires_at_unix_secs;
         let claim = self
             .claim_guard
             .begin_refresh_for_generation(
@@ -2510,7 +2516,7 @@ impl LazyRefreshHandle for LazyRefresher {
                 &holder,
                 expires_at_unix_secs,
                 upstream.oauth_token_generation,
-                unix_secs(self.clock.now()),
+                now_unix_secs,
             )
             .await
             .map_err(lazy_error)?;
@@ -4118,7 +4124,7 @@ mod tests {
         let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
         let upstream_id = fixture.create_oauth_upstream().await;
         let now = cc_lb_clock::unix_secs(fixture.clock.now());
-        let future_expiry = now + 3_600;
+        let future_expiry = now + 200;
 
         // Reconnect updates token to generation 2 at `future_expiry`.
         let record = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream_id)
@@ -4203,6 +4209,127 @@ mod tests {
             u64::try_from(run_at)? <= now,
             "enqueue_only must expedite the canonical generation-2 job rather than colliding on legacy Done key"
         );
+        Ok(())
+    }
+
+    /// A signer that still holds the replaced token asks for a soft refresh. The
+    /// stored token is fresh, so its scheduled refresh must keep its due time.
+    #[tokio::test]
+    async fn soft_refresh_request_leaves_a_fresh_stored_token_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
+        let upstream_id = fixture.create_oauth_upstream().await;
+        let now = cc_lb_clock::unix_secs(fixture.clock.now());
+        let expires_at = now + 28_800;
+        let record = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream_id)
+            .await?
+            .ok_or("missing upstream")?;
+        let tokens = EncryptedOAuthTokens::encrypt(
+            fixture.aead.as_ref(),
+            &OAuthTokenBundle {
+                oauth_profile: Default::default(),
+                access_token: "sk-ant-oat01-fresh".to_owned(),
+                refresh_token: "sk-ant-ort01-fresh".to_owned(),
+                expires_at_unix_secs: expires_at,
+                refresh_token_expires_at_unix_secs: None,
+                account_id: None,
+                project_id: None,
+                scopes: vec!["messages".to_owned()],
+                never_refresh: false,
+                muse: None,
+            },
+            upstream_id.as_bytes(),
+        )?;
+        let generation = fixture
+            .storage
+            .store_oauth_tokens(upstream_id, record.revision, tokens, false)
+            .await?
+            .oauth_token_generation;
+        use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
+        let job = OAuthRefreshJob::for_credential(upstream_id, generation, expires_at);
+        let key = job.generation_idempotency_key(generation, expires_at);
+        let due = OAuthRefreshJob::run_at_for_expires_at(expires_at);
+        fixture
+            .scheduler_backend
+            .push_adaptive_task(cc_lb_scheduler::worker::SchedulerPushTask {
+                args: cc_lb_scheduler::worker::AdaptiveJob::OAuthRefresh(job),
+                idempotency_key: Some(key.clone()),
+                run_at_unix_secs: Some(due),
+                max_attempts: None,
+            })
+            .await?;
+        let guard = Arc::new(super::ApalisLazyRefreshClaimGuard::new(
+            fixture.scheduler_backend.clone(),
+            fixture.storage.clone(),
+        ));
+        let refresher = fixture.lazy_refresher(
+            guard,
+            LazyRefreshContentionConfig::for_tests(
+                Duration::from_millis(15),
+                Duration::from_millis(5),
+            ),
+        );
+
+        refresher.enqueue_only(upstream_id).await?;
+
+        let run_at: i64 = sqlx::query_scalar("SELECT run_at FROM Jobs WHERE idempotency_key = ?1")
+            .bind(&key)
+            .fetch_one(&fixture.scheduler_pool)
+            .await?;
+        assert_eq!(u64::try_from(run_at)?, due);
+        Ok(())
+    }
+
+    /// The access token still works for hours, so a request with an outdated
+    /// cache must not block the login for its expired refresh token yet.
+    #[tokio::test]
+    async fn soft_refresh_request_does_not_mark_a_fresh_login_for_reconnect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
+        let upstream_id = fixture.create_oauth_upstream().await;
+        let now = cc_lb_clock::unix_secs(fixture.clock.now());
+        let record = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream_id)
+            .await?
+            .ok_or("missing upstream")?;
+        let tokens = EncryptedOAuthTokens::encrypt(
+            fixture.aead.as_ref(),
+            &OAuthTokenBundle {
+                oauth_profile: Default::default(),
+                access_token: "sk-ant-oat01-fresh".to_owned(),
+                refresh_token: "sk-ant-ort01-expired".to_owned(),
+                expires_at_unix_secs: now + 28_800,
+                refresh_token_expires_at_unix_secs: Some(now),
+                account_id: None,
+                project_id: None,
+                scopes: vec!["messages".to_owned()],
+                never_refresh: false,
+                muse: None,
+            },
+            upstream_id.as_bytes(),
+        )?;
+        fixture
+            .storage
+            .store_oauth_tokens(upstream_id, record.revision, tokens, false)
+            .await?;
+        let guard = Arc::new(super::ApalisLazyRefreshClaimGuard::new(
+            fixture.scheduler_backend.clone(),
+            fixture.storage.clone(),
+        ));
+        let refresher = fixture.lazy_refresher(
+            guard,
+            LazyRefreshContentionConfig::for_tests(
+                Duration::from_millis(15),
+                Duration::from_millis(5),
+            ),
+        );
+
+        let outcome = refresher.enqueue_only(upstream_id).await;
+
+        let record = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream_id)
+            .await?
+            .ok_or("missing upstream")?;
+        assert_eq!(record.last_apply_error, None);
+        outcome?;
         Ok(())
     }
 
