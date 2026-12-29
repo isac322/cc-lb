@@ -3,8 +3,8 @@ use cc_lb_aead::AeadService;
 use cc_lb_clock::{unix_millis, unix_secs};
 use cc_lb_control::anthropic_api_key::credential::{ApiKeyResolutionError, resolve_api_key};
 use cc_lb_control::api_keys::principal_view::{
-    DialectCache, PrincipalRoutingArtifacts, PrincipalView, ProviderFilterChains,
-    RouterPipelineCache,
+    DialectCache, FailedShapeProviders, PrincipalRoutingArtifacts, PrincipalView,
+    ProviderFilterChains, RouterPipelineCache,
 };
 use cc_lb_control::model_support::{self, ModelSupport};
 use cc_lb_control::{
@@ -1218,7 +1218,7 @@ async fn build_principal_chains_with_scope(
                     io::Error::new(io::ErrorKind::NotFound, "plugin registry entry not found")
                 })?;
                 if registry_entry_unsupported_slot(registry_entry, PluginSlotKind::Shape) {
-                    tracing::warn!(
+                    tracing::error!(
                         target: "cc_lb_server::drift",
                         principal = %principal.name,
                         plugin = registry_entry.name.as_str(),
@@ -1226,9 +1226,16 @@ async fn build_principal_chains_with_scope(
                         wasm_registry_id = %registry_entry.id,
                         requested_slot = PluginSlotKind::Shape.as_str(),
                         supported_slots = ?registry_entry.supported_slots,
-                        "skipping shape chain entry: registry entry does not support requested slot",
+                        affected_providers = ?FailedShapeProviders::All,
+                        "shape chain entry has no shape hook; requests for every provider will fail closed",
                     );
-                    DialectCache::Inherit
+                    DialectCache::InstantiationFailed {
+                        reason: format!(
+                            "shape plugin `{}` has no shape hook; upload a build that has one, or detach it",
+                            registry_entry.name
+                        ),
+                        providers: FailedShapeProviders::All,
+                    }
                 } else {
                     let (wasm_path, wasm_bytes) =
                         read_verified_wasm(stores, data_dir, registry_entry.sha256).await?;
@@ -1392,13 +1399,15 @@ fn domain_provider(family: cc_lb_plugin_wire::schema::ProviderFamily) -> Provide
 
 fn shape_providers_from_hook_metadata<'a>(
     hooks: impl IntoIterator<Item = (&'a String, &'a cc_lb_plugin_wire::metadata::HookMetadata)>,
-) -> Vec<Provider> {
+) -> FailedShapeProviders {
     use cc_lb_plugin_wire::schema::{HookKind, ProviderFamily};
 
     let mut providers = Vec::with_capacity(3);
     for (hook_name, meta) in hooks {
+        // 2.x stored unqualified names, and a newer version may store names this
+        // host does not know. Either way the shaped providers are unknown.
         let Some((hook, family)) = HookKind::parse_entrypoint(hook_name) else {
-            continue;
+            return FailedShapeProviders::All;
         };
         let is_active_shape_hook = match hook {
             HookKind::Shape => true,
@@ -1415,13 +1424,13 @@ fn shape_providers_from_hook_metadata<'a>(
             }
         }
     }
-    providers
+    FailedShapeProviders::Only(providers)
 }
 
 fn declared_shape_providers(
     registry_entry: &WasmRegistryEntry,
     wasm_bytes: &[u8],
-) -> Vec<Provider> {
+) -> FailedShapeProviders {
     if !registry_entry.hook_metadata.is_empty() {
         return shape_providers_from_hook_metadata(&registry_entry.hook_metadata);
     }
@@ -1430,13 +1439,7 @@ fn declared_shape_providers(
     {
         return shape_providers_from_hook_metadata(&inspection.metadata.hooks);
     }
-    vec![
-        Provider::Anthropic,
-        Provider::Openai,
-        Provider::Gemini,
-        Provider::Xai,
-        Provider::Muse,
-    ]
+    FailedShapeProviders::All
 }
 
 fn take_chain_entries(
@@ -10458,8 +10461,9 @@ mod tests {
             metadata: None,
             supported_slots: vec![PluginSlotKind::Shape],
         };
-        assert!(
-            declared_shape_providers(&entry, b"not-even-inspected").is_empty(),
+        assert_eq!(
+            declared_shape_providers(&entry, b"not-even-inspected"),
+            FailedShapeProviders::Only(Vec::new()),
             "known no-op-only shape plugin must not fail-close native providers"
         );
 
@@ -10491,21 +10495,132 @@ mod tests {
             );
             wasm
         };
-        assert!(
-            declared_shape_providers(&empty_meta, &wasm_noop).is_empty(),
+        assert_eq!(
+            declared_shape_providers(&empty_meta, &wasm_noop),
+            FailedShapeProviders::Only(Vec::new()),
             "wasm inspection showing only noop hooks must not fail-close native providers"
         );
         assert_eq!(
             declared_shape_providers(&empty_meta, b"corrupt-wasm"),
-            vec![
-                Provider::Anthropic,
-                Provider::Openai,
-                Provider::Gemini,
-                Provider::Xai,
-                Provider::Muse
-            ],
+            FailedShapeProviders::All,
             "unknown metadata plus uninspectable bytes must still fail closed across all providers"
         );
+    }
+
+    /// A 2.2.1 registry row: unqualified hook keys and a `cc_lb.plugin.v1` module.
+    async fn stored_shape_view(
+        hooks: &[&str],
+        slots: Vec<PluginSlotKind>,
+    ) -> (tempfile::TempDir, Arc<DynamicView>, String) {
+        use cc_lb_plugin_wire::metadata::{HookMetadata, HookMode};
+        use cc_lb_storage_api::{PluginChainEntryInput, WasmBlob, WasmRegistryEntryInput};
+        let mut wasm = wat::parse_str(r#"(module (memory (export "memory") 1))"#).expect("module");
+        provider_test_section(&mut wasm, "cc_lb.plugin.v1", br#"{"name":"legacy"}"#);
+        let sha256: [u8; 32] = Sha256::digest(&wasm).into();
+        let (dir, storage) = storage_fixture(91).await;
+        let stores = stores(
+            storage.clone(),
+            Arc::new(FakePromptCacheObservationStore::new()),
+        );
+        let principal = create_machine_principal(&storage, "legacy-shape").await;
+        let (registry, _) = storage
+            .persist_wasm_upload(
+                WasmBlob {
+                    sha256,
+                    size_bytes: wasm.len() as u64,
+                    bytes: wasm,
+                },
+                WasmRegistryEntryInput {
+                    name: "legacy".to_owned(),
+                    version: Some("1.0.0".to_owned()),
+                    original_filename: "legacy.wasm".to_owned(),
+                    label: None,
+                    uploaded_at_unix_secs: 1,
+                    uploaded_by_admin_id: Uuid::nil(),
+                    description: "legacy".to_owned(),
+                    usage: "legacy".to_owned(),
+                    hook_metadata: hooks
+                        .iter()
+                        .map(|hook| {
+                            let meta = HookMetadata {
+                                wire_version: 1,
+                                description: "shape".to_owned(),
+                                usage: "test".to_owned(),
+                                mode: HookMode::Active,
+                            };
+                            ((*hook).to_owned(), meta)
+                        })
+                        .collect(),
+                    supported_slots: slots,
+                },
+            )
+            .await
+            .expect("legacy registry row");
+        storage
+            .insert_chain_entry(PluginChainEntryInput {
+                principal_id: principal.id,
+                slot: PluginSlotKind::Shape,
+                order: 1000,
+                wasm_registry_id: registry.id,
+                config: serde_json::json!({}),
+            })
+            .await
+            .expect("legacy chain entry");
+        let runtime = Arc::new(
+            WasmtimeRuntime::new(cc_lb_runtime_wasmtime::HotEngineConfig::default())
+                .expect("runtime"),
+        );
+        let view = build_view(&stores, &runtime, dir.path()).await;
+        (dir, view, principal.name)
+    }
+
+    const EVERY_PROVIDER: [Provider; 5] = [
+        Provider::Anthropic,
+        Provider::Openai,
+        Provider::Gemini,
+        Provider::Xai,
+        Provider::Muse,
+    ];
+
+    async fn blocked_providers(hooks: &[&str], slots: Vec<PluginSlotKind>) -> Vec<Provider> {
+        let (_dir, view, name) = stored_shape_view(hooks, slots).await;
+        let cached = view.principal_view.get(&name).expect("principal cached");
+        EVERY_PROVIDER
+            .into_iter()
+            .filter(|provider| cached.dialect_instantiation_error(*provider).is_some())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn shape_plugin_with_2x_hook_names_blocks_every_provider() {
+        let hooks = ["shape", "transform_response", "transform_sse_event"];
+        let blocked = blocked_providers(&hooks, vec![PluginSlotKind::Shape]).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
+    }
+
+    #[tokio::test]
+    async fn shape_plugin_with_one_unknown_hook_blocks_every_provider() {
+        let hooks = ["shape_anthropic", "shape_newprovider"];
+        let blocked = blocked_providers(&hooks, vec![PluginSlotKind::Shape]).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
+    }
+
+    #[tokio::test]
+    async fn unloadable_shape_plugin_blocks_only_declared_providers() {
+        let blocked = blocked_providers(&["shape_anthropic"], vec![PluginSlotKind::Shape]).await;
+        assert_eq!(blocked, [Provider::Anthropic]);
+    }
+
+    #[tokio::test]
+    async fn shape_entry_whose_plugin_lost_the_slot_blocks_every_provider() {
+        let blocked = blocked_providers(&["filter_anthropic"], vec![PluginSlotKind::Router]).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
+    }
+
+    #[tokio::test]
+    async fn shape_entry_without_recorded_slots_blocks_every_provider() {
+        let blocked = blocked_providers(&["shape"], Vec::new()).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
     }
 
     #[tokio::test]

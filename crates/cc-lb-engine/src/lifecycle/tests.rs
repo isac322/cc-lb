@@ -10289,7 +10289,7 @@ async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_rea
 
 #[tokio::test]
 async fn failed_shape_instantiation_fails_closed_for_http_and_websocket() {
-    use cc_lb_control::api_keys::principal_view::DialectCache;
+    use cc_lb_control::api_keys::principal_view::{DialectCache, FailedShapeProviders};
 
     let up_id = Uuid::from_u128(0xABCD_0001);
     let openai_id = Uuid::from_u128(0xABCD_0002);
@@ -10302,7 +10302,7 @@ async fn failed_shape_instantiation_fails_closed_for_http_and_websocket() {
             None,
             DialectCache::InstantiationFailed {
                 reason: "shape plugin instantiation failed: admission timeout".to_owned(),
-                providers: vec![Provider::Anthropic],
+                providers: FailedShapeProviders::Only(vec![Provider::Anthropic]),
             },
         ),
     );

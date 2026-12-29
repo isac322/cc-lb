@@ -82,12 +82,31 @@ pub enum DialectCache {
     Explicit(ShapePluginCache),
     /// Complete dialects, including native request shaping for response-only plugins.
     PerUpstream(HashMap<Uuid, Arc<dyn UpstreamDialect>>),
-    /// Shape plugin chain entry failed admission or instantiation; requests for
-    /// `providers` fail closed while unaffected providers continue native shaping.
+    /// The attached shape plugin cannot run; requests for `providers` fail
+    /// closed while other providers continue native shaping.
     InstantiationFailed {
         reason: String,
-        providers: Vec<Provider>,
+        providers: FailedShapeProviders,
     },
+}
+
+/// Providers whose requests an unusable shape plugin would have shaped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailedShapeProviders {
+    /// The plugin's own declaration is missing or unreadable.
+    All,
+    /// Every declared hook was readable. May be empty: a plugin with only
+    /// no-op hooks shapes nothing.
+    Only(Vec<Provider>),
+}
+
+impl FailedShapeProviders {
+    fn contains(&self, provider: Provider) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(providers) => providers.contains(&provider),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -370,7 +389,7 @@ impl PrincipalSpecCached {
     pub fn dialect_instantiation_error(&self, provider: Provider) -> Option<&str> {
         match &self.dialect {
             DialectCache::InstantiationFailed { reason, providers }
-                if providers.contains(&provider) =>
+                if providers.contains(provider) =>
             {
                 Some(reason.as_str())
             }
