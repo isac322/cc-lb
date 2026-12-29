@@ -1120,6 +1120,8 @@ async fn provider_native_preflight_inner(
     }
     let models = match provider_model_candidates(kind, &body) {
         ProviderModelDiscovery::Candidates(models) => models,
+        // The endpoint accepted the credentials, so a list without a model to
+        // probe leaves inference unverified; it does not mean unreachable.
         ProviderModelDiscovery::NoUsableModel => {
             return provider_outcome_with_hint(
                 hint,
@@ -1127,25 +1129,6 @@ async fn provider_native_preflight_inner(
                 kind,
                 project_id,
                 ProviderProbeResult::Unverified,
-            );
-        }
-        ProviderModelDiscovery::EmptyCatalog => {
-            let empty_probe_result = if matches!(
-                kind,
-                UpstreamKind::XaiApiKey | UpstreamKind::OpenaiApiKey | UpstreamKind::MuseApiKey
-            ) {
-                // Discovery returned 200 OK (proving credentials succeeded) with no compatible
-                // text-generation models; keep verification unverified rather than claiming unreachable.
-                ProviderProbeResult::Unverified
-            } else {
-                ProviderProbeResult::Unreachable { timed_out: false }
-            };
-            return provider_outcome_with_hint(
-                hint,
-                now_unix_secs,
-                kind,
-                project_id,
-                empty_probe_result,
             );
         }
         ProviderModelDiscovery::InvalidPayload => {
@@ -1564,9 +1547,8 @@ const MAX_PROVIDER_MODEL_CANDIDATES: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderModelDiscovery {
     Candidates(Vec<String>),
-    /// The catalog lists models, but none that a Gemini probe can name.
+    /// The catalog is valid, but lists no model that the probe can use.
     NoUsableModel,
-    EmptyCatalog,
     InvalidPayload,
 }
 
@@ -1621,7 +1603,7 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
         return if !candidates.is_empty() {
             ProviderModelDiscovery::Candidates(candidates)
         } else if models.is_empty() || saw_model_entry {
-            ProviderModelDiscovery::EmptyCatalog
+            ProviderModelDiscovery::NoUsableModel
         } else {
             ProviderModelDiscovery::InvalidPayload
         };
@@ -1646,10 +1628,8 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
     candidates.truncate(MAX_PROVIDER_MODEL_CANDIDATES);
     if !candidates.is_empty() {
         ProviderModelDiscovery::Candidates(candidates)
-    } else if saw_model_entry {
+    } else if models.is_empty() || saw_model_entry {
         ProviderModelDiscovery::NoUsableModel
-    } else if models.is_empty() {
-        ProviderModelDiscovery::EmptyCatalog
     } else {
         ProviderModelDiscovery::InvalidPayload
     }
@@ -2091,6 +2071,10 @@ fn provider_outcome_with_hint(
                 }
                 UpstreamKind::OpenaiApiKey => {
                     "authenticated via /v1/models; no compatible chat model verified inference"
+                        .to_owned()
+                }
+                UpstreamKind::GeminiApiKey => {
+                    "authenticated via /v1beta/models; no model available to verify inference"
                         .to_owned()
                 }
                 UpstreamKind::MuseApiKey => {
@@ -3039,7 +3023,7 @@ mod tests {
         ]}"#;
         assert_eq!(
             provider_model_candidates(UpstreamKind::OpenaiApiKey, incompatible_only),
-            ProviderModelDiscovery::EmptyCatalog
+            ProviderModelDiscovery::NoUsableModel
         );
     }
 
@@ -3194,13 +3178,13 @@ mod tests {
             br#"{"data":[{"id":"grok-imagine-image"},{"id":"grok-imagine-video"}]}"#;
         assert_eq!(
             provider_model_candidates(UpstreamKind::XaiApiKey, media_only_models),
-            ProviderModelDiscovery::EmptyCatalog,
-            "image/video-only xAI model catalog must return EmptyCatalog without /v1/responses probes"
+            ProviderModelDiscovery::NoUsableModel,
+            "image/video-only xAI model catalog must return NoUsableModel without /v1/responses probes"
         );
         let empty_models = br#"{"data":[]}"#;
         assert_eq!(
             provider_model_candidates(UpstreamKind::XaiApiKey, empty_models),
-            ProviderModelDiscovery::EmptyCatalog,
+            ProviderModelDiscovery::NoUsableModel,
         );
         for invalid in [
             b"<html><body>200 OK fallback</body></html>".as_slice(),
@@ -3212,7 +3196,7 @@ mod tests {
             assert_eq!(
                 provider_model_candidates(UpstreamKind::XaiApiKey, invalid),
                 ProviderModelDiscovery::InvalidPayload,
-                "invalid discovery payload must be rejected rather than treated as EmptyCatalog: {}",
+                "invalid discovery payload must be rejected rather than treated as NoUsableModel: {}",
                 String::from_utf8_lossy(invalid)
             );
         }
@@ -3224,6 +3208,61 @@ mod tests {
             StatusCode::BAD_REQUEST,
             br#"{"code":"invalid-argument","error":"Model not found"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn empty_model_list_leaves_the_key_unverified() {
+        for (kind, catalog) in [
+            (UpstreamKind::OpenaiApiKey, r#"{"data":[]}"#),
+            (UpstreamKind::GeminiApiKey, r#"{"models":[]}"#),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url =
+                Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let app = axum::Router::new().fallback(move || async move { catalog });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let state = crate::routes::tests::test_state_without_storage();
+            let probe = async || {
+                provider_native_preflight_inner(
+                    &state, None, "test-key", false, None, &base_url, kind, None, 42,
+                )
+                .await
+            };
+
+            let outcome = probe().await;
+            assert_eq!(outcome.wire.verdict, PreflightVerdict::Ok, "{kind:?}");
+            assert_eq!(
+                outcome.wire.capabilities.inference,
+                WireInference::Unverified,
+                "{kind:?}"
+            );
+            assert!(outcome.wire.remediation.is_empty(), "{kind:?}");
+            assert!(!outcome.access.verified, "{kind:?}");
+            assert!(
+                outcome
+                    .access
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("authenticated via")),
+                "{kind:?}: {:?}",
+                outcome.access.last_error
+            );
+
+            // Nothing listens on the port once the server is gone.
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            let outcome = probe().await;
+            assert_eq!(
+                outcome.wire.verdict,
+                PreflightVerdict::Unreachable,
+                "{kind:?}"
+            );
+            assert_eq!(
+                outcome.access.remediation,
+                [RemediationCode::ProbeUnreachable],
+                "{kind:?}"
+            );
+        }
     }
 
     #[tokio::test]
