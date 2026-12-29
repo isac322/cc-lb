@@ -2255,3 +2255,78 @@ describe('add principal', () => {
     expect(screen.getByDisplayValue('bot')).toBeDefined();
   });
 });
+
+describe('setup address in the key dialog', () => {
+  const offer = (public_proxy_url?: string) =>
+    server.on('GET /admin/v1/connect', () =>
+      json({
+        public_proxy_url,
+        proxy_keys_disabled: false,
+        has_principals: true,
+        federation_enabled: true,
+        default_issuer_id: null,
+        issuers: [],
+        rules: [],
+      }),
+    );
+  const issued = async (permissions?: string[]) => {
+    const { user } = await openPage(
+      '/principals?selectedId=p-ada&view=keys',
+      permissions ? { permissions } : {},
+    );
+    await user.click(await screen.findByRole('button', { name: 'Issue key' }));
+    const form = await screen.findByRole('dialog', {
+      name: 'Issue a key for ada',
+    });
+    await user.click(within(form).getByRole('button', { name: 'Issue key' }));
+    const dialog = await screen.findByRole('dialog', {
+      name: 'New key for ada',
+    });
+    return { user, dialog };
+  };
+  test('unset: asks in the step that needs it', async () => {
+    offer();
+    const { user, dialog } = await issued();
+    const field = await within(dialog).findByLabelText('Proxy origin');
+    expect(within(dialog).getByText('sk-cclb-shown-once')).toBeDefined();
+    expect(field.closest('li')?.textContent).toContain(
+      '2. Paste this into Claude Code',
+    );
+    expect(dialog.textContent).not.toContain('/anthropic');
+    await user.type(field, 'http://127.0.0.1:8080');
+    expect(dialog.textContent).toContain('http://127.0.0.1:8080/anthropic');
+    await user.click(within(dialog).getByRole('radio', { name: 'Hand over' }));
+    expect(dialog.textContent).toContain('http://127.0.0.1:8080/anthropic');
+  });
+  test('set: a role that cannot read the status gets the configured address', async () => {
+    offer('https://llm.example.com');
+    const { dialog } = await issued([
+      'principals:read',
+      'principal_keys:read',
+      'principal_keys:issue',
+    ]);
+    await waitFor(() =>
+      expect(dialog.textContent).toContain('https://llm.example.com/anthropic'),
+    );
+    expect(within(dialog).queryByLabelText('Proxy origin')).toBeNull();
+  });
+  test('failed read: says so, keeps the key, and recovers on Retry', async () => {
+    // A refused read is not repeated, so the failure shows at once.
+    server.on('GET /admin/v1/connect', () => failure(403, 'forbidden'));
+    const { user, dialog } = await issued();
+    expect(
+      await within(dialog).findByText('Could not load the proxy address.'),
+    ).toBeDefined();
+    expect(within(dialog).getByText('sk-cclb-shown-once')).toBeDefined();
+    const field = within(dialog).getByLabelText('Proxy origin');
+    const { reply, release } = held();
+    server.on('GET /admin/v1/connect', () => reply);
+    await user.click(within(dialog).getByRole('button', { name: 'Retry' }));
+    // What is being typed stays while the read runs again.
+    expect(within(dialog).getByLabelText('Proxy origin')).toBe(field);
+    release(json({ public_proxy_url: 'https://llm.example.com' }));
+    await waitFor(() =>
+      expect(dialog.textContent).toContain('https://llm.example.com/anthropic'),
+    );
+  });
+});

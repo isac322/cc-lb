@@ -10,13 +10,13 @@ describe('resolveDefaultProxyOrigin', () => {
     expect(normalizeOrigin(null)).toBe('');
   });
 
-  it('defaults to window.location.origin when serverDefault is unset or blank', () => {
-    expect(resolveDefaultProxyOrigin()).toBe(window.location.origin);
-    expect(resolveDefaultProxyOrigin(null)).toBe(window.location.origin);
-    expect(resolveDefaultProxyOrigin('   ')).toBe(window.location.origin);
+  it('is empty while the server names no address', () => {
+    expect(resolveDefaultProxyOrigin()).toBe('');
+    expect(resolveDefaultProxyOrigin(null)).toBe('');
+    expect(resolveDefaultProxyOrigin('   ')).toBe('');
   });
 
-  it('prefers normalized serverDefault over window.location.origin', () => {
+  it('normalizes the address the server names', () => {
     expect(resolveDefaultProxyOrigin('  https://proxy.example.com///  ')).toBe(
       'https://proxy.example.com',
     );

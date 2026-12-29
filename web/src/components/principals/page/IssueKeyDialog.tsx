@@ -2,7 +2,7 @@ import { Input } from '@ui-sdk/react/input';
 import { ArrowUpRight } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { resolveDefaultProxyOrigin } from '../../../lib/proxyOrigin';
-import { useIssueKey, useStatus } from '../../../lib/queries';
+import { useConnectOffer, useIssueKey } from '../../../lib/queries';
 import {
   CONNECT_CLIENTS,
   connectClient,
@@ -13,9 +13,11 @@ import {
   type ConnectClientId,
   type ConnectGeneratorInput,
 } from '../../connect/connectGenerators';
+import { originError } from '../../connect/useConnectSetup';
 import { CodeBlock, CopyField } from '../../kit/CopyField';
 import { DirtyGuardDialog, useDirtyGuard } from '../../kit/DirtyGuard';
 import { useOverlayHistory } from '../../kit/useOverlayHistory';
+import { LoadFailureLine } from '../../ui/LoadFailure';
 import {
   Button,
   cx,
@@ -25,6 +27,7 @@ import {
   Notice,
   SECTION_LINK_CLASS,
   SegmentedControl,
+  Skeleton,
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
 import { saveErrorText } from './accessMutations';
@@ -59,16 +62,53 @@ function setupInput(
 
 /** What to do with the new key: finish here, or give it to someone else. */
 function KeyHandoff({ plaintext, name }: { plaintext: string; name: string }) {
-  const status = useStatus();
+  const offer = useConnectOffer();
+  const published = resolveDefaultProxyOrigin(offer.data?.public_proxy_url);
+  const [typed, setTyped] = useState('');
+  const origin = published || typed;
+  const addressError = originError(origin, 'static');
   const [target, setTarget] = useState<Target>('this');
   const [client, setClient] = useState<ConnectClientId>('claude');
   const toolLabelId = useId();
   const tool = connectClient(client).label;
-  const input = setupInput(
-    client,
-    resolveDefaultProxyOrigin(status.data?.public_proxy_url),
-  );
-  const prompt = buildConnectAgentPrompt(input);
+  const setupText = (label: string) =>
+    !offer.isFetched ? (
+      <Skeleton className="h-32 w-full" />
+    ) : (
+      <>
+        {published ? null : (
+          <>
+            {offer.data ? null : (
+              <LoadFailureLine
+                what="the proxy address"
+                retrying={offer.isFetching}
+                onRetry={() => void offer.refetch()}
+              />
+            )}
+            <Field
+              label="Proxy origin"
+              error={(typed && addressError) || undefined}
+            >
+              <Input
+                type="url"
+                className={cx(INPUT_CLASS, 'font-mono text-data')}
+                placeholder="https://proxy.example.com"
+                value={typed}
+                onChange={(event) => setTyped(event.target.value)}
+              />
+            </Field>
+          </>
+        )}
+        {addressError ? null : (
+          <CodeBlock
+            label={label}
+            code={buildConnectAgentPrompt(setupInput(client, origin))}
+            maxLines={6}
+            wrap
+          />
+        )}
+      </>
+    );
   return (
     <div className="flex flex-col gap-6">
       <div data-agent-secret>
@@ -121,12 +161,7 @@ function KeyHandoff({ plaintext, name }: { plaintext: string; name: string }) {
                 ? '2. Give this to a coding agent in your project'
                 : `2. Paste this into ${tool}`}
             </p>
-            <CodeBlock
-              label={`Setup for ${tool}`}
-              code={prompt}
-              maxLines={6}
-              wrap
-            />
+            {setupText(`Setup for ${tool}`)}
           </li>
         </ol>
       ) : (
@@ -139,12 +174,7 @@ function KeyHandoff({ plaintext, name }: { plaintext: string; name: string }) {
             <p className="text-body text-text">
               2. Send this setup text. It contains no secret.
             </p>
-            <CodeBlock
-              label={`Setup text for ${tool}`}
-              code={prompt}
-              maxLines={6}
-              wrap
-            />
+            {setupText(`Setup text for ${tool}`)}
           </li>
         </ol>
       )}
