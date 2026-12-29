@@ -449,8 +449,8 @@ impl PluginRegistryStore for PostgresStorage {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_sqlx_error)?
-                .ok_or_else(|| StorageError::PluginRegistryConflict {
-                    message: "unknown plugin registry entry".to_owned(),
+                .ok_or_else(|| StorageError::PluginRegistryNotFound {
+                    id: input.wasm_registry_id,
                 })?;
         let blob_present: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT sha256 FROM wasm_blobs_v2 WHERE sha256 = $1")

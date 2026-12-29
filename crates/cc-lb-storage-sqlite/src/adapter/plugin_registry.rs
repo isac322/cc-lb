@@ -469,8 +469,8 @@ impl PluginRegistryStore for SqliteStorage {
             .await?
             .is_none()
         {
-            return Err(StorageError::PluginRegistryConflict {
-                message: "unknown plugin registry entry".to_owned(),
+            return Err(StorageError::PluginRegistryNotFound {
+                id: input.wasm_registry_id,
             });
         }
         let principal_exists: Option<i64> =

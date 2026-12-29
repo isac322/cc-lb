@@ -120,6 +120,7 @@ enum Position {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InsertDefaultChainBody {
     slot: PluginSlotKind,
     wasm_registry_id: Uuid,
@@ -137,6 +138,7 @@ where
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplaceDefaultShapeBody {
     expected_entry_id: Option<Uuid>,
     expected_revision: Option<u64>,

@@ -590,6 +590,63 @@ async fn chain_insert_unknown_principal_returns_400() {
     assert_eq!(body["id"], unknown_principal.to_string());
 }
 
+#[tokio::test]
+async fn chain_insert_unknown_plugin_returns_404() {
+    let (_dir, storage) = temp_storage().await;
+    let principal_id = seed_principal(&storage, "principal-unknown-plugin").await;
+    let app = app(test_state(Config::default(), Some(storage)));
+
+    for slot in ["router", "shape"] {
+        let (status, _, body, _) = authed_json(
+            app.clone(),
+            "POST",
+            &format!("/admin/v1/principals/{principal_id}/plugin-chain"),
+            Some(json!({ "slot": slot, "wasm_registry_id": Uuid::new_v4() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{slot}: {body}");
+        assert_eq!(body, json!({ "error": "unknown_registry_entry" }), "{slot}");
+    }
+}
+
+#[tokio::test]
+async fn default_chain_bodies_reject_unknown_fields() {
+    let (_dir, storage) = temp_storage().await;
+    let plugin = seed_registry(&storage, 60, "strict-default-chain").await;
+    let mut before = Vec::new();
+    for slot in [PluginSlotKind::Router, PluginSlotKind::Shape] {
+        before.push(storage.list_default_principal_chain(slot).await.unwrap());
+    }
+    let app = app(test_state(Config::default(), Some(storage.clone())));
+
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/admin/v1/plugins/default-chains",
+            json!({ "slot": "router", "wasm_registry_id": plugin.id, "configs": { "a": 1 } }),
+        ),
+        (
+            "PUT",
+            "/admin/v1/plugins/default-chains/shape",
+            json!({ "wasm_registry_id": plugin.id, "configs": { "a": 1 } }),
+        ),
+    ] {
+        let (status, _, value) = request_json(app.clone(), method, uri, Some(body), None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method}: {value}"
+        );
+        assert_eq!(value["error"], "validation_failed", "{method}: {value}");
+    }
+
+    let mut after = Vec::new();
+    for slot in [PluginSlotKind::Router, PluginSlotKind::Shape] {
+        after.push(storage.list_default_principal_chain(slot).await.unwrap());
+    }
+    assert_eq!(after, before);
+}
+
 async fn chain_insert_rejects_plugin_not_advertising_target_slot() {
     let (_dir, storage) = temp_storage().await;
     let principal_id = seed_principal(&storage, "principal-unsupported-slot").await;

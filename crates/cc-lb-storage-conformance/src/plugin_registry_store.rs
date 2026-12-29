@@ -73,6 +73,7 @@ where
     persist_wasm_upload_heals_missing_blob_on_storage(storage).await?;
     decrement_blob_refcount_or_delete_skips_registry_backed_on_storage(storage).await?;
     insert_chain_entry_rejects_unknown_principal_on_storage(storage).await?;
+    insert_chain_entry_rejects_unknown_plugin_on_storage(storage).await?;
     insert_chain_entry_rejects_soft_deleted_principal_on_storage(storage).await?;
     reorder_chain_rejects_final_chain_gap_on_storage(storage).await?;
     upload_returns_existed_flag_on_storage(storage).await?;
@@ -1451,6 +1452,35 @@ async fn insert_chain_entry_rejects_unknown_principal_on_storage<S: PluginRegist
         matches!(err, StorageError::InvalidInput { .. }) || message.contains("principal"),
         "unknown principal is reported as invalid input or conflict"
     );
+    Ok(())
+}
+
+plugin_registry_scenario!(
+    insert_chain_entry_rejects_unknown_plugin,
+    insert_chain_entry_rejects_unknown_plugin_on_storage
+);
+
+async fn insert_chain_entry_rejects_unknown_plugin_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let principal = PrincipalStore::create(storage, principal_create(163), BASE_TS + 163).await?;
+    for slot in [PluginSlotKind::Router, PluginSlotKind::Shape] {
+        let unknown = Uuid::new_v4();
+        let refused = storage
+            .insert_chain_entry(chain_with_slot(
+                principal.id,
+                slot,
+                unknown,
+                sparse_order::STEP * 5,
+            ))
+            .await;
+        ensure!(
+            matches!(&refused, Err(StorageError::PluginRegistryNotFound { id }) if *id == unknown),
+            "an unknown plugin must be reported as not found, got {refused:?}"
+        );
+    }
     Ok(())
 }
 

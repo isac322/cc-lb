@@ -588,6 +588,14 @@ fn plugin_registry_router_multi_entry_ordered_postgres() {
 }
 
 #[test]
+fn plugin_registry_insert_chain_entry_rejects_unknown_plugin_postgres() {
+    run_postgres_scenario(
+        "insert_chain_entry_rejects_unknown_plugin",
+        plugin_registry_store::insert_chain_entry_rejects_unknown_plugin,
+    );
+}
+
+#[test]
 fn plugin_registry_insert_chain_entry_rejects_duplicate_for_shape_slot_postgres() {
     run_postgres_scenario(
         "insert_chain_entry_rejects_duplicate_for_shape_slot",

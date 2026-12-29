@@ -746,6 +746,10 @@ plugin_registry_sqlite_test!(
     insert_chain_entry_rejects_unknown_principal
 );
 plugin_registry_sqlite_test!(
+    plugin_registry_insert_chain_entry_rejects_unknown_plugin_sqlite,
+    insert_chain_entry_rejects_unknown_plugin
+);
+plugin_registry_sqlite_test!(
     plugin_registry_router_multi_entry_ordered_sqlite,
     router_multi_entry_ordered
 );
