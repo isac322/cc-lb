@@ -60,6 +60,7 @@ struct ListQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreatePrincipalBody {
     name: String,
     kind: PrincipalKind,

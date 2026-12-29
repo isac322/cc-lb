@@ -624,3 +624,62 @@ async fn list_returns_exact_total_count_beyond_page_limit_and_excludes_deleted()
     assert_eq!(server.client.header_str(&headers, "x-total-count"), "5");
     assert_eq!(body["principals"].as_array().unwrap().len(), 2);
 }
+
+/// A misspelled restriction would otherwise create an unrestricted principal.
+#[tokio::test]
+async fn create_refuses_unknown_fields_and_creates_nothing() {
+    let server = admin_test_common::spawn_admin_server().await;
+    for (field, value) in [
+        ("allowed_model", json!(["claude-3-*"])),
+        (
+            "default_limit",
+            json!([{ "kind": "requests", "window_secs": 60, "cap_micros": 1 }]),
+        ),
+        ("enabled", json!(false)),
+    ] {
+        let mut request = json!({ "name": "misspelled", "kind": "machine" });
+        request[field] = value;
+        let (status, _, body) = server
+            .client
+            .post_json("/admin/v1/principals", request)
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {body}");
+        assert_eq!(body["error"], "validation_failed", "{field}");
+        assert_eq!(body["field"], field);
+    }
+    let (status, _, body) = server
+        .client
+        .post_json(
+            "/admin/v1/principals",
+            json!({ "name": "misspelled", "kind": "machine", "cache_keepalive": {} }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"], "cache_keepalive");
+
+    let (_, headers, _) = server.client.get("/admin/v1/principals").await;
+    assert_eq!(server.client.header_str(&headers, "x-total-count"), "0");
+}
+
+#[tokio::test]
+async fn update_still_accepts_the_body_of_a_get() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (_, _, created) = create_principal(&server.client, "echo").await;
+    let path = format!("/admin/v1/principals/{}", created_id(&created));
+    let (status, headers, current) = server.client.get(&path).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = server
+        .client
+        .header_str(&headers, header::ETAG.as_str())
+        .to_owned();
+    let (status, _, body) = server
+        .client
+        .json(
+            "PATCH",
+            &path,
+            Some(current),
+            &[(header::IF_MATCH.as_str(), etag.as_str())],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
