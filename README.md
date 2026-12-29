@@ -90,17 +90,18 @@ CC_LB_VERSION="$(
 CC_LB_IMAGE="ghcr.io/isac322/cc-lb:${CC_LB_VERSION}"
 ```
 
-Generate the master key and admin token into a local `.env` file without printing them. Do this once: running it again replaces the key, and cc-lb cannot decrypt credentials stored under the old one.
+Create the secrets file once. The command does not print the values and refuses to overwrite an existing file:
 
 ```bash
-umask 077
-{
-  printf 'CC_LB_MASTER_KEY=%s\n' "$(openssl rand -hex 32)"
-  printf 'CC_LB_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 24)"
-} > .env
+(
+  umask 077
+  set -C
+  printf 'CC_LB_MASTER_KEY=%s\nCC_LB_ADMIN_TOKEN=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env
+)
 ```
 
-Keep the file out of source control. The Anthropic upstream credential is supplied separately when you create an `anthropic_api_key` upstream — see the [install guide](https://cc-lb.bhyoo.com/docs/getting-started/install/).
+Keep the file out of source control and back it up together with the data directory. The master key encrypts the stored credentials, and a new key cannot read them. The Anthropic upstream credential is supplied separately when you create an `anthropic_api_key` upstream — see the [install guide](https://cc-lb.bhyoo.com/docs/getting-started/install/).
 
 Create the container configuration `cc-lb.container.toml`:
 

@@ -38,15 +38,19 @@ cargo build --release -p cc-lb-server
 
 The executable is `./target/release/cc-lb`. The build includes the admin web app and bundled Wasm fixtures; set `CC_LB_SKIP_WASM_FIXTURE_BUILD=1` only when you deliberately do not need those fixtures.
 
-Create the local secrets and storage directory:
+Create the storage directory and, once, the secrets file. The command refuses to overwrite an existing file:
 
 ```bash
-export CC_LB_MASTER_KEY="$(openssl rand -hex 32)"
-export CC_LB_ADMIN_TOKEN="$(openssl rand -hex 24)"
 mkdir -p ./data
+(
+  umask 077
+  set -C
+  printf 'CC_LB_MASTER_KEY=%s\nCC_LB_ADMIN_TOKEN=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env
+)
 ```
 
-Generate the master key once, save it in a secret store, and set the same value on every start. With a different key, cc-lb cannot decrypt the credentials it has stored. Keep both values outside source control.
+Keep the file out of source control and back it up together with the data directory. The master key encrypts the stored credentials, and a new key cannot read them.
 
 Create `cc-lb.toml`:
 
@@ -72,9 +76,12 @@ id = "local"
 token_env = "CC_LB_ADMIN_TOKEN"
 ```
 
-Validate the configuration, then start the server:
+Load the secrets, validate the configuration, then start the server. Use the same commands for every later start:
 
 ```bash
+set -a
+. ./.env
+set +a
 ./target/release/cc-lb config validate --config cc-lb.toml
 ./target/release/cc-lb serve --config cc-lb.toml
 ```
@@ -85,14 +92,18 @@ The default local endpoints are the admin dashboard and API at `http://127.0.0.1
 
 The published image is the immutable server release image. Prepare a config file and an environment file on the host.
 
-`.env`:
+Create `.env` once. The command refuses to overwrite an existing file:
 
-```dotenv
-CC_LB_MASTER_KEY=replace-with-a-64-character-hex-key
-CC_LB_ADMIN_TOKEN=replace-with-a-long-random-admin-token
+```bash
+(
+  umask 077
+  set -C
+  printf 'CC_LB_MASTER_KEY=%s\nCC_LB_ADMIN_TOKEN=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env
+)
 ```
 
-Generate the key once with `openssl rand -hex 32`. Keep this file with the data directory and reuse it when you recreate the container.
+Back the file up together with the data directory, and reuse it when you recreate the container. A new master key cannot read the stored credentials.
 
 `cc-lb.container.toml`:
 
@@ -164,7 +175,7 @@ Keep at least one `proxy-worker` or `worker` running. Without one, requests to a
 
 ### Split environment, ports, and config contract
 
-- **Environment variables**: set `CC_LB_MASTER_KEY` (64-character hex) on every `cc-lb-proxy` and `cc-lb-admin` process so all nodes decrypt credentials consistently; set `CC_LB_ADMIN_TOKEN` on `cc-lb-admin`. Generate the master key once and keep it. The database outlives the containers, and with a different key cc-lb cannot decrypt the credentials in it.
+- **Environment variables**: set `CC_LB_MASTER_KEY` (64-character hex) on every `cc-lb-proxy` and `cc-lb-admin` process so all nodes decrypt credentials consistently; set `CC_LB_ADMIN_TOKEN` on `cc-lb-admin`. Generate the master key once and reuse it; a new key cannot read stored credentials.
 - **Shared configuration**: mount the shared PostgreSQL config read-only (for example, [`deploy/compose/cc-lb.split.toml`](https://github.com/isac322/cc-lb/blob/master/deploy/compose/cc-lb.split.toml) at `/etc/cc-lb/cc-lb.toml:ro`). Because `cc-lb-admin` cannot rewrite proxy config files across separate filesystems, `GET /admin/v1/config/editor` reports `file.mode = "read_only"` and `POST /admin/v1/config/save` returns `409 file_not_writable`, while draft editing, validation, and `POST /admin/v1/config/draft/download` (`200 OK` TOML) stay enabled.
 - **Compose example**: run [`deploy/compose/docker-compose.split.yml`](https://github.com/isac322/cc-lb/blob/master/deploy/compose/docker-compose.split.yml) (`proxy-a` `:8080` / metrics `:9091` with `--role proxy-worker`, `proxy-b` `:8081` / metrics `:9092` with `--role proxy`, and `admin` `:9090` / metrics `:9093`); see [`deploy/compose/README.md`](https://github.com/isac322/cc-lb/blob/master/deploy/compose/README.md).
 

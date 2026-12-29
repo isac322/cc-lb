@@ -367,9 +367,18 @@ semaphore_per_upstream  = 100
 
       <li>
         <h3>환경변수 (마스터키 + admin provider 토큰)</h3>
-        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다. 마스터키는 한 번만 만들어 안전한 곳에 보관하고, 다시 시작할 때도 같은 값을 쓰세요. 키가 바뀌면 저장된 자격증명을 복호화할 수 없습니다.</p>
-        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code>export CC_LB_MASTER_KEY=$(openssl rand -hex 32)   # 64자 hex 필수
-export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)</code></pre><button class="copy">복사</button></div>
+        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다. <code>.env</code>는 한 번만 만들고 데이터와 함께 백업하세요. 새 마스터키로는 저장된 자격증명을 읽을 수 없습니다. 이미 파일이 있으면 첫 명령은 덮어쓰지 않고 실패합니다. 다시 시작할 때는 두 번째 명령만 실행합니다.</p>
+        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># 처음 한 번만: secret 파일 생성
+(
+  umask 077
+  set -C
+  printf &#39;CC_LB_MASTER_KEY=%s\nCC_LB_ADMIN_TOKEN=%s\n&#39; \
+    &quot;$(openssl rand -hex 32)&quot; &quot;$(openssl rand -hex 24)&quot; &gt; .env
+)</code></pre><button class="copy">복사</button></div>
+        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># 시작할 때마다: secret 불러오기
+set -a
+. ./.env
+set +a</code></pre><button class="copy">복사</button></div>
       </li>
 
       <li>
@@ -657,9 +666,10 @@ key_env = &quot;CC_LB_MASTER_KEY&quot;
 rustup target add wasm32-unknown-unknown
 cargo build --target wasm32-unknown-unknown --release
 
-# 처음 한 번만 생성해 보관하고, 이후에는 같은 마스터키를 사용
-export CC_LB_MASTER_KEY=$(openssl rand -hex 32)
-export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)
+# 빠른 시작에서 만든 .env를 재사용. 새 마스터키로는 저장된 자격증명을 읽을 수 없음
+set -a
+. ./.env
+set +a
 
 ./target/debug/cc-lb serve --config keymap.toml</code></pre><button class="copy">복사</button></div>
 
@@ -1104,9 +1114,15 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
 
     // 커맨드 부분
     var cmd = '';
-    cmd += '# 1) 환경변수 (마스터키는 처음 한 번만 생성해 보관하고, 이후에는 같은 값을 사용)\n';
-    cmd += 'export CC_LB_MASTER_KEY=$(openssl rand -hex 32)\n';
-    cmd += 'export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)\n';
+    cmd += '# 1) 환경변수: .env가 없을 때만 생성. 새 마스터키로는 저장된 자격증명을 읽을 수 없음\n';
+    cmd += '[ -e .env ] || (\n';
+    cmd += '  umask 077\n';
+    cmd += '  printf \'CC_LB_MASTER_KEY=%s\\nCC_LB_ADMIN_TOKEN=%s\\n\' \\\n';
+    cmd += '    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env\n';
+    cmd += ')\n';
+    cmd += 'set -a\n';
+    cmd += '. ./.env\n';
+    cmd += 'set +a\n';
     cmd += '\n# 2) 위 toml을 cc-lb.toml로 저장 후 validate\n';
     cmd += './target/debug/cc-lb config validate --config cc-lb.toml\n';
     cmd += '\n# 3) 실행\n';
