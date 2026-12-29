@@ -1,5 +1,8 @@
 request_event_retention_days = 90
 
+[runtime]
+data_dir = "/var/lib/cc-lb/data"
+
 [listener]
 proxy_addr = "0.0.0.0:8080"
 admin_addr = "127.0.0.1:9090"
