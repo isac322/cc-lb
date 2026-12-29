@@ -254,6 +254,8 @@ After a failure, the request moves to another eligible upstream. A request bound
 
 The refresh flow commits the new encrypted token in one transaction through `complete_refresh` or `complete_split_refresh`. That transaction increments `oauth_token_generation`, clears `last_apply_error`, and (on Postgres) sends `NOTIFY`. Only then does the signer rebuild from storage and sign the request.
 
+In the last five minutes of a cached Anthropic token, a request signs with it and checks the stored token in the background. If another task or replica has already replaced it, the replica uses the stored token from the next request on, without waiting for `NOTIFY` or reconcile. Otherwise the request asks for the refresh. A stored token that is not due is never refreshed by this path.
+
 **Audit is best-effort.** The refresh flow's audit append (`emit_audit`) only logs a warning if it fails. Neither the token nor the proxied request is affected.
 
 The limit-reset claim path can refresh a token separately from the claim. Subscription metadata refresh does not refresh or persist a token in either deployment mode. Use the OAuth status endpoint to read current credential state from storage, and reconnect if the credential needs replacement.

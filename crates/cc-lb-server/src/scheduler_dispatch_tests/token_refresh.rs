@@ -4,6 +4,7 @@ use std::time::Duration;
 use cc_lb_aead::{EncryptedOAuthTokens, OAuthTokenBundle};
 use cc_lb_clock::SystemClock;
 use cc_lb_domain::{Principal, PrincipalKind, Upstream};
+use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
 use cc_lb_scheduler::worker::{SchedulerBackend, SchedulerCtx, build_adaptive_worker};
 use cc_lb_signer_anthropic_oauth::{
     AnthropicOAuthSignerFactory, AnthropicOAuthSignerFactoryWithLazyRefresh, LazyRefreshHandle,
@@ -11,8 +12,8 @@ use cc_lb_signer_anthropic_oauth::{
 };
 use cc_lb_storage_api::UpstreamStore;
 use cc_lb_upstream::{
-    DialectError, DialectShapeContext, ShapedRequest, ShapedRequestBuilder, SignerFactory,
-    UpstreamDialect, shape_request, sign_request,
+    DialectError, DialectShapeContext, RetryDecision, ShapedRequest, ShapedRequestBuilder, Signer,
+    SignerFactory, UpstreamDialect, UpstreamError, shape_request, sign_request,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -39,6 +40,10 @@ impl Drop for ExpiredSubscription {
 
 impl ExpiredSubscription {
     async fn new(token_url: Url) -> Self {
+        Self::with_expiry(token_url, 1).await
+    }
+
+    async fn with_expiry(token_url: Url, expires_at_unix_secs: u64) -> Self {
         let fixture = Fixture::new().await;
         let mut dispatch = fixture.dispatch(Arc::new(FailingPusher));
         let mut oauth_cfg = dispatch.oauth_cfg.as_ref().clone();
@@ -55,7 +60,7 @@ impl ExpiredSubscription {
                 oauth_profile: Default::default(),
                 access_token: "sk-ant-oat01-expired".to_owned(),
                 refresh_token: "sk-ant-ort01-existing".to_owned(),
-                expires_at_unix_secs: 1,
+                expires_at_unix_secs,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -305,5 +310,382 @@ async fn usage_poll_does_not_wait_for_a_scheduled_token_retry() {
     .expect("a failed refresh does not fail the poll");
 
     assert_eq!(upstream.oauth_token_generation, generation);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Rows of the pending refresh whose access token has most of its life left.
+const NEXT_REFRESH: &str = "SELECT run_at FROM Jobs WHERE status = 'Pending' AND attempts = 0 \
+                            AND run_at > unixepoch() + 3600";
+
+/// Issues a new token that lives for eight hours on every request.
+async fn rotating_token_endpoint() -> (Url, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind token endpoint");
+    let address = listener.local_addr().expect("token endpoint address");
+    let router = axum::Router::new().route(
+        "/oauth/token",
+        axum::routing::post(move || {
+            let call = received.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                axum::Json(serde_json::json!({
+                    "token_type": "Bearer",
+                    "access_token": format!("sk-ant-oat01-fresh-{call}"),
+                    "refresh_token": format!("sk-ant-ort01-fresh-{call}"),
+                    "expires_in": 28_800,
+                }))
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let url = format!("http://{address}/oauth/token");
+    (url.parse().expect("token URL"), calls)
+}
+
+impl ExpiredSubscription {
+    /// The token still works, but its refresh is due.
+    async fn in_the_soft_window(token_url: Url) -> Self {
+        let now = cc_lb_clock::unix_secs(std::time::SystemTime::now());
+        Self::with_expiry(token_url, now + 200).await
+    }
+
+    async fn record(&self) -> cc_lb_storage_api::UpstreamRecord {
+        UpstreamStore::get_by_id(self.fixture.storage.as_ref(), self.fixture.upstream_id)
+            .await
+            .expect("load upstream")
+            .expect("upstream exists")
+    }
+
+    fn decrypt(&self, record: &cc_lb_storage_api::UpstreamRecord) -> OAuthTokenBundle {
+        record
+            .oauth_credentials
+            .as_ref()
+            .expect("credentials")
+            .decrypt(self.dispatch.aead.as_ref(), record.id.as_bytes())
+            .expect("decrypt")
+    }
+
+    /// Stores the login of another account and schedules its refresh, as a
+    /// reconnect does. Returns the due time of that refresh.
+    async fn reconnect(&self, never_refresh: bool) -> Option<i64> {
+        let record = self.record().await;
+        let expires_at = cc_lb_clock::unix_secs(std::time::SystemTime::now()) + 28_800;
+        let tokens = EncryptedOAuthTokens::encrypt(
+            self.dispatch.aead.as_ref(),
+            &OAuthTokenBundle {
+                access_token: "sk-ant-oat01-reconnected".to_owned(),
+                refresh_token: "sk-ant-ort01-reconnected".to_owned(),
+                expires_at_unix_secs: expires_at,
+                account_id: Some("another-account".to_owned()),
+                never_refresh,
+                ..self.decrypt(&record)
+            },
+            record.id.as_bytes(),
+        )
+        .expect("encrypt new login");
+        let generation = self
+            .fixture
+            .storage
+            .store_oauth_tokens(record.id, record.revision, tokens, never_refresh)
+            .await
+            .expect("store new login")
+            .oauth_token_generation;
+        if never_refresh {
+            return None;
+        }
+        let job = OAuthRefreshJob::for_credential(record.id, generation, expires_at);
+        self.dispatch
+            .backend
+            .push_adaptive_task(cc_lb_scheduler::worker::SchedulerPushTask {
+                idempotency_key: Some(job.generation_idempotency_key(generation, expires_at)),
+                run_at_unix_secs: Some(OAuthRefreshJob::run_at_for_expires_at(expires_at)),
+                args: cc_lb_scheduler::worker::AdaptiveJob::OAuthRefresh(job),
+                max_attempts: None,
+            })
+            .await
+            .expect("schedule the next refresh");
+        self.next_refresh_due().await
+    }
+
+    async fn next_refresh_due(&self) -> Option<i64> {
+        sqlx::query_scalar(NEXT_REFRESH)
+            .fetch_optional(&self.pool)
+            .await
+            .expect("read jobs")
+    }
+
+    /// Waits until the worker has refreshed the token and scheduled the next
+    /// refresh.
+    async fn refreshed(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.next_refresh_due().await.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker schedules the next refresh");
+    }
+}
+
+/// The signer state of one proxy process, filled from storage at creation.
+struct Replica {
+    factory: AnthropicOAuthSignerFactoryWithLazyRefresh<AnthropicOAuthSignerFactory>,
+    locks: cc_lb_signer_anthropic_oauth::RefreshLocks,
+    upstream_id: Uuid,
+}
+
+impl Replica {
+    async fn new(subscription: &ExpiredSubscription) -> Self {
+        let record = subscription.record().await;
+        let tokens = subscription.decrypt(&record);
+        let cached = Arc::new(std::sync::RwLock::new(
+            cc_lb_signer_anthropic_oauth::AnthropicOAuthCachedState {
+                upstream_id: record.id,
+                access_token: tokens.access_token.into(),
+                expires_at_unix_secs: tokens.expires_at_unix_secs,
+                never_refresh: tokens.never_refresh,
+                oauth_token_generation: record.oauth_token_generation,
+                spec_revision: record.revision,
+                enabled: true,
+                deleted: false,
+                requires_reconnect: false,
+            },
+        ));
+        let locks = new_refresh_locks();
+        let factory = AnthropicOAuthSignerFactoryWithLazyRefresh::new(
+            AnthropicOAuthSignerFactory::for_upstream_name(
+                subscription.fixture.storage.clone(),
+                subscription.dispatch.aead.clone(),
+                record.name,
+                Arc::new(SystemClock),
+            )
+            .with_cached_state(cached),
+            subscription.refresher.clone(),
+            record.id,
+        )
+        .with_shared_refresh_state(locks.clone(), new_forced_refresh_generations());
+        Self {
+            factory,
+            locks,
+            upstream_id: record.id,
+        }
+    }
+
+    async fn signer(&self) -> Arc<dyn Signer> {
+        self.factory
+            .build(&Upstream::AnthropicDirect { base_url: None })
+            .await
+            .expect("signer")
+    }
+
+    /// Waits for the background work that earlier requests started. It holds
+    /// this lock from the moment the request is signed.
+    async fn background_work_ended(&self) {
+        let lock = cc_lb_signer_anthropic_oauth::lock_for(
+            &self.locks,
+            "soft_refresh",
+            &self.upstream_id.to_string(),
+        );
+        drop(lock.lock().await);
+    }
+
+    /// Signs one request and returns its bearer after the background work.
+    async fn request(&self) -> String {
+        let bearer = bearer(self.signer().await.as_ref()).await;
+        self.background_work_ended().await;
+        bearer
+    }
+}
+
+async fn bearer(signer: &dyn Signer) -> String {
+    let signed = sign_request(signer, shaped_request())
+        .await
+        .expect("signed");
+    signed.headers()[::http::header::AUTHORIZATION]
+        .to_str()
+        .expect("bearer")
+        .to_owned()
+}
+
+/// Requests that still sign with the replaced token must not refresh its
+/// successor, and must move on to the stored one, on every replica.
+#[tokio::test]
+async fn requests_during_a_due_refresh_exchange_the_token_once() {
+    let (token_url, calls) = rotating_token_endpoint().await;
+    let subscription = ExpiredSubscription::in_the_soft_window(token_url).await;
+    let generation_before = subscription.record().await.oauth_token_generation;
+    let first = Replica::new(&subscription).await;
+    let second = Replica::new(&subscription).await;
+
+    assert_eq!(first.request().await, "Bearer sk-ant-oat01-expired");
+    subscription.refreshed().await;
+    let mut first_bearers = Vec::new();
+    let mut second_bearers = Vec::new();
+    for _ in 0..5 {
+        first_bearers.push(first.request().await);
+        second_bearers.push(second.request().await);
+    }
+
+    let record = subscription.record().await;
+    let expires_at = subscription.decrypt(&record).expires_at_unix_secs;
+    assert_eq!(
+        subscription.next_refresh_due().await,
+        Some(i64::try_from(expires_at - 300).expect("due time")),
+        "the next refresh keeps its due time"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(record.oauth_token_generation, generation_before + 1);
+    let fresh = vec!["Bearer sk-ant-oat01-fresh-1".to_owned(); 4];
+    assert_eq!(first_bearers[1..], fresh);
+    assert_eq!(second_bearers[1..], fresh);
+    let metadata_jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM Jobs WHERE idempotency_key LIKE 'adaptive:metadata_refresh:%'",
+    )
+    .fetch_one(&subscription.pool)
+    .await
+    .expect("count metadata jobs");
+    assert_eq!(metadata_jobs, 1);
+}
+
+/// The operator connects another account while requests still sign with the old
+/// login: they move to the new login and never refresh it.
+#[tokio::test]
+async fn requests_adopt_a_new_login_without_refreshing_it() {
+    for never_refresh in [false, true] {
+        let (token_url, calls) = rotating_token_endpoint().await;
+        let subscription = ExpiredSubscription::in_the_soft_window(token_url).await;
+        let replica = Replica::new(&subscription).await;
+        let due = subscription.reconnect(never_refresh).await;
+        assert_eq!(due.is_none(), never_refresh);
+
+        let mut bearers = Vec::new();
+        for _ in 0..3 {
+            bearers.push(replica.request().await);
+        }
+
+        assert_eq!(
+            bearers,
+            [
+                "Bearer sk-ant-oat01-expired",
+                "Bearer sk-ant-oat01-reconnected",
+                "Bearer sk-ant-oat01-reconnected",
+            ],
+            "never_refresh: {never_refresh}"
+        );
+        let jobs: Vec<i64> = sqlx::query_scalar("SELECT run_at FROM Jobs")
+            .fetch_all(&subscription.pool)
+            .await
+            .expect("read jobs");
+        assert_eq!(jobs, Vec::from_iter(due), "never_refresh: {never_refresh}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Requests that were routed before the upstream was turned off or deleted do
+/// not adopt its new login and do not refresh it.
+#[tokio::test]
+async fn requests_leave_the_login_of_an_unusable_upstream_alone() {
+    for delete in [false, true] {
+        let (token_url, calls) = rotating_token_endpoint().await;
+        let subscription = ExpiredSubscription::in_the_soft_window(token_url).await;
+        let replica = Replica::new(&subscription).await;
+        let due = subscription.reconnect(false).await;
+        let record = subscription.record().await;
+        let storage = subscription.fixture.storage.as_ref();
+        if delete {
+            UpstreamStore::soft_delete(storage, record.id, record.revision)
+                .await
+                .expect("delete upstream");
+        } else {
+            let update = cc_lb_storage_api::UpstreamUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            };
+            UpstreamStore::update(storage, record.id, record.revision, update)
+                .await
+                .expect("disable upstream");
+        }
+
+        for _ in 0..3 {
+            assert_eq!(
+                replica.request().await,
+                "Bearer sk-ant-oat01-expired",
+                "delete: {delete}"
+            );
+        }
+
+        let jobs: Vec<i64> = sqlx::query_scalar("SELECT run_at FROM Jobs")
+            .fetch_all(&subscription.pool)
+            .await
+            .expect("read jobs");
+        assert_eq!(jobs, Vec::from_iter(due), "delete: {delete}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The provider rejects the old token at once, before and after the refresh.
+/// Both rejected requests retry with the token of the one exchange.
+#[tokio::test]
+async fn rejected_old_token_does_not_cause_a_second_exchange() {
+    let (token_url, calls) = rotating_token_endpoint().await;
+    let subscription = ExpiredSubscription::in_the_soft_window(token_url).await;
+    let replica = Replica::new(&subscription).await;
+    let before = replica.signer().await;
+    let after = replica.signer().await;
+
+    for signer in [before, after] {
+        assert_eq!(bearer(signer.as_ref()).await, "Bearer sk-ant-oat01-expired");
+        // The background work of the signature above has not started yet, so it
+        // runs while the rejection is handled.
+        let decision = signer
+            .on_unauthorized(&UpstreamError::Unauthorized {
+                status: StatusCode::UNAUTHORIZED,
+                body: None,
+            })
+            .await;
+        let RetryDecision::Refresh { new_signer } = decision else {
+            panic!("the request retries with the new token");
+        };
+        assert_eq!(
+            bearer(new_signer.as_ref()).await,
+            "Bearer sk-ant-oat01-fresh-1"
+        );
+        replica.background_work_ended().await;
+        subscription.refreshed().await;
+    }
+
+    let expires_at = subscription
+        .decrypt(&subscription.record().await)
+        .expires_at_unix_secs;
+    assert_eq!(
+        subscription.next_refresh_due().await,
+        Some(i64::try_from(expires_at - 300).expect("due time")),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// While the token still works, a failing endpoint must cost requests nothing
+/// and must not be asked again before the scheduled retry.
+#[tokio::test]
+async fn failed_refresh_in_the_soft_window_keeps_the_token_and_the_retry_time() {
+    let (token_url, calls) = token_endpoint(Some(StatusCode::SERVICE_UNAVAILABLE)).await;
+    let subscription = ExpiredSubscription::in_the_soft_window(token_url).await;
+    let upstream_id = subscription.fixture.upstream_id;
+    subscription
+        .refresher
+        .enqueue_only(upstream_id)
+        .await
+        .expect("enqueue");
+    let retry_due = subscription.first_retry_due().await;
+    for _ in 0..20 {
+        subscription
+            .refresher
+            .enqueue_only(upstream_id)
+            .await
+            .expect("enqueue");
+    }
+    assert_eq!(subscription.first_retry_due().await, retry_due);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

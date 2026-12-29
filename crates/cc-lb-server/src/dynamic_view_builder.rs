@@ -9547,6 +9547,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_oauth_signer_adopts_a_replaced_token_with_one_read_in_the_soft_window() {
+        #[derive(Default)]
+        struct SoftRefreshRequests(AtomicUsize);
+
+        #[async_trait]
+        impl cc_lb_signer_anthropic_oauth::LazyRefreshHandle for SoftRefreshRequests {
+            async fn refresh_one(
+                &self,
+                _: Uuid,
+            ) -> Result<(), cc_lb_signer_anthropic_oauth::LazyRefreshError> {
+                panic!("a usable token is never refreshed in the foreground");
+            }
+
+            async fn enqueue_only(
+                &self,
+                _: Uuid,
+            ) -> Result<(), cc_lb_signer_anthropic_oauth::LazyRefreshError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (_dir, storage) = storage_fixture(73).await;
+        let aead = Arc::new(AeadService::from_master_key([24; 32]));
+        let clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
+        let mut tokens = expired_tokens();
+        tokens.access_token = "anthropic-tok-old".to_owned();
+        tokens.expires_at_unix_secs = 1_700_000_200;
+        let record = oauth_record(
+            &storage,
+            &aead,
+            "anthropic-soft",
+            UpstreamKind::AnthropicOauth,
+            tokens,
+            None,
+        )
+        .await;
+        let store = Arc::new(CountingUpstreamStore {
+            inner: storage.clone(),
+            get_by_name_calls: AtomicUsize::new(0),
+            get_by_id_calls: AtomicUsize::new(0),
+            fail_get_by_id: std::sync::atomic::AtomicBool::new(false),
+        });
+        let handle = Arc::new(SoftRefreshRequests::default());
+        let vertex_state = Arc::new(VertexState::new(store.clone()));
+        let locks = vertex_state.shared_signer_state.refresh_locks.clone();
+        let factory = DbCompositeSignerFactory::new_with_vertex_state(
+            vec![record.clone()],
+            store.clone(),
+            aead.clone(),
+            Some(handle.clone()),
+            clock.clone(),
+            (Default::default(), Default::default()),
+            (vertex_state, Arc::new(HashMap::new())),
+        )
+        .with_router_choice_state(record.name.clone());
+        let request = || async {
+            let signer = factory
+                .build(&Upstream::AnthropicDirect { base_url: None })
+                .await
+                .expect("signer");
+            let signed = sign_request(signer.as_ref(), shaped_request())
+                .await
+                .expect("signed");
+            let lock = cc_lb_signer_anthropic_oauth::lock_for(
+                &locks,
+                "soft_refresh",
+                &record.id.to_string(),
+            );
+            drop(lock.lock().await);
+            signed.headers()[http::header::AUTHORIZATION].clone()
+        };
+
+        // Due and not replaced yet: ask for a refresh, keep the token.
+        assert_eq!(request().await, "Bearer anthropic-tok-old");
+        assert_eq!(handle.0.load(Ordering::SeqCst), 1);
+
+        let mut replaced = expired_tokens();
+        replaced.access_token = "anthropic-tok-new".to_owned();
+        replaced.expires_at_unix_secs = 1_700_028_800;
+        let encrypted =
+            cc_lb_aead::EncryptedOAuthTokens::encrypt(&aead, &replaced, record.id.as_bytes())
+                .expect("encrypt");
+        UpstreamStore::store_oauth_tokens(
+            storage.as_ref(),
+            record.id,
+            record.revision,
+            encrypted,
+            false,
+        )
+        .await
+        .expect("store");
+
+        assert_eq!(request().await, "Bearer anthropic-tok-old");
+        let requests = handle.0.load(Ordering::SeqCst);
+        let reads = store.get_by_id_calls.load(Ordering::SeqCst);
+        for _ in 0..20 {
+            assert_eq!(request().await, "Bearer anthropic-tok-new");
+        }
+        assert_eq!(handle.0.load(Ordering::SeqCst), requests);
+        assert_eq!(store.get_by_id_calls.load(Ordering::SeqCst), reads);
+        assert_eq!(store.get_by_name_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn composite_signer_factory_reuses_prebuilt_static_signers_and_avoids_redecrypting_subscription_oauth()
      {
         let (_dir, storage) = storage_fixture(72).await;
