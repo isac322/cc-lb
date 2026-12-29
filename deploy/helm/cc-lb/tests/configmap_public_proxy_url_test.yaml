@@ -1,0 +1,16 @@
+suite: configmap public proxy URL
+templates:
+  - templates/configmap.yaml
+tests:
+  - it: leaves the setting out by default
+    asserts:
+      - notMatchRegex:
+          path: data["cc-lb.toml"]
+          pattern: public_proxy_url
+  - it: renders the value inside the listener section
+    set:
+      config.listener.publicProxyUrl: https://llm.example.com
+    asserts:
+      - matchRegex:
+          path: data["cc-lb.toml"]
+          pattern: 'metrics_addr = "0\.0\.0\.0:9091"\npublic_proxy_url = "https://llm\.example\.com"\n\n\[storage\]'

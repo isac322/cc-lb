@@ -15,6 +15,9 @@ data:
     proxy_addr = {{ .Values.config.listener.proxyAddr | quote }}
     admin_addr = {{ .Values.config.listener.adminAddr | quote }}
     metrics_addr = {{ .Values.config.listener.metricsAddr | quote }}
+    {{- with .Values.config.listener.publicProxyUrl }}
+    public_proxy_url = {{ . | quote }}
+    {{- end }}
 
     [storage]
     kind = {{ .Values.config.storage.kind | quote }}
