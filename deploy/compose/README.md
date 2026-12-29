@@ -8,20 +8,35 @@ This Compose stack runs `cc-lb` in split three-service topology backed by Postgr
 
 ## Quick Start
 
-```bash
-export CC_LB_MASTER_KEY="$(openssl rand -hex 32)"
-export CC_LB_ADMIN_TOKEN="change-me-admin-token"
+Create the secrets file once. The command refuses to overwrite an existing one:
 
-docker compose -f deploy/compose/docker-compose.split.yml up --build
+```bash
+cd deploy/compose
+(
+  umask 077
+  set -C
+  printf 'CC_LB_MASTER_KEY=%s\nCC_LB_ADMIN_TOKEN=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env
+)
 ```
 
-Services restart until PostgreSQL is reachable. `docker compose down` keeps the database; add `-v` to delete it. Stopping waits up to 90 seconds for open streams.
+Start the stack from the same directory, the first time and after every stop:
+
+```bash
+docker compose -f docker-compose.split.yml up --build
+```
+
+Compose reads `.env` from this directory; variables exported in your shell override it. Keep the file out of source control and back it up together with the database. The master key encrypts the stored credentials, and a new key cannot read them.
+
+Services restart until PostgreSQL is reachable. `docker compose -f docker-compose.split.yml down` keeps the database; add `-v` to delete it. Stopping waits up to 90 seconds for open streams.
 
 Use PostgreSQL. A build that also includes SQLite accepts it, but separate files are never shared, and with one shared file admin changes, including key revocation, can take more than a minute to reach the proxy.
 
 Keep at least one `proxy-worker` or `worker` running. Without one, requests to a subscription with an expired token can wait up to 60 seconds.
 
 ## Building Individual Image Targets
+
+Run these from the repository root:
 
 ```bash
 # Default standalone monolith binary (`cc-lb`)
