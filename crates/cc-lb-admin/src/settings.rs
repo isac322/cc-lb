@@ -136,6 +136,7 @@ pub struct ConfigEditorResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PutConfigDraftRequest {
     pub draft: Value,
     pub expected_revision: u64,
@@ -148,6 +149,7 @@ pub struct PutConfigDraftResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ValidateConfigDraftRequest {
     pub expected_revision: u64,
     #[serde(default)]
@@ -159,6 +161,7 @@ pub struct ValidateConfigDraftRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SaveConfigFileRequest {
     pub expected_revision: u64,
     pub expected_fingerprint: Option<String>,
@@ -171,6 +174,7 @@ pub struct SaveConfigFileRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DownloadConfigDraftRequest {
     pub expected_revision: u64,
     #[serde(default)]

@@ -810,7 +810,7 @@ async fn qa_err_4_vertex_preflight_maps_provider_statuses() {
         (500, "unreachable"),
     ] {
         status.store(code, Ordering::Relaxed);
-        let (_, value, _) = request(&harness.app, "POST", "/admin/v1/upstreams/preflight", Some(json!({"kind":"vertex_api_key","api_key_value":"AIza-qa-err-4","express":true,"base_url":base,"skip_preflight":true})), None).await;
+        let (_, value, _) = request(&harness.app, "POST", "/admin/v1/upstreams/preflight", Some(json!({"kind":"vertex_api_key","api_key_value":"AIza-qa-err-4","express":true,"base_url":base})), None).await;
         assert_eq!(value["verdict"], expected, "status {code}: {value}");
         if matches!(code, 400 | 404) {
             assert_eq!(

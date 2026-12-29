@@ -544,7 +544,6 @@ mod sqlite_tests {
                         json!({
                             "expected_revision": revision,
                             "expected_fingerprint": editor_json["file"]["fingerprint"],
-                            "confirm_self_lockout": false,
                         })
                         .to_string(),
                     ))

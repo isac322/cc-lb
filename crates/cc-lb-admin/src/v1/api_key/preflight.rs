@@ -42,12 +42,14 @@ use url::Url;
 use super::recheck::stored_api_key;
 use crate::AdminState;
 use crate::auth::AdminIdentity;
+use crate::routes::validation_failed;
 use crate::v1::upstreams::{
     UpstreamError, audit_upstream_action, destination_update, effective_base_url,
 };
 
 pub(crate) const PREFLIGHT_ROUTE: &str = "/admin/v1/upstreams/preflight";
 #[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PreflightRequest {
     #[serde(default)]
     pub(crate) api_key_value: Option<String>,
@@ -109,15 +111,7 @@ pub(crate) async fn preflight_candidate(
             Ok(response) => response,
             Err(error) => error.into_response(),
         },
-        Err(rejection) => (
-            rejection.status(),
-            Json(json!({
-                "error": "validation_failed",
-                "field": null,
-                "message": rejection.body_text(),
-            })),
-        )
-            .into_response(),
+        Err(rejection) => validation_failed(rejection.status(), &rejection.body_text()),
     };
     no_store(response)
 }

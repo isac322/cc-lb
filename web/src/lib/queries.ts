@@ -2456,7 +2456,6 @@ export function useInsertChainEntry() {
       body: {
         slot: ChainSlot;
         wasm_registry_id: string;
-        order?: number;
         config?: unknown;
       };
     }) =>
@@ -2679,14 +2678,12 @@ export function useSaveConfigFile() {
       storage_url_replacement,
       storage_listener_url_replacement,
       antigravity_client_secret_replacement,
-      confirm_self_lockout,
     }: {
       expected_revision: number;
       expected_fingerprint: string | null;
       storage_url_replacement?: string;
       antigravity_client_secret_replacement?: string;
       storage_listener_url_replacement?: string;
-      confirm_self_lockout: boolean;
     }) =>
       postJson<
         ConfigFileSavedResponse,
@@ -2696,7 +2693,6 @@ export function useSaveConfigFile() {
           storage_url_replacement?: string;
           antigravity_client_secret_replacement?: string;
           storage_listener_url_replacement?: string;
-          confirm_self_lockout: boolean;
         }
       >('/admin/v1/config/save', {
         expected_revision,
@@ -2706,7 +2702,6 @@ export function useSaveConfigFile() {
         ...(storage_listener_url_replacement !== undefined
           ? { storage_listener_url_replacement }
           : {}),
-        confirm_self_lockout,
       }),
     onSuccess: async () => {
       await Promise.all([

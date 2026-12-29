@@ -2364,3 +2364,23 @@ async fn openai_claim_rejects_expired_malformed_or_unknown_type_credit_before_co
         assert_eq!(status, StatusCode::CONFLICT);
     }
 }
+
+#[tokio::test]
+async fn claim_refuses_unknown_fields() {
+    let provider = MockServer::start().await;
+    let server = admin_test_common::spawn_admin_server().await;
+    let upstream = seed_oauth_upstream(&server, &provider.uri()).await;
+    let mut body = claim_body("grant_01");
+    body["dry_run"] = json!(true);
+    server
+        .assert_field_refused(
+            "POST",
+            &format!("/admin/v1/upstreams/{}/limit-resets/claim", upstream.id),
+            body,
+            None,
+            Some("dry_run"),
+        )
+        .await;
+    assert!(provider.received_requests().await.unwrap().is_empty());
+    assert_eq!(current_epoch(&server, upstream.id).await, None);
+}

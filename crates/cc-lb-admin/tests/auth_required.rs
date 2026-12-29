@@ -112,11 +112,15 @@ async fn test_auth_required() {
         for token in [None, Some("Bearer wrong-token")] {
             let app = app.clone();
             set.spawn(async move {
-                let mut req = Request::builder().method(method).uri(path);
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Content-Type", "application/json");
                 if let Some(token) = token {
                     req = req.header("Authorization", token);
                 }
-                let req = req.body(Body::empty()).unwrap();
+                // An unauthenticated caller must not learn what a body may hold.
+                let req = req.body(Body::from(r#"{"unknown_field":true}"#)).unwrap();
                 (path, app.oneshot(req).await.unwrap())
             });
         }

@@ -639,14 +639,15 @@ async fn create_refuses_unknown_fields_and_creates_nothing() {
     ] {
         let mut request = json!({ "name": "misspelled", "kind": "machine" });
         request[field] = value;
-        let (status, _, body) = server
-            .client
-            .post_json("/admin/v1/principals", request)
+        server
+            .assert_field_refused("POST", "/admin/v1/principals", request, None, Some(field))
             .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {body}");
-        assert_eq!(body["error"], "validation_failed", "{field}");
-        assert_eq!(body["field"], field);
     }
+    let mut request = json!({ "name": "misspelled", "kind": "machine" });
+    request["default_limits"] = limit_with_unknown_field();
+    server
+        .assert_field_refused("POST", "/admin/v1/principals", request, None, Some("model"))
+        .await;
     let (status, _, body) = server
         .client
         .post_json(
@@ -661,25 +662,328 @@ async fn create_refuses_unknown_fields_and_creates_nothing() {
     assert_eq!(server.client.header_str(&headers, "x-total-count"), "0");
 }
 
-#[tokio::test]
-async fn update_still_accepts_the_body_of_a_get() {
-    let server = admin_test_common::spawn_admin_server().await;
-    let (_, _, created) = create_principal(&server.client, "echo").await;
-    let path = format!("/admin/v1/principals/{}", created_id(&created));
-    let (status, headers, current) = server.client.get(&path).await;
-    assert_eq!(status, StatusCode::OK);
-    let etag = server
-        .client
-        .header_str(&headers, header::ETAG.as_str())
-        .to_owned();
+/// A limit has no model filter; dropping it would limit every model.
+fn limit_with_unknown_field() -> Value {
+    json!([{ "kind": "requests", "window_secs": 60, "cap_micros": 1, "model": "claude-3-*" }])
+}
+
+async fn patch(
+    server: &admin_test_common::SpawnedAdminServer,
+    path: &str,
+    etag: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let (status, _, body) = server
         .client
         .json(
             "PATCH",
-            &path,
-            Some(current),
-            &[(header::IF_MATCH.as_str(), etag.as_str())],
+            path,
+            Some(body),
+            &[(header::IF_MATCH.as_str(), etag)],
         )
         .await;
+    (status, body)
+}
+
+/// The path, `ETag` and body of a principal.
+async fn read_principal(
+    server: &admin_test_common::SpawnedAdminServer,
+    path: &str,
+) -> (String, Value) {
+    let (status, headers, body) = server.client.get(path).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let etag = server
+        .client
+        .header_str(&headers, header::ETAG.as_str())
+        .to_owned();
+    (etag, body)
+}
+
+#[tokio::test]
+async fn update_refuses_unknown_fields() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (_, _, created) = create_principal(&server.client, "strict").await;
+    let path = format!("/admin/v1/principals/{}", created_id(&created));
+    let (etag, before) = read_principal(&server, &path).await;
+
+    for (body, field) in [
+        (json!({ "allowed_model": ["claude-3-*"] }), "allowed_model"),
+        (json!({ "allowed_model": null }), "allowed_model"),
+        (
+            json!({ "name": "renamed", "expected_revision": 1 }),
+            "expected_revision",
+        ),
+        (
+            json!({ "default_limits": limit_with_unknown_field() }),
+            "model",
+        ),
+    ] {
+        // The body is judged before the precondition, as on the other routes.
+        for if_match in [Some(etag.as_str()), None] {
+            server
+                .assert_field_refused("PATCH", &path, body.clone(), if_match, Some(field))
+                .await;
+        }
+    }
+    assert_eq!(read_principal(&server, &path).await, (etag, before));
+}
+
+/// `GET` returns these fields, so an unchanged value is accepted. A changed one
+/// would otherwise answer `200` without any effect.
+#[tokio::test]
+async fn update_refuses_changed_read_only_fields() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (_, _, created) = create_principal(&server.client, "read-only").await;
+    let id = created_id(&created);
+    let path = format!("/admin/v1/principals/{id}");
+    let (etag, before) = read_principal(&server, &path).await;
+
+    for (body, field) in [
+        (json!({ "enabled": false }), "enabled"),
+        (json!({ "name": "new", "enabled": false }), "enabled"),
+        (json!({ "kind": "admin" }), "kind"),
+        (json!({ "id": uuid::Uuid::new_v4() }), "id"),
+    ] {
+        let refused = server
+            .assert_field_refused("PATCH", &path, body, Some(&etag), Some(field))
+            .await;
+        if field == "enabled" {
+            let message = refused["message"].as_str().unwrap();
+            assert!(message.contains("/disable"), "{message}");
+        }
+    }
+    assert_eq!(
+        read_principal(&server, &path).await,
+        (etag.clone(), before.clone())
+    );
+
+    let disable = json!({ "enabled": false });
+    let (status, _, body) = server
+        .client
+        .json("PATCH", &path, Some(disable.clone()), &[])
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    let (status, body) = patch(&server, &path, "W/\"999\"", disable.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_revision");
+    assert_eq!(body["current_revision"], before["revision"]);
+
+    // `null` counts as not sent.
+    let (status, body) = patch(
+        &server,
+        &path,
+        &etag,
+        json!({ "name": "renamed", "enabled": null, "kind": null, "id": null, "revision": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "renamed");
+
+    // A deleted or unknown principal answers as for any other update.
+    let (etag, _) = read_principal(&server, &path).await;
+    let (status, _, _) = server.client.delete(&path, &etag).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let deleted = patch(&server, &path, &etag, json!({ "name": "late" })).await;
+    assert_eq!(patch(&server, &path, &etag, disable.clone()).await, deleted);
+    let unknown = format!("/admin/v1/principals/{}", uuid::Uuid::new_v4());
+    let (status, body) = patch(&server, &unknown, &etag, disable).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn allowed_models_refuses_unknown_fields() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (_, _, created) = create_principal(&server.client, "strict-models").await;
+    let path = format!("/admin/v1/principals/{}", created_id(&created));
+    let before = read_principal(&server, &path).await;
+    server
+        .assert_field_refused(
+            "PUT",
+            &format!("{path}/allowed_models"),
+            json!({
+                "models": [],
+                "expected_revision": created["revision"],
+                "model": ["claude-3-*"],
+            }),
+            None,
+            Some("model"),
+        )
+        .await;
+    assert_eq!(read_principal(&server, &path).await, before);
+}
+
+#[tokio::test]
+async fn update_still_accepts_the_body_of_a_get() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let upstream = admin_test_common::create_connected_oauth_upstream(&server, "echo-target").await;
+    let (status, _, created) = server
+        .client
+        .post_json(
+            "/admin/v1/principals",
+            json!({
+                "name": "echo",
+                "kind": "human",
+                "allowed_models": ["claude-3-*"],
+                "allowed_upstreams": [upstream],
+                "default_limits": [{ "kind": "requests", "window_secs": 60, "cap_micros": 1 }],
+                "openai_oauth_compat": { "store_true": "reject" },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created_id(&created);
+    let path = format!("/admin/v1/principals/{id}");
+    let without_revision = |body: &Value| {
+        let mut body = body.clone();
+        body.as_object_mut().unwrap().remove("revision");
+        body
+    };
+
+    for enabled in [true, false] {
+        let (etag, current) = read_principal(&server, &path).await;
+        assert_eq!(current["enabled"], enabled);
+        let (status, unchanged) = patch(&server, &path, &etag, current.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{unchanged}");
+        assert_eq!(without_revision(&unchanged), without_revision(&current));
+
+        let (etag, _) = read_principal(&server, &path).await;
+        let mut renamed = current.clone();
+        renamed["name"] = json!(format!("echo-renamed-{enabled}"));
+        // The body still holds the revision of the first GET.
+        let (status, body) = patch(&server, &path, &etag, renamed.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(without_revision(&body), without_revision(&renamed));
+
+        let (etag, _) = read_principal(&server, &path).await;
+        let (status, _, body) = server
+            .client
+            .post_with_if_match(&format!("{path}/disable"), &etag)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+/// Only requests are strict. A newer replica may have written a field this
+/// version does not know.
+#[tokio::test]
+async fn stored_rows_with_extra_keys_still_load() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (principal, upstream) = seed_rows_with_nested_objects(server.storage.as_ref()).await;
+    for statement in [
+        "UPDATE principals_v1 SET default_limits = json_set(default_limits, '$[0].later', 1), \
+         cache_keepalive_json = json_set(cache_keepalive_json, '$.later', 1, '$.classifier.later', 1)",
+        "UPDATE upstream_spec_v1 SET warmup_dialect_plugin = json_set(warmup_dialect_plugin, '$.later', 1)",
+    ] {
+        let updated = sqlx::query(statement).execute(server.storage.pool()).await;
+        assert_eq!(updated.unwrap().rows_affected(), 1, "{statement}");
+    }
+    assert_rows_load(server.storage.clone(), principal, upstream).await;
+}
+
+#[tokio::test]
+async fn stored_rows_with_extra_keys_still_load_postgres() {
+    admin_test_common::run_on_postgres(|storage| async move {
+        let (principal, upstream) = seed_rows_with_nested_objects(storage.as_ref()).await;
+        for statement in [
+            "UPDATE principals_v1 SET \
+             default_limits = jsonb_set(default_limits, '{0,later}', '1'), \
+             cache_keepalive = jsonb_set(jsonb_set(cache_keepalive, '{later}', '1'), '{classifier,later}', '1')",
+            "UPDATE upstream_spec_v1 SET warmup_dialect_plugin = jsonb_set(warmup_dialect_plugin, '{later}', '1')",
+        ] {
+            let updated = sqlx::query(statement).execute(storage.pool()).await;
+            assert_eq!(updated.unwrap().rows_affected(), 1, "{statement}");
+        }
+        assert_rows_load(storage, principal, upstream).await;
+    })
+    .await;
+}
+
+fn nested_limits() -> Vec<cc_lb_storage_api::Limit> {
+    vec![cc_lb_storage_api::Limit {
+        kind: cc_lb_storage_api::LimitKind::Requests,
+        window_secs: 60,
+        cap_micros: 1,
+    }]
+}
+
+fn nested_keepalive() -> cc_lb_storage_api::CacheKeepaliveConfig {
+    serde_json::from_value(json!({ "enabled": true })).unwrap()
+}
+
+async fn seed_rows_with_nested_objects(
+    storage: &dyn cc_lb_storage_api::Storage,
+) -> (uuid::Uuid, uuid::Uuid) {
+    use cc_lb_storage_api::{PrincipalStore, UpstreamStore};
+
+    let principal = PrincipalStore::create(
+        storage,
+        cc_lb_storage_api::PrincipalCreate {
+            name: "nested".to_owned(),
+            kind: cc_lb_storage_api::PrincipalKind::Machine,
+            allowed_models: Vec::new(),
+            allowed_upstreams: Vec::new(),
+            default_limits: nested_limits(),
+            cache_keepalive: Some(nested_keepalive()),
+            openai_oauth_compat: None,
+        },
+        1_800_000_000,
+    )
+    .await
+    .unwrap();
+    let upstream = UpstreamStore::create(
+        storage,
+        cc_lb_storage_api::UpstreamCreate {
+            id: uuid::Uuid::new_v4(),
+            name: "nested".to_owned(),
+            kind: cc_lb_storage_api::upstream::UpstreamKind::AnthropicOauth,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: Some(cc_lb_storage_api::UpstreamWarmupDialectPlugin {
+                wasm_registry_id: uuid::Uuid::nil(),
+                config: json!({ "kept": true }),
+                wire_version: None,
+            }),
+            workspace_id: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .unwrap();
+    (principal.id, upstream.id)
+}
+
+async fn assert_rows_load(
+    storage: Arc<dyn cc_lb_storage_api::Storage>,
+    principal: uuid::Uuid,
+    upstream: uuid::Uuid,
+) {
+    use cc_lb_storage_api::{PrincipalStore, UpstreamStore};
+
+    let loaded = PrincipalStore::get_by_id(storage.as_ref(), principal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.default_limits, nested_limits());
+    assert_eq!(loaded.cache_keepalive, Some(nested_keepalive()));
+    let listed = PrincipalStore::list(storage.as_ref(), 0, 10, false)
+        .await
+        .unwrap();
+    assert_eq!(listed, [loaded]);
+    let loaded = UpstreamStore::get_by_id(storage.as_ref(), upstream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.warmup_dialect_plugin.as_ref().unwrap().config,
+        json!({ "kept": true })
+    );
+    let listed = UpstreamStore::list(storage.as_ref(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed, [loaded]);
 }

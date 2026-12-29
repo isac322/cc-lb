@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -320,6 +320,44 @@ impl CredentialFields {
     }
 }
 
+/// What no other field of the body took. serde does not support
+/// `deny_unknown_fields` next to `flatten`.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct UnknownFields(BTreeMap<String, serde::de::IgnoredAny>);
+
+impl UnknownFields {
+    fn reject(&self) -> Result<(), UpstreamError> {
+        match self.0.keys().next() {
+            Some(field) => Err(UpstreamError::UnknownField {
+                field: field.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Reads a plugin selection strictly. The stored type is lenient, so the
+/// `config_set` of a GET response would be ignored and the configuration lost.
+fn warmup_dialect_plugin_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<UpstreamWarmupDialectPlugin>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        wasm_registry_id: Uuid,
+        #[serde(default)]
+        config: serde_json::Value,
+        wire_version: Option<u8>,
+    }
+    let input = Option::<Input>::deserialize(deserializer)?;
+    Ok(input.map(|input| UpstreamWarmupDialectPlugin {
+        wasm_registry_id: input.wasm_registry_id,
+        config: input.config,
+        wire_version: input.wire_version,
+    }))
+}
+
 #[derive(Deserialize)]
 struct UpstreamCreateBody {
     name: String,
@@ -331,6 +369,7 @@ struct UpstreamCreateBody {
     vertex_credential_type: Option<VertexCredentialType>,
     project_id: Option<String>,
     warmup_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "warmup_dialect_plugin_input")]
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
     workspace_id: Option<String>,
     #[serde(default)]
@@ -343,6 +382,8 @@ struct UpstreamCreateBody {
     allow_unverified: bool,
     #[serde(flatten)]
     forbidden: CredentialFields,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +397,7 @@ struct UpstreamUpdateBody {
     project_id: Option<String>,
     enabled: Option<bool>,
     warmup_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "warmup_dialect_plugin_input")]
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
     /// Missing or explicit `null` preserves the workspace.
     workspace_id: Option<String>,
@@ -365,11 +407,16 @@ struct UpstreamUpdateBody {
     openai_org_id: Option<String>,
     #[serde(default)]
     clear_openai_org_id: bool,
+    /// Removes the project of an OpenAI WIF upstream.
+    #[serde(default)]
+    clear_project_id: bool,
     /// Store a workspace or project change without probing.
     #[serde(default)]
     skip_preflight: bool,
     #[serde(flatten)]
     forbidden: CredentialFields,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 #[derive(Deserialize)]
@@ -629,6 +676,10 @@ pub(crate) enum UpstreamError {
         field: String,
         reason: String,
     },
+    /// A field that the route does not accept.
+    UnknownField {
+        field: String,
+    },
     NameConflict {
         name: String,
         existing_id: Uuid,
@@ -698,7 +749,9 @@ impl UpstreamError {
             Self::BadRequest { .. }
             | Self::InvalidInput { .. }
             | Self::WifPreflightFailed { .. } => StatusCode::BAD_REQUEST,
-            Self::WifStage3Unverified { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::WifStage3Unverified { .. } | Self::UnknownField { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::MissingIfMatch => StatusCode::PRECONDITION_REQUIRED,
             Self::StaleRevision { .. }
             | Self::NameConflict { .. }
@@ -741,6 +794,7 @@ impl UpstreamError {
             Self::MissingIfMatch => "if_match_required",
             Self::StaleRevision { .. } => "stale_revision",
             Self::InvalidInput { .. } => "invalid_input",
+            Self::UnknownField { .. } => "validation_failed",
             Self::NameConflict { .. } => "upstream_name_conflict",
             Self::Conflict { .. } => "conflict",
             Self::NotOauthUpstream => "not_oauth_upstream",
@@ -818,6 +872,10 @@ impl IntoResponse for UpstreamError {
                 Json(json!({ "error": "invalid_input", "field": field, "reason": reason })),
             )
                 .into_response(),
+            Self::UnknownField { field } => crate::routes::validation_failed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!("unknown field `{field}`"),
+            ),
             Self::NameConflict { name, existing_id } => (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1134,6 +1192,7 @@ async fn create_upstream(
         body.forbidden.credential_mode = false;
         body.forbidden.reject()?;
     }
+    body.unknown.reject()?;
     let storage = storage(&state)?;
     let kind = body.kind;
     match (kind, body.vertex_credential_type, is_wif_create) {
@@ -2941,7 +3000,25 @@ async fn update_upstream(
     Json(body): Json<UpstreamUpdateBody>,
 ) -> Result<Response, UpstreamError> {
     body.forbidden.reject()?;
+    body.unknown.reject()?;
     let current = upstream_for_write(&state, &id, &headers).await?;
+    let is_openai_wif = current.kind == UpstreamKind::OpenaiApiKey
+        && current.credential_mode == cc_lb_domain::CredentialMode::Wif;
+    if body.clear_project_id {
+        if body.project_id.is_some() {
+            return Err(UpstreamError::BadRequest {
+                error: "conflicting_project_id",
+                detail: "provide either project_id or clear_project_id, not both".to_owned(),
+            });
+        }
+        if !is_openai_wif {
+            return Err(UpstreamError::InvalidInput {
+                field: "project_id".to_owned(),
+                reason: "clear_project_id applies only to openai_api_key upstreams in WIF mode"
+                    .to_owned(),
+            });
+        }
+    }
     validate_workspace_fields(
         current.kind,
         body.workspace_id.as_deref(),
@@ -3120,10 +3197,9 @@ async fn update_upstream(
     } else {
         None
     };
-    let openai_wif_project_update = if current.kind == UpstreamKind::OpenaiApiKey
-        && current.credential_mode == cc_lb_domain::CredentialMode::Wif
-        && body.project_id.is_some()
-    {
+    let openai_wif_project_update = if body.clear_project_id {
+        Some(None)
+    } else if is_openai_wif && body.project_id.is_some() {
         configured_project_id(current.kind, body.project_id.as_deref())?.map(Some)
     } else {
         None
@@ -5050,7 +5126,7 @@ fn changed_fields(body: &UpstreamUpdateBody) -> Vec<&'static str> {
     if body.fallback_locations.is_some() {
         fields.push("fallback_locations");
     }
-    if body.project_id.is_some() {
+    if body.project_id.is_some() || body.clear_project_id {
         fields.push("project_id");
     }
     if body.openai_org_id.is_some() || body.clear_openai_org_id {
@@ -7473,27 +7549,6 @@ mod tests {
         assert_eq!(
             context.storage.get_by_id(id).await.unwrap().unwrap(),
             before
-        );
-    }
-
-    #[tokio::test]
-    async fn create_api_key_upstream_ignores_removed_api_key_env_field() {
-        let context = test_context().await;
-        let (status, shell) = create_upstream_response(
-            &context,
-            json!({
-                "name": "api-key-removed-env-field",
-                "kind": "anthropic_api_key",
-                "api_key_env": "CARGO_PKG_NAME",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{shell}");
-        let id = shell["id"].as_str().unwrap().parse().unwrap();
-        let stored = context.storage.get_by_id(id).await.unwrap().unwrap();
-        assert!(
-            stored.api_key_ciphertext.is_none(),
-            "spec creation must not load credentials from the environment"
         );
     }
 

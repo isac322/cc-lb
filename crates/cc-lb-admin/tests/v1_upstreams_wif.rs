@@ -2398,6 +2398,215 @@ async fn put_wif_credential_preserves_updates_and_clears_openai_reporting_scope(
 }
 
 #[tokio::test]
+async fn update_clears_the_openai_reporting_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = admin_test_common::sqlite_storage(dir.path(), "clear-project.sqlite").await;
+    assert_update_clears_the_openai_reporting_project(storage).await;
+}
+
+#[tokio::test]
+async fn update_clears_the_openai_reporting_project_postgres() {
+    admin_test_common::run_on_postgres(|storage| async move {
+        assert_update_clears_the_openai_reporting_project(storage).await;
+    })
+    .await;
+}
+
+async fn assert_update_clears_the_openai_reporting_project(
+    storage: Arc<dyn cc_lb_storage_api::Storage>,
+) {
+    let provider = wiremock::MockServer::start().await;
+    let mut state = crate::config_admin_common::test_state(
+        Config {
+            upstream_wif: UpstreamWifConfig {
+                enabled: true,
+                allow_cloud_metadata: true,
+                ..UpstreamWifConfig::default()
+            },
+            ..Config::default()
+        },
+        None,
+    );
+    state.storage = Some(storage.clone());
+    let app = router(state);
+    let audited = async || {
+        storage
+            .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 50, true)
+            .await
+            .unwrap()
+    };
+
+    let created = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "openai-wif-clear",
+            "kind": "openai_api_key",
+            "credential_mode": "wif",
+            "openai_org_id": "org-kept01",
+            "project_id": "proj_cleared01",
+            "skip_preflight": true,
+            "wif_config": {
+                "version": 1,
+                "subject_source": {
+                    "kind": "gcp_metadata",
+                    "audience": "https://api.openai.com/v1",
+                    "service_account": "default",
+                },
+                "exchange": {
+                    "kind": "openai_rfc8693",
+                    "identity_provider_id": "idp_scope01",
+                    "service_account_id": "user-scope01",
+                    "subject_token_type": "jwt",
+                    "expected_audience": "https://api.openai.com/v1"
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let uri = format!("/admin/v1/upstreams/{}", created.id());
+    let revision = created.body["spec_revision"].as_u64().unwrap();
+    let details = async || {
+        storage
+            .get_api_key_details(created.id())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(details().await.project_source.is_some());
+
+    let conflicting = send(
+        &app,
+        "PUT",
+        &uri,
+        Some(json!({ "clear_project_id": true, "project_id": "proj_other01" })),
+        Some(&created.etag()),
+    )
+    .await;
+    assert_eq!(
+        conflicting.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        conflicting.body
+    );
+    assert_eq!(conflicting.body["error"], "conflicting_project_id");
+    assert_eq!(
+        details().await.project_id.as_deref(),
+        Some("proj_cleared01")
+    );
+
+    let cleared = send(
+        &app,
+        "PUT",
+        &uri,
+        Some(json!({ "clear_project_id": true })),
+        Some(&created.etag()),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(cleared.body["openai_project_id"].is_null());
+    assert_eq!(cleared.body["openai_org_id"], "org-kept01");
+    assert_eq!(cleared.body["spec_revision"], revision + 1);
+    let stored = details().await;
+    assert_eq!(stored.project_id, None);
+    assert_eq!(stored.project_source, None);
+    let rows = audited().await;
+    let update = rows
+        .iter()
+        .find(|row| row.route == uri)
+        .and_then(|row| row.payload.as_ref())
+        .unwrap();
+    assert_eq!(
+        update["UpstreamUpdate"]["fields_changed"],
+        json!(["project_id"])
+    );
+
+    // Only a WIF upstream has a project that this route can clear. The refusal
+    // comes before the provider probe that the other field asks for.
+    for (kind, key, body, error) in [
+        (
+            "openai_api_key",
+            "sk-proj-clear-project",
+            json!({ "clear_project_id": true, "project_id": "proj_other01" }),
+            "conflicting_project_id",
+        ),
+        (
+            "openai_api_key",
+            "sk-proj-clear-project",
+            json!({ "clear_project_id": true }),
+            "invalid_input",
+        ),
+        (
+            "anthropic_api_key",
+            "sk-ant-api03-clear-project",
+            json!({ "clear_project_id": true, "workspace_id": "wrkspc_A" }),
+            "invalid_input",
+        ),
+    ] {
+        let shell = send(
+            &app,
+            "POST",
+            "/admin/v1/upstreams",
+            Some(json!({ "name": format!("{kind}-{error}"), "kind": kind })),
+            None,
+        )
+        .await;
+        assert_eq!(shell.status, StatusCode::CREATED, "{}", shell.body);
+        let uri = format!("/admin/v1/upstreams/{}", shell.id());
+        let installed = send(
+            &app,
+            "PUT",
+            &format!("{uri}/api-key"),
+            Some(json!({
+                "api_key_value": key,
+                "base_url": provider.uri(),
+                "skip_preflight": true,
+            })),
+            Some(&shell.etag()),
+        )
+        .await;
+        assert_eq!(installed.status, StatusCode::OK, "{}", installed.body);
+        let before = UpstreamStore::get_by_id(storage.as_ref(), shell.id())
+            .await
+            .unwrap();
+        let audited_before = audited().await.len();
+        let refused = send(
+            &app,
+            "PATCH",
+            &uri,
+            Some(body.clone()),
+            Some(&installed.etag()),
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{kind} {body}: {}",
+            refused.body
+        );
+        assert_eq!(
+            refused.body["error"], error,
+            "{kind} {body}: {}",
+            refused.body
+        );
+        if error == "invalid_input" {
+            assert_eq!(refused.body["field"], "project_id");
+        }
+        assert_eq!(
+            UpstreamStore::get_by_id(storage.as_ref(), shell.id())
+                .await
+                .unwrap(),
+            before
+        );
+        assert_eq!(audited().await.len(), audited_before);
+    }
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn wif_create_and_edit_apply_vertex_fallback_location_rules() {
     let (app, storage, _dir) = spawn_wif_harness(UpstreamWifConfig {
         enabled: true,

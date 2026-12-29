@@ -533,6 +533,17 @@ async fn connect_choice_is_validated_revisioned_and_audited() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
         assert_eq!(body["error"], "invalid_input");
     }
+    let mut misspelled = choice(json!(null), json!([]));
+    misspelled["hidden_issuers"] = json!(["one"]);
+    let (status, _, body) = put(Some("W/\"0\""), misspelled).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_input");
+    assert_eq!(body["field"], "body");
+    let reason = body["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("unknown field `hidden_issuers`"),
+        "{reason}"
+    );
 
     let wanted = choice(json!("one"), json!(["two", "two"]));
     let (status, _, _) = put(None, wanted.clone()).await;
@@ -569,6 +580,12 @@ async fn connect_choice_is_validated_revisioned_and_audited() {
             "after": choice(json!("one"), json!(["two"])),
         })]
     );
+
+    // The body of a GET can be sent back unchanged.
+    let (status, _, body) = put(Some("W/\"1\""), saved.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["default_issuer_id"], saved["default_issuer_id"]);
+    assert_eq!(body["hidden_issuer_ids"], saved["hidden_issuer_ids"]);
 }
 
 #[tokio::test]
@@ -1098,6 +1115,12 @@ async fn unknown_and_null_fields_are_refused_and_change_nothing() {
         (
             json!({ "jit_template": { "allowed_model": ["claude-*"] } }),
             Some("allowed_model"),
+        ),
+        (
+            json!({ "jit_template": { "default_limits": [
+                { "kind": "requests", "window_secs": 60, "cap_micros": 1, "model": "claude-*" }
+            ] } }),
+            Some("model"),
         ),
         (json!({ "match_claims": { "groups_any": null } }), None),
         (json!({ "match_claims": { "audiences_any": null } }), None),

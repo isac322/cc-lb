@@ -37,8 +37,8 @@ enum AdminCliError {
     MissingToken,
     #[error("admin request failed")]
     Request(#[source] reqwest::Error),
-    #[error("admin API returned HTTP status {0}")]
-    HttpStatus(StatusCode),
+    #[error("admin API returned HTTP status {status}{detail}")]
+    HttpStatus { status: StatusCode, detail: String },
     #[error("failed to write admin response: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid credential JSON: {0}")]
@@ -83,7 +83,7 @@ async fn run_admin(base_url: &str, command: AdminCommand) -> Result<(), AdminCli
                 .send()
                 .await
                 .map_err(AdminCliError::Request)?;
-            check_admin_status(response)?
+            check_admin_status(response).await?
         }
         AdminCommand::Upstreams {
             command: AdminUpstreamsCommand::List,
@@ -134,15 +134,24 @@ impl<'a> AdminApi<'a> {
         if let Some(body) = body {
             request = request.json(body);
         }
-        check_admin_status(request.send().await.map_err(AdminCliError::Request)?)
+        check_admin_status(request.send().await.map_err(AdminCliError::Request)?).await
     }
 }
 
-fn check_admin_status(response: reqwest::Response) -> Result<reqwest::Response, AdminCliError> {
-    if !response.status().is_success() {
-        return Err(AdminCliError::HttpStatus(response.status()));
+async fn check_admin_status(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, AdminCliError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
     }
-    Ok(response)
+    // The admin API names what it refused and never repeats a credential. A
+    // page that a proxy in between answers with is not JSON and is left out.
+    let detail = match response.json::<Value>().await {
+        Ok(body) => format!(": {body}"),
+        Err(_) => String::new(),
+    };
+    Err(AdminCliError::HttpStatus { status, detail })
 }
 
 #[derive(Deserialize)]
@@ -210,20 +219,6 @@ async fn import_upstream_credential(
     let oauth = credential.subresource == "oauth-credential";
     let enable_warmup = oauth && defer_oauth_import_warmup(&mut spec, existing.is_none());
     let (upstream, wrote_spec) = if let Some(upstream) = existing {
-        spec.retain(|field, value| match field.as_str() {
-            "name"
-            | "location"
-            | "express"
-            | "api_version"
-            | "project_id"
-            | "enabled"
-            | "warmup_enabled"
-            | "warmup_dialect_plugin"
-            | "workspace_id" => !value.is_null(),
-            "clear_workspace_id" => value.as_bool() != Some(false),
-            "skip_preflight" => !value.is_null(),
-            _ => false,
-        });
         if spec.is_empty() {
             (upstream, false)
         } else {
@@ -390,6 +385,11 @@ fn split_credential(
             "oauth-credential"
         }
         (None, Some(key), None, None) => {
+            if !key.is_string() {
+                return Err(AdminCliError::InvalidInput(
+                    "api_key_value must be a string",
+                ));
+            }
             body.insert("api_key_value".to_owned(), key);
             move_field(spec, &mut body, "workspace_id");
             if !create {

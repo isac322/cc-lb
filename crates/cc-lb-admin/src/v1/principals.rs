@@ -9,10 +9,10 @@ use cc_lb_control::AuditPayload;
 use cc_lb_domain::{OpenaiOauthCompatOverride, TerminalStrategy};
 use cc_lb_storage_api::principal::Limit;
 use cc_lb_storage_api::{
-    CacheKeepaliveConfig, PrincipalCreate, PrincipalKind, PrincipalRecord, PrincipalStore,
-    PrincipalUpdate, StorageError,
+    CacheKeepaliveConfig, LimitInput, PrincipalCreate, PrincipalKind, PrincipalRecord,
+    PrincipalStore, PrincipalUpdate, StorageError,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -23,6 +23,7 @@ use crate::{
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
     rbac::routes::ProtectedRouter,
+    routes::validation_failed,
 };
 
 const DEFAULT_LIMIT: usize = 100;
@@ -69,23 +70,30 @@ struct CreatePrincipalBody {
     #[serde(default)]
     allowed_upstreams: Vec<Uuid>,
     #[serde(default)]
-    default_limits: Vec<Limit>,
+    default_limits: Vec<LimitInput>,
     #[serde(default)]
     openai_oauth_compat: Option<OpenaiOauthCompatOverride>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdatePrincipalBody {
     name: Option<String>,
     allowed_models: Option<Vec<String>>,
     allowed_upstreams: Option<Vec<Uuid>>,
-    default_limits: Option<Vec<Limit>>,
+    default_limits: Option<Vec<LimitInput>>,
     #[serde(
         default,
         deserialize_with = "deserialize_double_option",
         skip_serializing_if = "Option::is_none"
     )]
     openai_oauth_compat: Option<Option<OpenaiOauthCompatOverride>>,
+    // The rest lets the body of a GET be sent back. Only the stored values are accepted.
+    id: Option<Uuid>,
+    kind: Option<PrincipalKind>,
+    enabled: Option<bool>,
+    #[serde(rename = "revision")]
+    _revision: Option<IgnoredAny>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -105,14 +113,19 @@ struct CacheKeepaliveBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AllowedModelsBody {
     models: Vec<String>,
     expected_revision: u64,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RouterTerminalBody {
     strategy: String,
+    // Part of the GET body; `If-Match` decides.
+    #[serde(rename = "revision")]
+    _revision: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Serialize)]
@@ -166,14 +179,15 @@ async fn create_principal(
         Ok(raw) => raw,
         Err(error) => return error.into_response(),
     };
-    let body: CreatePrincipalBody = match parse_principal_body(raw) {
+    let body: CreatePrincipalBody = match parse_principal_body(&raw) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
-    if let Err(error) = cc_lb_storage_api::validate_limits("default_limits", &body.default_limits) {
+    let default_limits: Vec<_> = body.default_limits.into_iter().map(Limit::from).collect();
+    if let Err(error) = cc_lb_storage_api::validate_limits("default_limits", &default_limits) {
         return storage_error(error);
     }
     let name = body.name.clone();
@@ -183,7 +197,7 @@ async fn create_principal(
         kind: body.kind,
         allowed_models: body.allowed_models,
         allowed_upstreams: body.allowed_upstreams,
-        default_limits: body.default_limits,
+        default_limits,
         cache_keepalive: None,
         openai_oauth_compat: body.openai_oauth_compat,
     };
@@ -285,19 +299,33 @@ async fn update_principal(
         Ok(raw) => raw,
         Err(error) => return error.into_response(),
     };
-    let body: UpdatePrincipalBody = match parse_principal_body(raw) {
+    let body: UpdatePrincipalBody = match parse_principal_body(&raw) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
     let Some(expected_revision) = if_match_revision(&headers) else {
         return error_response(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
     };
-    if let Some(limits) = body.default_limits.as_deref()
+    let fields_changed = update_fields_changed(&body);
+    let default_limits: Option<Vec<_>> = body
+        .default_limits
+        .map(|limits| limits.into_iter().map(Limit::from).collect());
+    if let Some(limits) = default_limits.as_deref()
         && let Err(error) = cc_lb_storage_api::validate_limits("default_limits", limits)
     {
         return storage_error(error);
     }
-    let fields_changed = update_fields_changed(&body);
+    if (body.id.is_some() || body.kind.is_some() || body.enabled.is_some())
+        && let Some(refusal) = refuse_changed_read_only_field(
+            &state,
+            &id,
+            expected_revision,
+            (body.id, body.kind, body.enabled),
+        )
+        .await
+    {
+        return refusal;
+    }
     let route = format!("/admin/v1/principals/{id}");
     update_principal_record(
         state,
@@ -308,7 +336,7 @@ async fn update_principal(
             name: body.name,
             allowed_models: body.allowed_models,
             allowed_upstreams: body.allowed_upstreams,
-            default_limits: body.default_limits,
+            default_limits,
             router_terminal_strategy: None,
             cache_keepalive: None,
             openai_oauth_compat: body.openai_oauth_compat,
@@ -317,6 +345,35 @@ async fn update_principal(
         identity,
     )
     .await
+}
+
+/// Refuses a value that PATCH does not write and that differs from the stored
+/// one. A missing or changed record is left to the update, which writes only
+/// at `expected_revision`, the revision compared here.
+async fn refuse_changed_read_only_field(
+    state: &AdminState,
+    id: &str,
+    expected_revision: u64,
+    (sent_id, kind, enabled): (Option<Uuid>, Option<PrincipalKind>, Option<bool>),
+) -> Option<axum::response::Response> {
+    let storage = state.storage.as_deref()?;
+    let record = match PrincipalStore::get_by_id(storage, id.parse().ok()?).await {
+        Ok(record) => record?,
+        Err(error) => return Some(storage_error(error)),
+    };
+    if record.deleted_at_unix_secs.is_some() || record.revision != expected_revision {
+        return None;
+    }
+    let message = if sent_id.is_some_and(|id| id != record.id) {
+        "`id` cannot be changed"
+    } else if kind.is_some_and(|kind| kind != record.kind) {
+        "`kind` cannot be changed"
+    } else if enabled.is_some_and(|enabled| enabled != record.enabled) {
+        "`enabled` cannot be changed here; use POST /admin/v1/principals/{id}/enable or /disable"
+    } else {
+        return None;
+    };
+    Some(validation_failed(StatusCode::UNPROCESSABLE_ENTITY, message))
 }
 
 pub(super) async fn update_cache_keepalive(
@@ -336,10 +393,16 @@ pub(super) async fn update_cache_keepalive(
     if has_non_null_llm_judge(&raw) {
         return unsupported_llm_judge_response();
     }
-    let body: CacheKeepaliveBody = match deserialize_principal_body(raw) {
+    let body: CacheKeepaliveBody = match deserialize_principal_body(&raw) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Some(field) = unknown_keepalive_field(&raw["cache_keepalive"], &body) {
+        return validation_failed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!("unknown field `{field}`"),
+        );
+    }
     let route = format!("/admin/v1/principals/{id}/cache-keepalive");
     update_principal_record(
         state,
@@ -911,7 +974,7 @@ impl axum::response::IntoResponse for PrincipalBodyError {
                 })),
             )
                 .into_response(),
-            Self::Validation { status, message } => validation_failed_response(status, message),
+            Self::Validation { status, message } => validation_failed(status, &message),
         }
     }
 }
@@ -926,8 +989,8 @@ fn extract_principal_json(
         })
 }
 
-fn parse_principal_body<T: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
+fn parse_principal_body<'de, T: Deserialize<'de>>(
+    value: &'de serde_json::Value,
 ) -> Result<T, PrincipalBodyError> {
     if value.get("cache_keepalive").is_some() {
         return Err(PrincipalBodyError::KeepaliveMoved);
@@ -935,10 +998,10 @@ fn parse_principal_body<T: serde::de::DeserializeOwned>(
     deserialize_principal_body(value)
 }
 
-fn deserialize_principal_body<T: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
+fn deserialize_principal_body<'de, T: Deserialize<'de>>(
+    value: &'de serde_json::Value,
 ) -> Result<T, PrincipalBodyError> {
-    serde_json::from_value(value).map_err(|error| PrincipalBodyError::Validation {
+    T::deserialize(value).map_err(|error| PrincipalBodyError::Validation {
         status: StatusCode::UNPROCESSABLE_ENTITY,
         message: error.to_string(),
     })
@@ -963,21 +1026,25 @@ fn unsupported_llm_judge_response() -> axum::response::Response {
         .into_response()
 }
 
-fn validation_failed_response(status: StatusCode, message: String) -> axum::response::Response {
-    let field = message
-        .split('`')
-        .nth(1)
-        .filter(|field| !field.is_empty())
-        .map(ToOwned::to_owned);
-    (
-        status,
-        Json(json!({
-            "error": "validation_failed",
-            "field": field,
-            "message": message,
-        })),
-    )
-        .into_response()
+/// The first sent field that the configuration does not have. `CacheKeepaliveConfig`
+/// also reads stored rows and ignores such a field. It serializes every field it
+/// knows, so the comparison needs no list of names.
+fn unknown_keepalive_field<'a>(
+    sent: &'a serde_json::Value,
+    body: &CacheKeepaliveBody,
+) -> Option<&'a str> {
+    let known = serde_json::to_value(body.cache_keepalive.as_ref()?).ok()?;
+    let fields =
+        |sent: &'a serde_json::Value| sent.as_object().into_iter().flat_map(|map| map.keys());
+    fields(sent)
+        .find(|field| known.get(field.as_str()).is_none())
+        .or_else(|| {
+            fields(&sent["classifier"]).find(|field| {
+                // A null `llm_judge` is accepted; any other was refused before.
+                known["classifier"].get(field.as_str()).is_none() && *field != "llm_judge"
+            })
+        })
+        .map(String::as_str)
 }
 
 fn principal_kind_name(kind: PrincipalKind) -> &'static str {
