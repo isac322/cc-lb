@@ -417,6 +417,9 @@ fn split_credential(
                 }
             }
             body.insert("vertex_credential_type".to_owned(), cred_type);
+            if !create {
+                move_field(spec, &mut body, "vertex_credential_type");
+            }
             body.insert("google_credential".to_owned(), google);
             move_field(spec, &mut body, "skip_preflight");
             "google-credential"
@@ -448,8 +451,31 @@ fn split_credential(
                 }
                 return Ok(None);
             }
+            // On Vertex, `project_id` is a setting of the upstream; the
+            // credential route calls it `vertex_project_id`.
+            let google = matches!(
+                wif.pointer("/exchange/kind").and_then(Value::as_str),
+                Some("google_sts" | "google_direct_metadata")
+            );
+            if !google {
+                move_field(spec, &mut body, "project_id");
+            }
+            // The server checks the list against the location written with it.
+            if !spec.contains_key("location") {
+                move_field(spec, &mut body, "fallback_locations");
+            }
+            for field in [
+                "openai_org_id",
+                "clear_openai_org_id",
+                "clear_project_id",
+                "vertex_project_id",
+                "vertex_location",
+                "skip_preflight",
+                "allow_unverified",
+            ] {
+                move_field(spec, &mut body, field);
+            }
             body.insert("wif_config".to_owned(), wif);
-            move_field(spec, &mut body, "skip_preflight");
             "wif-credential"
         }
         (None, None, None, None) if base_url.is_some() || clear_base_url => "destination",
