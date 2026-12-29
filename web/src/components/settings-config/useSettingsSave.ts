@@ -9,6 +9,7 @@ import {
 } from '../../lib/api';
 import {
   ANTIGRAVITY_CLIENT_SECRET_PATH,
+  configSettingName,
   normalizeConfigDraft,
 } from '../../lib/configEditorModel';
 import { serverSentence } from '../../lib/errors';
@@ -29,7 +30,11 @@ import {
 } from './draftStore';
 import { updateSettingsMarker } from './marker';
 import { isJsonObject, isSameJson } from './schema';
-import { listChanges, reportIsValid } from './settingRows';
+import {
+  ADMIN_PROVIDERS_PATH,
+  listChanges,
+  reportIsValid,
+} from './settingRows';
 
 export type SaveStage = 'draft' | 'check' | 'write' | 'download' | 'discard';
 
@@ -73,6 +78,22 @@ function reportFrom(error: unknown): ConfigValidationReport | null {
   return null;
 }
 
+/** Names the setting that the server lets only the deployment change. */
+function deploymentOwnedSentence(error: unknown): string | undefined {
+  if (
+    !(error instanceof ApiError) ||
+    error.code !== 'deployment_owned_config' ||
+    !isJsonObject(error.body) ||
+    typeof error.body.field !== 'string'
+  )
+    return undefined;
+  const { field } = error.body;
+  const name = configSettingName(
+    field === 'admin.auth' ? ADMIN_PROVIDERS_PATH : field,
+  );
+  return `${name} (${field}) cannot be changed here. Undo that change, or make it in the config file on the server.`;
+}
+
 /** The session a save began in is over; nothing of it may go on. */
 class SessionEnded extends Error {}
 
@@ -109,7 +130,6 @@ export function useSettingsSave(
   const [stage, setStage] = useState<SaveStage | null>(null);
   const [problem, setProblem] = useState<SaveProblem | null>(null);
   const [reviewing, setReviewing] = useState(false);
-  const [lockoutRequired, setLockoutRequired] = useState(false);
   const running = useRef(false);
 
   const refresh = () =>
@@ -133,16 +153,10 @@ export function useSettingsSave(
       const report = reportFrom(error);
       const state = currentDraft();
       if (report && state) reportReceived(report, state.replacements);
-      if (
-        error instanceof ApiError &&
-        error.code === 'self_lockout_confirmation_required'
-      )
-        setLockoutRequired(true);
-      else
-        setProblem({
-          stage: reached,
-          message: serverSentence(error),
-        });
+      setProblem({
+        stage: reached,
+        message: deploymentOwnedSentence(error) ?? serverSentence(error),
+      });
       // A conflict shows itself once the newer version is here.
       if (error instanceof ApiError && error.status === 409) void refresh();
     } finally {
@@ -245,12 +259,8 @@ export function useSettingsSave(
     stage,
     problem,
     reviewing,
-    lockoutRequired,
     clearProblem: () => setProblem(null),
-    closeReview: () => {
-      setReviewing(false);
-      setLockoutRequired(false);
-    },
+    closeReview: () => setReviewing(false),
     /** Shows the changes and their problems as they are, without a check. */
     showProblems: () => {
       setProblem(null);
@@ -280,7 +290,7 @@ export function useSettingsSave(
       if (!stopAtLocalErrors()) void download();
     },
     downloadStored: () => void downloadStored(),
-    write: (acknowledged: boolean, count: number) =>
+    write: (count: number) =>
       void run(async (enter) => {
         const state = currentDraft();
         if (!state || !data) return;
@@ -290,7 +300,6 @@ export function useSettingsSave(
             expected_revision: state.revision,
             expected_fingerprint: data.file.fingerprint,
             ...secretFields(state.replacements),
-            confirm_self_lockout: acknowledged,
           }),
         );
         updateSettingsMarker({ savedAtUnixSecs: saved.saved_at_unix_secs });
@@ -299,7 +308,6 @@ export function useSettingsSave(
         );
         if (latest) restartFrom(latest);
         setReviewing(false);
-        setLockoutRequired(false);
         onWritten();
         toast.success(
           `${count} ${count === 1 ? 'change' : 'changes'} saved. Restart cc-lb to apply ${count === 1 ? 'it' : 'them'}.`,

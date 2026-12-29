@@ -34,6 +34,39 @@ Use PostgreSQL. A build that also includes SQLite accepts it, but separate files
 
 Keep at least one `proxy-worker` or `worker` running. Without one, requests to a subscription with an expired token can wait up to 60 seconds.
 
+## Restrict the published ports
+
+This example is for a trusted machine. It publishes every port on all interfaces: the Admin API (`9090`), the metrics of each service (`9091` to `9093`), and PostgreSQL (`5432`) with the default user and password `cc_lb`. Docker's own firewall rules can let these ports through a host firewall such as `ufw`.
+
+On a machine that others can reach, save this as `docker-compose.local.yml` beside the example. It keeps the two proxy ports public, binds admin and metrics to the host itself, and does not publish PostgreSQL; the services still reach it inside the Compose network.
+
+```yaml
+services:
+  postgres:
+    ports: !reset []
+  proxy-a:
+    ports: !override
+      - "8080:8080"
+      - "127.0.0.1:9091:9091"
+  proxy-b:
+    ports: !override
+      - "8081:8080"
+      - "127.0.0.1:9092:9091"
+  admin:
+    ports: !override
+      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:9093:9091"
+```
+
+Check the result, then start the stack with both files:
+
+```bash
+docker compose -f docker-compose.split.yml -f docker-compose.local.yml config
+docker compose -f docker-compose.split.yml -f docker-compose.local.yml up --build
+```
+
+Pass both files to every later command, including `down`. Without `!override` and `!reset`, Compose adds these ports to the published ones instead of replacing them; both tags need Docker Compose 2.24.4 or later.
+
 ## Building Individual Image Targets
 
 Run these from the repository root:

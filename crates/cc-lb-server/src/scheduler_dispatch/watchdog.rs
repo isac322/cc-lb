@@ -64,6 +64,7 @@ impl SchedulerDispatch {
                     upstream_id: upstream.id,
                     expected_generation: upstream.oauth_token_generation,
                     expected_expires_at_unix_secs: bundle.expires_at_unix_secs,
+                    refresh_due_at_unix_secs: bundle.refresh_due_at_unix_secs(),
                     is_anthropic_oauth: upstream.kind == UpstreamKind::AnthropicOauth,
                 });
             }
@@ -397,6 +398,7 @@ mod tests {
             access_token: "access".to_owned(),
             refresh_token: "refresh".to_owned(),
             expires_at_unix_secs: 1_900_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: Some("project".to_owned()),

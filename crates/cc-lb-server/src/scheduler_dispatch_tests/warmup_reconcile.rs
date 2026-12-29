@@ -55,6 +55,7 @@ async fn create_oauth_upstream_at(
         access_token: "reconcile-access".to_owned(),
         refresh_token: "reconcile-refresh".to_owned(),
         expires_at_unix_secs: now_unix_secs() + 3_600,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: Some("reconcile-account".to_owned()),
         project_id: Some("reconcile-project".to_owned()),

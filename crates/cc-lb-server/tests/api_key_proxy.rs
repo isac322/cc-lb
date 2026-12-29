@@ -159,6 +159,7 @@ impl ProxyHarness {
                 project_id: None,
                 oauth_profile: Default::default(),
                 expires_at_unix_secs: u64::MAX / 2,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,

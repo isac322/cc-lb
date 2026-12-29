@@ -18,8 +18,6 @@ use crate::warmup::request::{
 
 use super::SchedulerDispatch;
 
-const TOKEN_REFRESH_LOOKAHEAD_SECS: u64 = 60;
-
 pub(in crate::scheduler_dispatch) struct WarmupDispatchAttempt {
     pub(super) dispatch_kind: WarmupDispatchKind,
     pub(in crate::scheduler_dispatch) result: WarmupDispatchResult,
@@ -82,10 +80,7 @@ impl SchedulerDispatch {
             return Ok(false);
         }
         let bundle = decrypt_bundle(upstream, self.aead.as_ref())?;
-        Ok(bundle
-            .expires_at_unix_secs
-            .saturating_sub(TOKEN_REFRESH_LOOKAHEAD_SECS)
-            <= unix_secs(self.clock.now()))
+        Ok(bundle.needs_refresh_before_use(unix_secs(self.clock.now())))
     }
 
     pub(super) async fn force_refresh_oauth_token(

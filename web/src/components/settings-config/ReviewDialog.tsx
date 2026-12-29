@@ -50,9 +50,9 @@ export function ReviewDialog({
   const count = changes.length;
   const noun = count === 1 ? 'change' : 'changes';
   const errors = issues.filter((issue) => issue.severity === 'error');
-  const signInChanges =
-    save.lockoutRequired ||
-    changes.some((change) => change.path === ADMIN_PROVIDERS_PATH);
+  const signInChanges = changes.some(
+    (change) => change.path === ADMIN_PROVIDERS_PATH,
+  );
   const needsTick = writable && signInChanges && !acknowledged;
   const busy = save.stage === 'write' || save.stage === 'download';
   useOverlayHistory(save.reviewing, () => {
@@ -100,7 +100,7 @@ export function ReviewDialog({
                 disabled={reason !== null}
                 aria-describedby={reason ? reasonId : undefined}
                 loading={busy}
-                onClick={() => save.write(signInChanges && acknowledged, count)}
+                onClick={() => save.write(count)}
               >
                 {signInChanges
                   ? 'Save and accept lockout risk'

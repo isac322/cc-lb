@@ -28,7 +28,7 @@ use cc_lb_oauth_protocol::{
     xai_identity_from_token,
 };
 use cc_lb_scheduler::error::SchedulerError;
-use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
+use cc_lb_scheduler::jobs::oauth_refresh::{OAuthRefreshJob, OAuthRefreshTimes};
 use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollCronJob;
 use cc_lb_scheduler::worker::{AdaptiveJob, CronJob, SchedulerPushTask};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamWarmupDialectPlugin};
@@ -210,6 +210,7 @@ impl OAuthProvider {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StartRequest {
     #[serde(default)]
     provider: OAuthProvider,
@@ -274,6 +275,7 @@ struct DraftStartResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompleteRequest {
     state_token: String,
     #[serde(default)]
@@ -281,6 +283,7 @@ struct CompleteRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateFromDraftRequest {
     state_token: String,
     name: String,
@@ -1296,6 +1299,7 @@ async fn complete_oauth_draft_at(
             // Always the lifetime the token endpoint granted; the requested
             // lifetime is never substituted.
             expires_at_unix_secs: credentials.expires_at,
+            issued_at_unix_secs: credentials.issued_at_unix_secs,
             refresh_token_expires_at_unix_secs: credentials.refresh_token_expires_at_unix_secs,
             account_id: account_identity.account_id.clone().or_else(|| {
                 (!provider.uses_leased_device_flow())
@@ -1995,6 +1999,7 @@ async fn complete_oauth(
         // Always the lifetime the token endpoint granted; the requested
         // lifetime is never substituted.
         expires_at_unix_secs: credentials.expires_at,
+        issued_at_unix_secs: credentials.issued_at_unix_secs,
         refresh_token_expires_at_unix_secs: credentials.refresh_token_expires_at_unix_secs,
         account_id: None,
         project_id: None,
@@ -2037,7 +2042,7 @@ async fn complete_oauth(
     let post_commit_tracker = state.post_commit_tracker.clone();
     match complete_after_commit(&post_commit_tracker, async move {
         if let Err(error) =
-            seed_oauth_reconnect_tasks(&state, &updated, bundle.expires_at_unix_secs).await
+            seed_oauth_reconnect_tasks(&state, &updated, OAuthRefreshTimes::of(&bundle)).await
         {
             // The new credential is committed even though seeding failed;
             // keep routing in step before returning the seed error.
@@ -2583,7 +2588,7 @@ fn scheduler_error_response(error: &SchedulerError) -> Response {
 pub(super) async fn seed_oauth_reconnect_tasks(
     state: &AdminState,
     upstream: &UpstreamRecord,
-    expires_at_unix_secs: u64,
+    refresh_times: OAuthRefreshTimes,
 ) -> Result<(), SchedulerError> {
     let Some(scheduler) = state.scheduler.as_ref() else {
         return Ok(());
@@ -2597,7 +2602,7 @@ pub(super) async fn seed_oauth_reconnect_tasks(
     if !upstream.oauth_never_refresh {
         let task = oauth_reconnect_refresh_task(
             upstream.id,
-            expires_at_unix_secs,
+            refresh_times,
             upstream.oauth_token_generation,
         );
         match scheduler.push_adaptive_task(task).await {
@@ -2617,15 +2622,16 @@ pub(super) async fn seed_oauth_reconnect_tasks(
 
 fn oauth_reconnect_refresh_task(
     upstream_id: Uuid,
-    expires_at_unix_secs: u64,
+    refresh_times: OAuthRefreshTimes,
     generation: u64,
 ) -> SchedulerPushTask<AdaptiveJob> {
+    let expires_at_unix_secs = refresh_times.expires_at_unix_secs;
     let job = OAuthRefreshJob::for_credential(upstream_id, generation, expires_at_unix_secs);
     let idempotency_key = job.generation_idempotency_key(generation, expires_at_unix_secs);
     SchedulerPushTask {
         args: AdaptiveJob::OAuthRefresh(job),
         idempotency_key: Some(idempotency_key),
-        run_at_unix_secs: Some(OAuthRefreshJob::run_at_for_expires_at(expires_at_unix_secs)),
+        run_at_unix_secs: Some(refresh_times.due_at_unix_secs),
         max_attempts: None,
     }
 }
@@ -3867,6 +3873,7 @@ async fn complete_provider_oauth(
         old_bundle.access_token = credentials.access_token;
         old_bundle.refresh_token = credentials.refresh_token;
         old_bundle.expires_at_unix_secs = credentials.expires_at;
+        old_bundle.issued_at_unix_secs = credentials.issued_at_unix_secs;
         old_bundle.refresh_token_expires_at_unix_secs =
             credentials.refresh_token_expires_at_unix_secs;
         old_bundle.account_id = Some(new_account);
@@ -3953,7 +3960,7 @@ async fn complete_provider_oauth(
             }
         }
         if let Err(error) =
-            seed_oauth_reconnect_tasks(state, &updated, old_bundle.expires_at_unix_secs).await
+            seed_oauth_reconnect_tasks(state, &updated, OAuthRefreshTimes::of(&old_bundle)).await
         {
             rebuild_after_committed_failure(state, "oauth reconnect scheduler seeding").await;
             return scheduler_error_response(&error);
@@ -4395,6 +4402,7 @@ async fn poll_xai_device(
             access_token: tokens.access_token,
             refresh_token,
             expires_at: now.saturating_add(tokens.expires_in),
+            issued_at_unix_secs: Some(now),
             refresh_token_expires_at_unix_secs: tokens
                 .refresh_token_expires_in
                 .map(|duration| now.saturating_add(duration)),
@@ -5113,6 +5121,7 @@ mod tests {
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
             expires_at_unix_secs: tokens.expires_at,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: tokens.refresh_token_expires_at_unix_secs,
             account_id: identity.account_id.clone(),
             project_id: None,
@@ -5321,6 +5330,7 @@ mod tests {
             access_token: "old-access".to_owned(),
             refresh_token: "old-refresh".to_owned(),
             expires_at_unix_secs: 200,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("same-subject".to_owned()),
             project_id: None,

@@ -71,7 +71,7 @@ async fn keepalive_requires_its_own_route_and_preserves_other_principal_fields()
             "PATCH",
             &uri,
             revision,
-            json!({"name": "forbidden-rename", "cache_keepalive": keepalive}),
+            json!({"name": "forbidden-rename", "cache_keepalive": keepalive, "nam": "unknown"}),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
@@ -178,4 +178,57 @@ async fn cache_keepalive_put_rejects_non_null_llm_judge() {
             .get("llm_judge")
             .is_none()
     );
+}
+
+/// A dropped `max_refreshes` would store the default of four refreshes.
+#[tokio::test]
+async fn put_refuses_unknown_nested_fields() {
+    use cc_lb_storage_api::PrincipalStore;
+
+    let (_dir, storage) = temp_storage().await;
+    let state = test_state(Config::default(), Some(storage.clone()));
+    let (uri, revision) = create_principal(&state, "kp-strict").await;
+    let keepalive_uri = format!("{uri}/cache-keepalive");
+    let config = json!({ "cache_keepalive": { "enabled": true, "max_refreshes_per_session": 2 } });
+    let (status, stored) = mutate(&state, "PUT", &keepalive_uri, revision, config).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let revision = revision + 1;
+
+    for (keepalive, field) in [
+        (
+            json!({ "enabled": true, "max_refreshes": 1 }),
+            "max_refreshes",
+        ),
+        (
+            json!({ "enabled": true, "max_refreshes": null }),
+            "max_refreshes",
+        ),
+        (
+            json!({ "enabled": true, "classifier": { "extra_tools": ["ask"] } }),
+            "extra_tools",
+        ),
+    ] {
+        let body = json!({ "cache_keepalive": keepalive });
+        let (status, refused) = mutate(&state, "PUT", &keepalive_uri, revision, body.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {refused}"
+        );
+        assert_eq!(refused["error"], "validation_failed", "{body}: {refused}");
+        assert_eq!(refused["field"], field, "{body}: {refused}");
+    }
+    let principal = storage.get_by_name("kp-strict").await.unwrap().unwrap();
+    assert_eq!(principal.revision, revision);
+    assert_eq!(
+        serde_json::to_value(&principal.cache_keepalive).unwrap(),
+        stored["cache_keepalive"]
+    );
+
+    // The configuration a GET returns can be sent back unchanged.
+    let (_, _, detail, _) = authed_json(app(state.clone()), "GET", &uri, None).await;
+    let unchanged = json!({ "cache_keepalive": detail["cache_keepalive"] });
+    let (status, body) = mutate(&state, "PUT", &keepalive_uri, revision, unchanged).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cache_keepalive"], detail["cache_keepalive"]);
 }

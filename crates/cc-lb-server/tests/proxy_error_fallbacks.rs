@@ -187,6 +187,7 @@ async fn readyz_with_oauth(
             access_token: "oauth-access".to_owned(),
             refresh_token: "oauth-refresh".to_owned(),
             expires_at_unix_secs: u64::MAX / 2,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,

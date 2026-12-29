@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -36,6 +36,7 @@ use cc_lb_quota::{
     UnifiedQuotaObservation, build_subscription_quota_samples, parse_anthropic_unified_headers,
 };
 use cc_lb_scheduler::error::SchedulerError;
+use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshTimes;
 use cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob;
 use cc_lb_scheduler::worker::{AdaptiveJob, SchedulerPushTask};
 use cc_lb_storage_api::upstream::{
@@ -82,7 +83,6 @@ use crate::{
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 const STORE_PAGE_LIMIT: usize = 1000;
-const METADATA_REFRESH_LOOKAHEAD_SECS: u64 = 60;
 const METADATA_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRE_NOW_REQUEST_TIMEOUT_SECS: u64 = 30;
 
@@ -320,6 +320,44 @@ impl CredentialFields {
     }
 }
 
+/// What no other field of the body took. serde does not support
+/// `deny_unknown_fields` next to `flatten`.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct UnknownFields(BTreeMap<String, serde::de::IgnoredAny>);
+
+impl UnknownFields {
+    fn reject(&self) -> Result<(), UpstreamError> {
+        match self.0.keys().next() {
+            Some(field) => Err(UpstreamError::UnknownField {
+                field: field.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Reads a plugin selection strictly. The stored type is lenient, so the
+/// `config_set` of a GET response would be ignored and the configuration lost.
+fn warmup_dialect_plugin_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<UpstreamWarmupDialectPlugin>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        wasm_registry_id: Uuid,
+        #[serde(default)]
+        config: serde_json::Value,
+        wire_version: Option<u8>,
+    }
+    let input = Option::<Input>::deserialize(deserializer)?;
+    Ok(input.map(|input| UpstreamWarmupDialectPlugin {
+        wasm_registry_id: input.wasm_registry_id,
+        config: input.config,
+        wire_version: input.wire_version,
+    }))
+}
+
 #[derive(Deserialize)]
 struct UpstreamCreateBody {
     name: String,
@@ -331,6 +369,7 @@ struct UpstreamCreateBody {
     vertex_credential_type: Option<VertexCredentialType>,
     project_id: Option<String>,
     warmup_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "warmup_dialect_plugin_input")]
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
     workspace_id: Option<String>,
     #[serde(default)]
@@ -343,6 +382,8 @@ struct UpstreamCreateBody {
     allow_unverified: bool,
     #[serde(flatten)]
     forbidden: CredentialFields,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +397,7 @@ struct UpstreamUpdateBody {
     project_id: Option<String>,
     enabled: Option<bool>,
     warmup_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "warmup_dialect_plugin_input")]
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
     /// Missing or explicit `null` preserves the workspace.
     workspace_id: Option<String>,
@@ -365,11 +407,16 @@ struct UpstreamUpdateBody {
     openai_org_id: Option<String>,
     #[serde(default)]
     clear_openai_org_id: bool,
+    /// Removes the project of an OpenAI WIF upstream.
+    #[serde(default)]
+    clear_project_id: bool,
     /// Store a workspace or project change without probing.
     #[serde(default)]
     skip_preflight: bool,
     #[serde(flatten)]
     forbidden: CredentialFields,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 #[derive(Deserialize)]
@@ -438,6 +485,9 @@ struct ImportedOAuthBundle {
     #[serde(default)]
     refresh_token: String,
     expires_at_unix_secs: u64,
+    /// Only a token exchange knows it.
+    #[serde(skip)]
+    issued_at_unix_secs: Option<u64>,
     refresh_token_expires_at_unix_secs: Option<u64>,
     account_id: Option<String>,
     project_id: Option<String>,
@@ -629,6 +679,10 @@ pub(crate) enum UpstreamError {
         field: String,
         reason: String,
     },
+    /// A field that the route does not accept.
+    UnknownField {
+        field: String,
+    },
     NameConflict {
         name: String,
         existing_id: Uuid,
@@ -698,7 +752,9 @@ impl UpstreamError {
             Self::BadRequest { .. }
             | Self::InvalidInput { .. }
             | Self::WifPreflightFailed { .. } => StatusCode::BAD_REQUEST,
-            Self::WifStage3Unverified { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::WifStage3Unverified { .. } | Self::UnknownField { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::MissingIfMatch => StatusCode::PRECONDITION_REQUIRED,
             Self::StaleRevision { .. }
             | Self::NameConflict { .. }
@@ -741,6 +797,7 @@ impl UpstreamError {
             Self::MissingIfMatch => "if_match_required",
             Self::StaleRevision { .. } => "stale_revision",
             Self::InvalidInput { .. } => "invalid_input",
+            Self::UnknownField { .. } => "validation_failed",
             Self::NameConflict { .. } => "upstream_name_conflict",
             Self::Conflict { .. } => "conflict",
             Self::NotOauthUpstream => "not_oauth_upstream",
@@ -818,6 +875,10 @@ impl IntoResponse for UpstreamError {
                 Json(json!({ "error": "invalid_input", "field": field, "reason": reason })),
             )
                 .into_response(),
+            Self::UnknownField { field } => crate::routes::validation_failed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!("unknown field `{field}`"),
+            ),
             Self::NameConflict { name, existing_id } => (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1134,6 +1195,7 @@ async fn create_upstream(
         body.forbidden.credential_mode = false;
         body.forbidden.reject()?;
     }
+    body.unknown.reject()?;
     let storage = storage(&state)?;
     let kind = body.kind;
     match (kind, body.vertex_credential_type, is_wif_create) {
@@ -1657,7 +1719,7 @@ where
 
     let bundle = decrypt_oauth_bundle(&state, &upstream)?;
     let now = cc_lb_clock::unix_secs(state.clock.now());
-    if bundle.expires_at_unix_secs <= now.saturating_add(METADATA_REFRESH_LOOKAHEAD_SECS) {
+    if bundle.needs_refresh_before_use(now) {
         return Err(UpstreamError::StaleOAuthCredential);
     }
     let user_agent = metadata_user_agent(storage.as_ref()).await?;
@@ -2941,7 +3003,25 @@ async fn update_upstream(
     Json(body): Json<UpstreamUpdateBody>,
 ) -> Result<Response, UpstreamError> {
     body.forbidden.reject()?;
+    body.unknown.reject()?;
     let current = upstream_for_write(&state, &id, &headers).await?;
+    let is_openai_wif = current.kind == UpstreamKind::OpenaiApiKey
+        && current.credential_mode == cc_lb_domain::CredentialMode::Wif;
+    if body.clear_project_id {
+        if body.project_id.is_some() {
+            return Err(UpstreamError::BadRequest {
+                error: "conflicting_project_id",
+                detail: "provide either project_id or clear_project_id, not both".to_owned(),
+            });
+        }
+        if !is_openai_wif {
+            return Err(UpstreamError::InvalidInput {
+                field: "project_id".to_owned(),
+                reason: "clear_project_id applies only to openai_api_key upstreams in WIF mode"
+                    .to_owned(),
+            });
+        }
+    }
     validate_workspace_fields(
         current.kind,
         body.workspace_id.as_deref(),
@@ -3006,7 +3086,7 @@ async fn update_upstream(
 
     let mut vertex_check = None;
     let mut oauth_tokens = None;
-    let mut oauth_expires_at = None;
+    let mut oauth_refresh_times = None;
     let api_key = match current.kind {
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
             if !body.skip_preflight
@@ -3086,7 +3166,7 @@ async fn update_upstream(
                 let mut bundle = decrypt_oauth_bundle(&state, &current)?;
                 if bundle.project_id.as_deref() != Some(project_id) {
                     bundle.project_id = Some(project_id.to_owned());
-                    oauth_expires_at = Some(bundle.expires_at_unix_secs);
+                    oauth_refresh_times = Some(OAuthRefreshTimes::of(&bundle));
                     oauth_tokens = Some(encrypt_oauth_tokens(&state, current.id, &bundle)?);
                 }
             }
@@ -3120,10 +3200,9 @@ async fn update_upstream(
     } else {
         None
     };
-    let openai_wif_project_update = if current.kind == UpstreamKind::OpenaiApiKey
-        && current.credential_mode == cc_lb_domain::CredentialMode::Wif
-        && body.project_id.is_some()
-    {
+    let openai_wif_project_update = if body.clear_project_id {
+        Some(None)
+    } else if is_openai_wif && body.project_id.is_some() {
         configured_project_id(current.kind, body.project_id.as_deref())?.map(Some)
     } else {
         None
@@ -3156,7 +3235,7 @@ async fn update_upstream(
         },
         fields_changed,
         api_key.check,
-        ("", oauth_expires_at),
+        ("", oauth_refresh_times),
     )
     .await
 }
@@ -3630,7 +3709,7 @@ async fn install_upstream_oauth_credential(
     if let Some(target) = base_url.as_ref() {
         probe_oauth_destination(&state, current.kind, target.as_ref(), &bundle).await?;
     }
-    let oauth_expires_at = bundle.expires_at_unix_secs;
+    let oauth_refresh_times = OAuthRefreshTimes::of(&bundle);
     let oauth_tokens = encrypt_oauth_tokens(&state, current.id, &bundle)?;
     drop(bundle);
     let mut fields_changed = vec!["oauth_tokens"];
@@ -3648,7 +3727,7 @@ async fn install_upstream_oauth_credential(
         },
         fields_changed,
         None,
-        ("/oauth-credential", Some(oauth_expires_at)),
+        ("/oauth-credential", Some(oauth_refresh_times)),
     )
     .await
 }
@@ -3683,7 +3762,7 @@ async fn install_muse_credential(
         probe_oauth_destination(&state, current.kind, target.as_ref(), &import.bundle).await?;
     }
     let tokens = encrypt_oauth_tokens(&state, current.id, &import.bundle)?;
-    let expires_at = import.bundle.expires_at_unix_secs;
+    let refresh_times = OAuthRefreshTimes::of(&import.bundle);
     // `prepare_muse_import` rejects any other account than the stored one.
     let same_account = current.oauth_credentials.is_some();
     let (updated, response) = write_upstream_record(
@@ -3698,7 +3777,7 @@ async fn install_muse_credential(
         },
         vec!["oauth_tokens"],
         None,
-        ("/oauth-credential", Some(expires_at)),
+        ("/oauth-credential", Some(refresh_times)),
     )
     .await?;
     // A newer login may already own the upstream. Only the record this import
@@ -4041,7 +4120,7 @@ async fn write_upstream(
     update: UpstreamUpdate,
     fields_changed: Vec<&'static str>,
     check: Option<KeyCheck>,
-    route: (&'static str, Option<u64>),
+    route: (&'static str, Option<OAuthRefreshTimes>),
 ) -> Result<Response, UpstreamError> {
     write_upstream_record(
         state,
@@ -4064,7 +4143,7 @@ async fn write_upstream_record(
     mut update: UpstreamUpdate,
     mut fields_changed: Vec<&'static str>,
     check: Option<KeyCheck>,
-    (route_suffix, oauth_expires_at): (&'static str, Option<u64>),
+    (route_suffix, oauth_refresh_times): (&'static str, Option<OAuthRefreshTimes>),
 ) -> Result<(UpstreamRecord, Response), UpstreamError> {
     let storage = storage_arc(&state)?;
     let (old_host, new_host) = update.base_url.as_ref().map_or((None, None), |url| {
@@ -4118,9 +4197,9 @@ async fn write_upstream_record(
             let seeded = if matches!(
                 updated.kind,
                 UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-            ) && let Some(expires_at) = oauth_expires_at
+            ) && let Some(refresh_times) = oauth_refresh_times
             {
-                super::oauth::seed_oauth_reconnect_tasks(&state, &updated, expires_at).await
+                super::oauth::seed_oauth_reconnect_tasks(&state, &updated, refresh_times).await
             } else {
                 super::oauth::seed_oauth_bootstrap_tasks(&state, &updated).await
             };
@@ -4614,7 +4693,7 @@ pub(super) async fn fresh_enough_access_token(
             })
         };
     }
-    if bundle.expires_at_unix_secs > now.saturating_add(METADATA_REFRESH_LOOKAHEAD_SECS) {
+    if !bundle.needs_refresh_before_use(now) {
         return Ok(bundle.access_token);
     }
     let refresher = state
@@ -5050,7 +5129,7 @@ fn changed_fields(body: &UpstreamUpdateBody) -> Vec<&'static str> {
     if body.fallback_locations.is_some() {
         fields.push("fallback_locations");
     }
-    if body.project_id.is_some() {
+    if body.project_id.is_some() || body.clear_project_id {
         fields.push("project_id");
     }
     if body.openai_org_id.is_some() || body.clear_openai_org_id {
@@ -6067,6 +6146,7 @@ mod tests {
             access_token: "test-access-token".to_owned(),
             refresh_token: "test-refresh-token".to_owned(),
             expires_at_unix_secs: u64::MAX / 2,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: Some("test-project".to_owned()),
@@ -6282,6 +6362,7 @@ mod tests {
             access_token: "test-access-token".to_owned(),
             refresh_token: "test-refresh-token".to_owned(),
             expires_at_unix_secs: u64::MAX / 2,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,
@@ -7477,27 +7558,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_api_key_upstream_ignores_removed_api_key_env_field() {
-        let context = test_context().await;
-        let (status, shell) = create_upstream_response(
-            &context,
-            json!({
-                "name": "api-key-removed-env-field",
-                "kind": "anthropic_api_key",
-                "api_key_env": "CARGO_PKG_NAME",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{shell}");
-        let id = shell["id"].as_str().unwrap().parse().unwrap();
-        let stored = context.storage.get_by_id(id).await.unwrap().unwrap();
-        assert!(
-            stored.api_key_ciphertext.is_none(),
-            "spec creation must not load credentials from the environment"
-        );
-    }
-
-    #[tokio::test]
     async fn update_warmup_enabled_bootstraps_when_currently_null() {
         let context = test_context().await;
         let upstream =
@@ -7536,6 +7596,7 @@ mod tests {
             access_token: "test-access-token".to_owned(),
             refresh_token: "test-refresh-token".to_owned(),
             expires_at_unix_secs: u64::MAX / 2,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,

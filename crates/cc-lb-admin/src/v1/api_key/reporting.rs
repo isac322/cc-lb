@@ -23,6 +23,7 @@ use crate::{AdminState, rbac::routes::ProtectedRouter};
 const MAX_ADMINISTRATOR_KEY_BYTES: usize = 4096;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PutCredentialBody {
     /// Aliases keep the additive API tolerant of the names used by existing
     /// operators while the canonical field remains explicit.
@@ -40,6 +41,7 @@ struct CredentialMetadataResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PutOrgCredentialBody {
     #[serde(alias = "admin_key", alias = "api_key", alias = "key")]
     administrator_key: String,

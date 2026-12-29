@@ -467,3 +467,82 @@ async fn antigravity_replacement_populates_an_unset_secret_without_persisting_it
     let stored = storage.get_config_draft().await.unwrap().draft.unwrap();
     assert!(stored.pointer("/oauth/antigravity").is_none());
 }
+
+/// Before 3.0.0 the page confirmed a sign-in change in the save request.
+#[tokio::test]
+async fn requests_refuse_unknown_fields() {
+    let (dir, storage) = temp_storage().await;
+    let app = app_with_file(&dir, storage);
+    let send = async |method: &str, uri: &str, body: Option<serde_json::Value>| {
+        let (status, _, response, _) = authed_json(app.clone(), method, uri, body).await;
+        (status, response)
+    };
+    const EDITOR: &str = "/admin/v1/config/editor";
+    let (status, saved) = send(
+        "PUT",
+        "/admin/v1/config/draft",
+        Some(put_body(config_value(321), 0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let validate = json!({ "expected_revision": 1 });
+    let (status, report) = send("POST", "/admin/v1/config/draft/validate", Some(validate)).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let (_, editor) = send("GET", EDITOR, None).await;
+    let fingerprint = &editor["file"]["fingerprint"];
+    let secret = "postgres://user:misplaced-password@localhost/db";
+
+    for (method, path, body, field) in [
+        (
+            "PUT",
+            "draft",
+            json!({ "draft": {}, "expected_revision": 1, "revision": 1 }),
+            "revision",
+        ),
+        (
+            "POST",
+            "draft/validate",
+            json!({ "expected_revision": 1, "storage_url_replacment": secret }),
+            "storage_url_replacment",
+        ),
+        (
+            "POST",
+            "draft/download",
+            json!({ "expected_revision": 1, "storage_url_replacment": secret }),
+            "storage_url_replacment",
+        ),
+        (
+            "POST",
+            "save",
+            json!({
+                "expected_revision": 1,
+                "expected_fingerprint": fingerprint,
+                "storage_url_replacment": secret,
+            }),
+            "storage_url_replacment",
+        ),
+        (
+            "POST",
+            "save",
+            json!({
+                "expected_revision": 1,
+                "expected_fingerprint": fingerprint,
+                "confirm_self_lockout": true,
+            }),
+            "confirm_self_lockout",
+        ),
+    ] {
+        let (status, refused) = send(method, &format!("/admin/v1/config/{path}"), Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {refused}"
+        );
+        assert_eq!(refused["error"], "validation_failed", "{path}: {refused}");
+        assert_eq!(refused["field"], field, "{path}: {refused}");
+        assert!(!refused.to_string().contains("misplaced-password"));
+    }
+    assert_eq!(send("GET", EDITOR, None).await.1, editor);
+    let (_, history) = send("GET", "/admin/v1/config/history", None).await;
+    assert_eq!(history["entries"], json!([]));
+}

@@ -517,6 +517,7 @@ async fn codex_catalog_notify_and_reconcile_recover_without_rebuilding() {
             project_id: None,
             oauth_profile: Default::default(),
             expires_at_unix_secs: 4_100_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec![],
             never_refresh: true,

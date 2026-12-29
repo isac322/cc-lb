@@ -47,6 +47,28 @@ use `PUT /admin/v1/upstreams/{id}/destination` with the current `ETag` in
 to `upstream_credentials:update`. Ordinary upstream create and update reject
 both destination fields.
 
+JSON requests with a field that the route does not accept return `422` with
+`"error": "validation_failed"` and the name in `field`. Nothing is changed.
+`field` is `null` when a value has the wrong type.
+The routes for Google, OAuth, and WIF credentials, `/destination`, upstream
+links, the WIF checks, and `/federation/connect` return `400` instead. Imported
+OAuth token files, plugin configuration, and configuration drafts may hold any
+field.
+
+You can send the response of `GET /admin/v1/principals/{id}`, its
+`/router-terminal`, its `/allowed_models` (add `expected_revision`),
+`GET /admin/v1/plugins/registry/{id}`, or `GET /admin/v1/federation/connect`
+back to the write route of the same resource. Fields that the route cannot change must keep their current value.
+`revision`, and a plugin's `refcount`, `supported_providers`, `provider_hooks`,
+and `provider_hook_credential_kinds`, are ignored. To turn a principal on or
+off, use `POST /admin/v1/principals/{id}/enable` or `/disable`. Remove
+`cache_keepalive` from a principal before you send it back.
+
+An upstream response cannot be sent back. Send only the settings you want to
+change. `PATCH /admin/v1/plugins/registry/{id}` requires `label`; `null` clears it.
+On an OpenAI WIF upstream, `clear_project_id: true` removes the project from the
+reporting scope.
+
 Principal create and PATCH reject `cache_keepalive`. To set or clear it, send
 the `cache_keepalive` object or `null` to
 `PUT /admin/v1/principals/{id}/cache-keepalive` with the current principal
@@ -153,7 +175,7 @@ The three Responses input controls accept `drop`, `reject`, or `passthrough`. Th
 
 ## Warm-up
 
-`warmup_enabled` is accepted for OAuth upstreams of kind `anthropic_oauth`, `openai_oauth`, `gemini_oauth`, and `muse_oauth`. `POST /admin/v1/upstreams` and OAuth sign-in create these upstreams with warm-up enabled by default, except `muse_oauth`, where you must turn it on. API-key upstreams reject the field. Warm-up requires stored OAuth credentials; it does not send requests for disabled or credential-less upstreams.
+`warmup_enabled` is accepted for OAuth upstreams of kind `anthropic_oauth`, `openai_oauth`, `gemini_oauth`, and `muse_oauth`. `POST /admin/v1/upstreams` and OAuth sign-in create these upstreams with warm-up enabled by default, except `muse_oauth`, where you must turn it on. API-key upstreams reject the field. Warm-up requires stored OAuth credentials and `warmup_enabled`. It does not check `enabled`: to stop warm-up on an upstream that you turn off, set `warmup_enabled` to `false` too.
 
 The admin upstream detail exposes the Warm-up toggle, status, manual **Fire now** action, and history for supported OAuth upstreams. `warmup_dialect_plugin` is available for all four of these OAuth kinds; the plugin must export the upstream provider's shape hook.
 

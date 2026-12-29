@@ -207,6 +207,47 @@ async fn credit_grant_crud_usage_math_billing_stop_and_reported_repoll_regressio
     assert_eq!(put_org.body["organization_id"], "org-testOrg1234");
     assert_eq!(put_org.body["label"], "Personal Org");
 
+    // A dropped `lable` would clear the stored label.
+    for uri in [
+        "/admin/v1/openai/organization-credentials/org-testOrg1234",
+        "/admin/v1/openai/organization-credential",
+    ] {
+        let misspelled = harness
+            .request(
+                "PUT",
+                uri,
+                Some(json!({
+                    "administrator_key": "sk-admin-secret-value-0000",
+                    "lable": "x",
+                })),
+                None,
+            )
+            .await;
+        assert_eq!(
+            misspelled.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{uri}: {}",
+            misspelled.body
+        );
+        assert_eq!(misspelled.body["error"], "validation_failed", "{uri}");
+        assert_eq!(misspelled.body["field"], "lable", "{uri}");
+        assert!(
+            !misspelled
+                .body
+                .to_string()
+                .contains("sk-admin-secret-value")
+        );
+    }
+    let single = harness
+        .request(
+            "GET",
+            "/admin/v1/openai/organization-credential",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(single.body["status"], "not_configured", "{}", single.body);
+
     let list_org = harness
         .request(
             "GET",
@@ -216,7 +257,7 @@ async fn credit_grant_crud_usage_math_billing_stop_and_reported_repoll_regressio
         )
         .await;
     assert_eq!(list_org.status, StatusCode::OK, "{}", list_org.body);
-    assert_eq!(list_org.body["credentials"].as_array().unwrap().len(), 1);
+    assert_eq!(list_org.body["credentials"], json!([put_org.body]));
     assert!(!list_org.body.to_string().contains("sk-admin-secret-value"));
 
     let del_org = harness

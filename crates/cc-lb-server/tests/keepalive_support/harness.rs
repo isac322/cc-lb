@@ -225,6 +225,7 @@ impl Harness {
             access_token: "sk-ant-oat-test".to_owned(),
             refresh_token: "sk-ant-ort-test".to_owned(),
             expires_at_unix_secs: now + 86_400,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,

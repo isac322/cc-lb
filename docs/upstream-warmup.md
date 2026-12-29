@@ -28,7 +28,7 @@ Only the `antigravity` profile serves the Claude/GPT-OSS group. For a `gemini_cl
 
 An explicitly absent window is excluded. Accounts that report no five-hour limit, such as verified Claude Ultra and OpenAI Pro accounts, warm up on their weekly window.
 
-`warmup_enabled` defaults to `false` for `muse_oauth` and to `true` for the other three OAuth kinds created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. The flag covers every lane of the upstream. Disabled upstreams and upstreams without OAuth credentials do not send warm-up requests. API-key upstreams do not support warm-up. Use the admin API for the toggle, status, manual fire, and history.
+`warmup_enabled` defaults to `false` for `muse_oauth` and to `true` for the other three OAuth kinds created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. The flag covers every lane of the upstream. Upstreams with `warmup_enabled` off and upstreams without OAuth credentials do not send warm-up requests. Warm-up does not check `enabled`: an upstream that is turned off for routing still sends scheduled and manual warm-ups while `warmup_enabled` is on. The admin web turns both off together; an API client must set `warmup_enabled` to `false` as well. API-key upstreams do not support warm-up. Use the admin API for the toggle, status, manual fire, and history.
 
 ### Provider requests and models
 
@@ -134,7 +134,7 @@ WHERE kind IN ('anthropic_oauth', 'openai_oauth', 'gemini_oauth', 'muse_oauth')
 
 ## Manual fire
 
-Use `POST /admin/v1/upstreams/{id}/warmup/fire-now`. Manual fire uses the stored OAuth credential and the same quota checks as scheduled warm-up. Add `?lane=third_party` to warm a Gemini upstream's Claude/GPT-OSS group; the default is `primary`. A lane the upstream kind does not have returns `400 warmup_lane_unsupported`, and an unknown lane name returns `400 invalid_warmup_lane`. If the lane is ineligible, nothing is sent and the attempt is recorded as skipped with `quota_group_unavailable`.
+Use `POST /admin/v1/upstreams/{id}/warmup/fire-now`. Manual fire uses the stored OAuth credential and sends at once. Unlike scheduled warm-up, it does not check whether a window is already running or the weekly limit is used up. It sends nothing when `warmup_enabled` is off (`400 warmup_disabled`), when the upstream has no OAuth credential, or when the lane is ineligible. Add `?lane=third_party` to warm a Gemini upstream's Claude/GPT-OSS group; the default is `primary`. A lane the upstream kind does not have returns `400 warmup_lane_unsupported`, and an unknown lane name returns `400 invalid_warmup_lane`. If the lane is ineligible, nothing is sent and the attempt is recorded as skipped with `quota_group_unavailable`.
 
 ## Status and history
 

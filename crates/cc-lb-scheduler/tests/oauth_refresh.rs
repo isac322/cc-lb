@@ -4,7 +4,7 @@ use std::time::Duration;
 use cc_lb_scheduler::error::{Result, SchedulerError};
 use cc_lb_scheduler::jobs::metadata_refresh::MetadataRefreshJob;
 use cc_lb_scheduler::jobs::oauth_refresh::{
-    OAuthRefreshConfig, OAuthRefreshJob, OAuthRefreshJobHandler, RefreshOutcome,
+    OAuthRefreshConfig, OAuthRefreshJob, OAuthRefreshJobHandler, OAuthRefreshTimes, RefreshOutcome,
     RefreshedOAuthTokens,
 };
 use cc_lb_scheduler::retry::JobOutcome;
@@ -14,6 +14,11 @@ use uuid::Uuid;
 #[path = "oauth_refresh/support.rs"]
 mod support;
 use support::{FakeUpstreams, capture_metadata, encrypted_tokens, refreshable_record};
+
+const REFRESH_TIMES: OAuthRefreshTimes = OAuthRefreshTimes {
+    expires_at_unix_secs: 2_000,
+    due_at_unix_secs: 1_700,
+};
 
 mod jobs {
     pub mod oauth_refresh {
@@ -35,12 +40,12 @@ mod jobs {
                     |_| async {
                         Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
                             encrypted_tokens: encrypted_tokens(2),
-                            expires_at_unix_secs: 2_000,
+                            refresh_times: REFRESH_TIMES,
                         }))
                     },
                     capture_metadata(Arc::clone(&enqueued)),
-                    move |id, expires_at| {
-                        *scheduled_clone.lock().expect("scheduled lock") = Some((id, expires_at));
+                    move |id, times| {
+                        *scheduled_clone.lock().expect("scheduled lock") = Some((id, times));
                         async { Ok(()) }
                     },
                 )
@@ -54,7 +59,7 @@ mod jobs {
             );
             assert_eq!(
                 *scheduled.lock().expect("scheduled lock"),
-                Some((upstream_id, 2_000))
+                Some((upstream_id, REFRESH_TIMES))
             );
             Ok(())
         }
@@ -106,7 +111,7 @@ mod jobs {
                     |_| async {
                         Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
                             encrypted_tokens: encrypted_tokens(2),
-                            expires_at_unix_secs: 2_000,
+                            refresh_times: REFRESH_TIMES,
                         }))
                     },
                     |_| async { Ok(()) },
@@ -134,7 +139,7 @@ mod jobs {
                     |_| async {
                         Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
                             encrypted_tokens: encrypted_tokens(2),
-                            expires_at_unix_secs: 2_000,
+                            refresh_times: REFRESH_TIMES,
                         }))
                     },
                     |_| async { Ok(()) },
@@ -162,7 +167,7 @@ mod jobs {
                     |_| async {
                         Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
                             encrypted_tokens: encrypted_tokens(2),
-                            expires_at_unix_secs: 2_000,
+                            refresh_times: REFRESH_TIMES,
                         }))
                     },
                     |_| async { Ok(()) },
@@ -190,7 +195,7 @@ mod jobs {
                     |_| async {
                         Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
                             encrypted_tokens: encrypted_tokens(2),
-                            expires_at_unix_secs: 2_000,
+                            refresh_times: REFRESH_TIMES,
                         }))
                     },
                     |_| async { Ok(()) },
@@ -218,8 +223,8 @@ mod jobs {
                     1_000,
                     |_| async { Ok(RefreshOutcome::NotRefreshable) },
                     capture_metadata(Arc::clone(&enqueued)),
-                    move |id, expires_at| {
-                        *scheduled_clone.lock().expect("scheduled lock") = Some((id, expires_at));
+                    move |id, times| {
+                        *scheduled_clone.lock().expect("scheduled lock") = Some((id, times));
                         async { Ok(()) }
                     },
                 )

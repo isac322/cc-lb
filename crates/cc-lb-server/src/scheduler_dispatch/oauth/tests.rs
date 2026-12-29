@@ -622,6 +622,7 @@ async fn scoped_refresh_probe_record(
             "scoped-refresh-test-token".to_owned()
         },
         expires_at_unix_secs: 1,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: None,
         project_id: (kind == UpstreamKind::GeminiOauth).then(|| "test-project".to_owned()),
@@ -1224,6 +1225,7 @@ impl DispatchFixture {
                 access_token: "sk-ant-oat01-old".to_owned(),
                 refresh_token: "sk-ant-ort01-old".to_owned(),
                 expires_at_unix_secs: 1,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -2033,6 +2035,7 @@ async fn create_usage_tick_account(
         access_token: format!("local-usage-test-{id}"),
         refresh_token: String::new(),
         expires_at_unix_secs: 1_700_003_600,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: None,
         project_id: (kind == UpstreamKind::GeminiOauth).then(|| "local-project".to_owned()),

@@ -260,6 +260,7 @@ pub struct RefreshedTokenParts {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at_unix_secs: u64,
+    pub issued_at_unix_secs: u64,
     pub refresh_token_expires_at_unix_secs: Option<u64>,
     pub scopes: Vec<String>,
 }
@@ -375,6 +376,7 @@ pub fn refreshed_token_parts(
             .filter(|token| !token.trim().is_empty())
             .unwrap_or(existing.refresh_token),
         expires_at_unix_secs: now_epoch_secs.saturating_add(response.expires_in),
+        issued_at_unix_secs: now_epoch_secs,
         refresh_token_expires_at_unix_secs,
         scopes,
     }

@@ -69,6 +69,7 @@ impl MuseLogin {
             access_token: self.grant.access_token.clone(),
             refresh_token: self.grant.refresh_token.clone().unwrap_or_default(),
             expires_at: OAuthTokenBundle::EXPIRY_UNKNOWN,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: Vec::new(),
         }

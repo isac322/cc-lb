@@ -592,35 +592,94 @@ async fn pf_04_preflight_persists_nothing_but_audit() {
     }));
 }
 
+/// A dropped `base_ur` would send the key to the provider's own address, and a
+/// dropped `api_key_env` would store an upstream that never gets a key.
 #[tokio::test]
-async fn pf_05_env_source_is_ignored() {
+async fn pf_06_a_refused_value_is_not_reported_as_the_field() {
+    let harness = harness().await;
+    for (uri, body) in [
+        (
+            PREFLIGHT,
+            json!({ "kind": "anthropic_api_key", "api_key_value": 1_234_567 }),
+        ),
+        (
+            UPSTREAMS,
+            json!({ "name": "misplaced", "kind": "sk-misplaced" }),
+        ),
+        (
+            UPSTREAMS,
+            json!({
+                "name": "misplaced",
+                "kind": "anthropic_api_key",
+                "warmup_enabled": "unknown field `sk-misplaced`",
+            }),
+        ),
+    ] {
+        let response = harness.request("POST", uri, Some(body), None).await;
+        assert_flat(
+            &response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        );
+        assert_eq!(response.body["field"], Value::Null, "{:?}", response.body);
+    }
+}
+
+#[tokio::test]
+async fn pf_05_unknown_fields_are_refused() {
     let harness = harness().await;
     let id = create_ok(&harness, "env", PLAIN, json!({})).await;
     let outbound = harness.outbound_count();
-    let env_only = json!({"api_key_env": "ANTHROPIC_API_KEY"});
-
-    let preflight = harness
-        .request("POST", PREFLIGHT, Some(env_only.clone()), None)
-        .await;
-    assert_flat(&preflight, StatusCode::BAD_REQUEST, "missing_api_key");
-    let created = harness
-        .request(
+    let audited = harness.audit_rows().await.len();
+    let before = harness.record(id).await;
+    let etag = etag(&harness, id).await;
+    let upstream = format!("{UPSTREAMS}/{id}");
+    for (method, uri, body, if_match, field) in [
+        (
+            "POST",
+            PREFLIGHT,
+            json!({"api_key_env": "ANTHROPIC_API_KEY"}),
+            None,
+            "api_key_env",
+        ),
+        (
+            "POST",
+            PREFLIGHT,
+            json!({"api_key_value": PLAIN, "base_ur": custom_host(&harness)}),
+            None,
+            "base_ur",
+        ),
+        (
             "POST",
             UPSTREAMS,
-            Some(json!({"name": "env-only", "kind": "anthropic_api_key", "api_key_env": "ANTHROPIC_API_KEY"})),
+            json!({"name": "env-only", "kind": "anthropic_api_key", "api_key_env": "ANTHROPIC_API_KEY"}),
             None,
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    assert_keyless_shell(&harness, created.id()).await;
-    let before = harness.record(id).await;
-    let put = harness.put(id, &etag(&harness, id).await, env_only).await;
-    assert_eq!(put.status, StatusCode::OK);
-    assert_eq!(
-        harness.record(id).await.api_key_ciphertext,
-        before.api_key_ciphertext
-    );
+            "api_key_env",
+        ),
+        (
+            "PUT",
+            upstream.as_str(),
+            json!({"api_key_env": "ANTHROPIC_API_KEY"}),
+            Some(etag.as_str()),
+            "api_key_env",
+        ),
+    ] {
+        let response = harness.request(method, uri, Some(body), if_match).await;
+        assert_flat(
+            &response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        );
+        assert_eq!(response.body["field"], field, "{method} {uri}");
+        assert_no_key_material(&response.body.to_string(), PLAIN);
+        if uri == PREFLIGHT {
+            assert_eq!(response.header("cache-control"), Some("no-store"));
+        }
+    }
+    assert_eq!(harness.record(id).await, before);
+    assert_eq!(harness.upstream_count().await, 1);
     assert_eq!(harness.outbound_count(), outbound);
+    assert_eq!(harness.audit_rows().await.len(), audited);
 }
 
 // ---------------------------------------------------------------- INSTALL

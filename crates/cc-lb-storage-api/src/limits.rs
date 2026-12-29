@@ -19,6 +19,27 @@ pub struct Limit {
     pub cap_micros: i64,
 }
 
+/// A [`Limit`] as a request states it: an unknown field is an error. `Limit`
+/// also reads stored rows, which a newer version may have written, and stays
+/// lenient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitInput {
+    pub kind: LimitKind,
+    pub window_secs: u64,
+    pub cap_micros: i64,
+}
+
+impl From<LimitInput> for Limit {
+    fn from(input: LimitInput) -> Self {
+        Self {
+            kind: input.kind,
+            window_secs: input.window_secs,
+            cap_micros: input.cap_micros,
+        }
+    }
+}
+
 impl Limit {
     pub fn is_subset_of(&self, parent: &Limit) -> bool {
         self.kind == parent.kind

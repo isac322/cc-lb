@@ -37,8 +37,8 @@ enum AdminCliError {
     MissingToken,
     #[error("admin request failed")]
     Request(#[source] reqwest::Error),
-    #[error("admin API returned HTTP status {0}")]
-    HttpStatus(StatusCode),
+    #[error("admin API returned HTTP status {status}{detail}")]
+    HttpStatus { status: StatusCode, detail: String },
     #[error("failed to write admin response: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid credential JSON: {0}")]
@@ -83,7 +83,7 @@ async fn run_admin(base_url: &str, command: AdminCommand) -> Result<(), AdminCli
                 .send()
                 .await
                 .map_err(AdminCliError::Request)?;
-            check_admin_status(response)?
+            check_admin_status(response).await?
         }
         AdminCommand::Upstreams {
             command: AdminUpstreamsCommand::List,
@@ -134,15 +134,29 @@ impl<'a> AdminApi<'a> {
         if let Some(body) = body {
             request = request.json(body);
         }
-        check_admin_status(request.send().await.map_err(AdminCliError::Request)?)
+        check_admin_status(request.send().await.map_err(AdminCliError::Request)?).await
     }
 }
 
-fn check_admin_status(response: reqwest::Response) -> Result<reqwest::Response, AdminCliError> {
-    if !response.status().is_success() {
-        return Err(AdminCliError::HttpStatus(response.status()));
+async fn check_admin_status(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, AdminCliError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
     }
-    Ok(response)
+    // Only the code and the field name: a message can quote a value of the
+    // request, and that may be a secret in the wrong field.
+    let body = response.json::<Value>().await.unwrap_or_default();
+    let mut detail = String::new();
+    let error = &body["error"];
+    if let Some(error) = error.as_str().or_else(|| error["code"].as_str()) {
+        detail = format!(": {error}");
+        if let Some(field) = body["field"].as_str() {
+            detail.push_str(&format!(" (field: {field})"));
+        }
+    }
+    Err(AdminCliError::HttpStatus { status, detail })
 }
 
 #[derive(Deserialize)]
@@ -210,20 +224,6 @@ async fn import_upstream_credential(
     let oauth = credential.subresource == "oauth-credential";
     let enable_warmup = oauth && defer_oauth_import_warmup(&mut spec, existing.is_none());
     let (upstream, wrote_spec) = if let Some(upstream) = existing {
-        spec.retain(|field, value| match field.as_str() {
-            "name"
-            | "location"
-            | "express"
-            | "api_version"
-            | "project_id"
-            | "enabled"
-            | "warmup_enabled"
-            | "warmup_dialect_plugin"
-            | "workspace_id" => !value.is_null(),
-            "clear_workspace_id" => value.as_bool() != Some(false),
-            "skip_preflight" => !value.is_null(),
-            _ => false,
-        });
         if spec.is_empty() {
             (upstream, false)
         } else {
@@ -319,7 +319,6 @@ fn take_muse_code_login(
 ) -> Result<(), AdminCliError> {
     use cc_lb_oauth_protocol::{MuseImportError, parse_muse_import};
 
-    spec.remove("schema_version");
     if ["oauth_tokens", "oauth_token_bundle"]
         .iter()
         .any(|field| spec.contains_key(*field))
@@ -364,7 +363,9 @@ fn split_credential(
             "provide either base_url or clear_base_url, not both",
         ));
     }
-    if let Some(providers) = spec.remove("providers") {
+    let providers = spec.remove("providers");
+    let from_muse_code = providers.is_some();
+    if let Some(providers) = providers {
         take_muse_code_login(spec, providers)?;
     }
     let tokens = spec.remove("oauth_tokens");
@@ -387,9 +388,24 @@ fn split_credential(
         (Some(tokens), None, None, None) => {
             body.insert("oauth_tokens".to_owned(), tokens);
             move_field(spec, &mut body, "project_id");
+            if from_muse_code {
+                // Muse Code owns the file and may add keys to it. Keep only the
+                // settings that a Muse upstream has.
+                spec.retain(|field, _| {
+                    matches!(
+                        field.as_str(),
+                        "name" | "kind" | "enabled" | "warmup_enabled" | "warmup_dialect_plugin"
+                    )
+                });
+            }
             "oauth-credential"
         }
         (None, Some(key), None, None) => {
+            if !key.is_string() {
+                return Err(AdminCliError::InvalidInput(
+                    "api_key_value must be a string",
+                ));
+            }
             body.insert("api_key_value".to_owned(), key);
             move_field(spec, &mut body, "workspace_id");
             if !create {
@@ -417,6 +433,9 @@ fn split_credential(
                 }
             }
             body.insert("vertex_credential_type".to_owned(), cred_type);
+            if !create {
+                move_field(spec, &mut body, "vertex_credential_type");
+            }
             body.insert("google_credential".to_owned(), google);
             move_field(spec, &mut body, "skip_preflight");
             "google-credential"
@@ -448,8 +467,31 @@ fn split_credential(
                 }
                 return Ok(None);
             }
+            // On Vertex, `project_id` is a setting of the upstream; the
+            // credential route calls it `vertex_project_id`.
+            let google = matches!(
+                wif.pointer("/exchange/kind").and_then(Value::as_str),
+                Some("google_sts" | "google_direct_metadata")
+            );
+            if !google {
+                move_field(spec, &mut body, "project_id");
+            }
+            // The server checks the list against the location written with it.
+            if !spec.contains_key("location") {
+                move_field(spec, &mut body, "fallback_locations");
+            }
+            for field in [
+                "openai_org_id",
+                "clear_openai_org_id",
+                "clear_project_id",
+                "vertex_project_id",
+                "vertex_location",
+                "skip_preflight",
+                "allow_unverified",
+            ] {
+                move_field(spec, &mut body, field);
+            }
             body.insert("wif_config".to_owned(), wif);
-            move_field(spec, &mut body, "skip_preflight");
             "wif-credential"
         }
         (None, None, None, None) if base_url.is_some() || clear_base_url => "destination",

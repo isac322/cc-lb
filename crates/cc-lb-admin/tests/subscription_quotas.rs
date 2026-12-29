@@ -3588,6 +3588,7 @@ async fn replace_gemini_credential_with_profile(
         access_token: access_token.to_owned(),
         refresh_token: "same-account-test-refresh-token".to_owned(),
         expires_at_unix_secs: CHECKPOINT_TEST_NOW_UNIX_SECS + 3_600,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: account_id.map(str::to_owned),
         project_id: project_id.map(str::to_owned),

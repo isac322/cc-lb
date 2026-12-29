@@ -241,6 +241,7 @@ fn dto_roundtrip_preserves_representative_storage_domain_shapes() {
         access_token: "access-token".to_owned(),
         refresh_token: "refresh-token".to_owned(),
         expires_at: 1_716_086_400,
+        issued_at_unix_secs: Some(1_716_000_000),
         refresh_token_expires_at_unix_secs: None,
         scopes: vec!["openid".to_owned(), "profile".to_owned()],
     });

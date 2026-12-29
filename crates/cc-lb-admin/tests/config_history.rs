@@ -117,7 +117,6 @@ client_secret = "dummy-client-secret"
             "expected_revision": 1,
             "expected_fingerprint": editor["file"]["fingerprint"],
             "antigravity_client_secret_replacement": replacement,
-            "confirm_self_lockout": false,
         })),
     )
     .await;

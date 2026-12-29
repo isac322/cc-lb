@@ -479,7 +479,6 @@ async fn env_only_listener_url_is_a_file_warning_and_allows_saving() {
                 Some(json!({
                     "expected_revision": 1,
                     "expected_fingerprint": expected_fingerprint,
-                    "confirm_self_lockout": true,
                 })),
             )
             .await;
@@ -583,7 +582,6 @@ async fn check_and_save(
         Some(json!({
             "expected_revision": 1,
             "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": true,
         })),
     )
     .await;

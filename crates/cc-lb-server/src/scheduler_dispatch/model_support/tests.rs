@@ -13,6 +13,7 @@ fn bundle(profile: GeminiOAuthProfile) -> OAuthTokenBundle {
         access_token: "fixture-bearer".to_owned(),
         refresh_token: String::new(),
         expires_at_unix_secs: 1000,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: None,
         project_id: Some("fixture-project".to_owned()),

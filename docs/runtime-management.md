@@ -968,7 +968,7 @@ For an upstream with a credential, cc-lb preflights a changed destination with t
 }
 ```
 
-Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `workspace_id` keeps the stored value, and `clear_workspace_id: true` removes it. Sending a non-null workspace and the clear flag together returns `400 invalid_input` with `field: "workspace_id"`.
+Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `workspace_id` keeps the stored value, and `clear_workspace_id: true` removes it. Sending a non-null workspace and the clear flag together returns `400 invalid_input` with `field: "workspace_id"`. On an OpenAI WIF upstream, `clear_project_id: true` removes the project; a missing or `null` `project_id` keeps it. An unknown field returns `422 validation_failed` with the name in `field`, and nothing is changed.
 
 On regional Vertex upstreams, a missing or `null` `fallback_locations` keeps the stored list, and an empty array clears it. Changing only this list does not recheck the credential.
 
@@ -1041,7 +1041,7 @@ cc-lb serves standard Console API keys: workspace keys (`sk-ant-api03-…`) and 
 | `sk-ant-api01…` | Enterprise management key | `key_enterprise_scoped` |
 | `sk-ant-oat01…` | OAuth access token; use an `anthropic_oauth` upstream instead | `key_oat` |
 
-Other prefixes, including unknown ones, go to the probes. Preflight always answers `200` with `Cache-Control: no-store`. The `verdict` is `ok`, `needs_workspace`, `rejected`, or `unreachable`. The response also carries `key_hint`, `classification`, `workspaces`, `capabilities`, `remediation[]`, and `checked_at`. The candidate route (`POST /admin/v1/upstreams/preflight`) stores nothing. The re-check route (`POST /admin/v1/upstreams/{id}/preflight`) probes the stored key and persists the new snapshot without bumping `spec_revision`. `GET /admin/v1/upstreams/preflight` returns `405`.
+Other prefixes, including unknown ones, go to the probes. For a valid request, preflight always answers `200` with `Cache-Control: no-store`. An unknown field returns `422`, and no key is sent. The `verdict` is `ok`, `needs_workspace`, `rejected`, or `unreachable`. The response also carries `key_hint`, `classification`, `workspaces`, `capabilities`, `remediation[]`, and `checked_at`. The candidate route (`POST /admin/v1/upstreams/preflight`) stores nothing. The re-check route (`POST /admin/v1/upstreams/{id}/preflight`) probes the stored key and persists the new snapshot without bumping `spec_revision`. `GET /admin/v1/upstreams/preflight` returns `405`.
 
 The inference probe sends `GET /v1/models`, then `POST /v1/messages/count_tokens`, to the same URLs proxied traffic uses: the scheme, host, and port of the configured `base_url`, with any path on `base_url` replaced by the request path. A `2xx` response that carries `anthropic-workspace-id` marks the key `workspace_bound`. A key whose account can act in several workspaces gets a `400` saying the request must include the `anthropic-workspace-id` header, so preflight reports `needs_workspace` with `workspace_required`. When a supplied workspace id is rejected by Anthropic (`400` "must be a valid workspace ID" or `404`), preflight reports `workspace_not_found`. A `2xx` with neither signal is classified `unknown` and accepted.
 
@@ -1132,7 +1132,7 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
 }
 ```
 
-Unknown fields are rejected with `422`.
+Unknown fields are rejected with `422`, here and in every other principal request. `PATCH` also accepts the body of a `GET` without `cache_keepalive`, but refuses a changed `id`, `kind`, or `enabled`.
 
 #### CacheKeepaliveBody
 
@@ -1229,7 +1229,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 | GET | `/admin/v1/plugins/registry` | Bearer | None | RegistryListResponse | None |
 | GET | `/admin/v1/plugins/registry/{id}` | Bearer | None | RegistryEntryResponse | `unknown_registry_entry` |
 | GET | `/admin/v1/plugins/registry/{id}/references` | Bearer | None | RegistryReferencesResponse | `unknown_registry_entry` |
-| PATCH | `/admin/v1/plugins/registry/{id}` | Bearer | PatchRegistryBody | RegistryEntryResponse | `stale_revision` |
+| PATCH | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | PatchRegistryBody | RegistryEntryResponse | `if_match_required`, `stale_revision`, `builtin_plugin_immutable` |
 | DELETE | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | None | None | `referenced_by`, `stale_revision` |
 | POST | `/admin/v1/plugins/registry/{id}/delete-with-references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
 | GET | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | None | ChainListResponse | None |
@@ -1243,6 +1243,8 @@ already-pinned sole candidate retains the existing preservation behavior.
 | POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
+
+`PatchRegistryBody` requires `label`; `null` clears it.
 
 #### InsertChainBody
 
@@ -1337,7 +1339,10 @@ cc-lb admin --base-url "http://[::1]:9090" \
 Without `--id`, the CLI creates the upstream before installing the bundle
 with the returned revision. To replace credentials, pass
 `--id <UPSTREAM_ID>` and `--revision <SPEC_REVISION>`. Include only
-credential fields to leave settings unchanged. The CLI sends `base_url` or
+credential fields to leave settings unchanged. Leave out `kind`: the server
+refuses it for an existing upstream, as it refuses any unknown field. The CLI
+prints the error code and, if the server gives it, the field name. It does not
+print the message, which can quote a value of the request. The CLI sends `base_url` or
 `clear_base_url: true` with the credential, or to `/destination` if no
 credential was supplied. It sends other settings in a separate upstream
 write and enables OAuth warmup after credential installation when requested
@@ -1468,7 +1473,7 @@ cc-lb admin --base-url "http://[::1]:9090" \
   upstreams import --id <UPSTREAM_ID> --revision <SPEC_REVISION> --input ./auth.json
 ```
 
-To create an upstream with the CLI, copy the file and add `name` and `"kind": "muse_oauth"` beside `providers`.
+To create an upstream with the CLI, copy the file and add `name` and `"kind": "muse_oauth"` beside `providers`. The CLI ignores other top-level keys that Muse Code writes.
 
 | Status and code | Meaning |
 |---|---|
@@ -1498,7 +1503,8 @@ For Anthropic OAuth, `POST /admin/v1/upstreams/{id}/subscription-metadata/refres
 requires `upstreams:probe_stored` and uses the stored access token. If it has
 expired or will expire within 60 seconds, the route returns
 `409 stale_oauth_credential` without calling the provider or refreshing the
-token. Reconnect the upstream if its credentials need replacement. The
+token. A short-lived token that cannot be refreshed earlier is still used until
+its refresh is due. Reconnect the upstream if its credentials need replacement. The
 metadata GET reads storage without contacting the provider.
 
 OpenAI sign-in reads the account name and identity from display-only token
@@ -1693,7 +1699,7 @@ cc-lb always stores the access-token lifetime the token endpoint actually return
 Long-lived credentials still store the refresh token returned with the grant, but cc-lb never uses it: redeeming it would make Anthropic revoke the 365-day access token and hand back a short-lived one. When Anthropic rejects a long-lived credential with `401`, on a proxied request or the periodic usage poll, cc-lb records the reconnect-required state, routing stops selecting the upstream, and the dashboard surfaces a reconnect prompt; cc-lb does not attempt a rotation as a recovery path. Re-running the connect/reconnect flow requests a long-lived credential again, so an upstream returns to `refreshing` mode only when the provider refuses, clamps, or cannot grant the requested scopes.
 ### Refresh Semantics
 
-cc-lb schedules a refresh 300 seconds before each access token expires. A watchdog recreates missing refresh jobs (every 9360 seconds by default). A 90-second database lease, renewed while a refresh runs, keeps replicas from using the same refresh token at once.
+cc-lb schedules a refresh 300 seconds before each access token expires. If the provider issues a token for less than 600 seconds, cc-lb refreshes it after half that lifetime, but at least 30 seconds after the previous exchange. A watchdog recreates missing refresh jobs (every 9360 seconds by default). A 90-second database lease, renewed while a refresh runs, keeps replicas from using the same refresh token at once.
 
 If the token is expired or within 30 seconds of expiry when a request is signed, the request starts or joins a refresh and continues with the new token.
 
@@ -1778,8 +1784,9 @@ A replacement must keep every slot in which the plugin is attached; otherwise th
 Migrations run at startup and cannot be reversed. An older version does not start on an upgraded database, and one still running may not work correctly. When a release adds migrations:
 
 1. Stop every replica: proxy, admin and worker.
-2. Back up the database. For SQLite, copy the storage and scheduler files, with any `-wal` files beside them.
-3. Start the new version and wait until it is healthy.
+2. Back up the database. For SQLite, copy the storage and scheduler files, with any `-wal` files beside them. Keep the configuration file, or your Helm values, with the backup.
+3. Remove settings that the new version no longer accepts; the CHANGELOG lists them under **Breaking**. `cc-lb config validate --config <file>` with the new version names them.
+4. Start the new version and wait until it is healthy. On a large database, migrations can take minutes; with Helm, raise `probes.startup.failureThreshold` first.
 
 With Helm:
 
@@ -1794,7 +1801,7 @@ kubectl scale deployment -l app.kubernetes.io/instance=<release> --replicas=<min
 
 Do not switch `updateStrategy.type` to `Recreate` for this: the upgrade can fail on releases installed with Helm 4. If a GitOps controller manages the release, pause it first so that it does not scale the Deployment back up.
 
-To go back, stop every replica, restore the backup, and start the old version.
+To go back, stop every replica, restore the backup, and start the old version with the old configuration file.
 
 ## Multi-Replica Operations
 
@@ -1831,8 +1838,10 @@ To change the Antigravity client secret, send
 then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.
 The replacement takes precedence over the file value and is never stored in the draft. Download requires `config:export` and returns TOML with
 secrets restored. Handle the file as a credential. The editor cannot publish
-changes to admin admission, the admin listener address, or the policy database
-target. Manage those settings in the deployment configuration.
+changes to settings that belong to the deployment: `admin.auth`, `upstream_wif`,
+`listener.admin_addr`, `storage.kind`, `storage.path`, `storage.url`, and
+`storage.pool.listener_url`. Save answers 409 `deployment_owned_config` and names
+the setting in `field`. Change it in the deployment configuration and restart.
 
 ## Configuration Restarts and TLS Reloads
 
@@ -1895,6 +1904,6 @@ This section lists common failures and their diagnosis steps.
 
 ### Vertex AI Gemini
 
-The two supported Vertex kinds are `vertex_api_key` (Express or regional project-bound key) and `vertex_credential` (regional service-account, authorized-user, or impersonated-service-account JSON). Vertex preserves Gemini-shaped ingress. Express and regional API-key targets support generate, stream, and countTokens only: Google rejects API keys for cached-content creation, the publisher model catalog, and Live. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live WebSocket routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; project access still controls whether a listed model works. Explicit cached-content billing remains Vertex-controlled, and cc-lb does not promise cache discounts or expose billing receipts. Use least-privilege service accounts. Bedrock, AWS SigV4, ambient ADC/metadata-server credentials, and external-account files remain unsupported. Vertex is excluded from subscription quota, warmup, and keepalive. Upgrade every replica before creating Vertex rows. The admin DELETE endpoint soft-deletes rows, so before downgrading use an approved database maintenance procedure to hard-delete every soft-deleted Vertex row from `upstream_spec_v1` (after checking references; foreign-key child rows cascade where configured), then verify no Vertex rows remain before starting the old binary. See [`vertex-ai-qa.md`](vertex-ai-qa.md).
+The two supported Vertex kinds are `vertex_api_key` (Express or regional project-bound key) and `vertex_credential` (regional service-account, authorized-user, or impersonated-service-account JSON). Vertex preserves Gemini-shaped ingress. Express and regional API-key targets support generate, stream, and countTokens only: Google rejects API keys for cached-content creation, the publisher model catalog, and Live. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live WebSocket routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; project access still controls whether a listed model works. Explicit cached-content billing remains Vertex-controlled, and cc-lb does not promise cache discounts or expose billing receipts. Use least-privilege service accounts. Bedrock, AWS SigV4, ambient ADC/metadata-server credentials, and external-account files remain unsupported. Vertex is excluded from subscription quota, warmup, and keepalive. Upgrade every replica before creating Vertex rows. To go back to a version without Vertex support, restore the backup from before the upgrade, as described in [Upgrading](#upgrading). An older version does not start on an upgraded database, even after the Vertex rows are deleted. See [`vertex-ai-qa.md`](vertex-ai-qa.md).
 
 Creating or updating a Vertex upstream runs a preflight that sends one free `countTokens` request with the stored key or a freshly minted token. It proves authentication, project access, and API enablement. It sends no billed generation request, so a billing problem can pass preflight and surface on the first generation request. Service-account JSON may carry its private key as PKCS#8 (`BEGIN PRIVATE KEY`, the form Google issues) or PKCS#1 (`BEGIN RSA PRIVATE KEY`).

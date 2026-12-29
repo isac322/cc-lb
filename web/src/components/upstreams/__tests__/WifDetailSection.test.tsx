@@ -1,10 +1,17 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { ApiError, type Upstream } from '../../../lib/api';
 import { upstreamStatesOf } from '../../../lib/test-utils/upstream-states';
 import { WifDetailSection } from '../WifDetailSection';
 
 const mutateAsync = vi.fn();
+const updateUpstream = vi.fn();
 vi.mock(
   '@tanstack/react-router',
   () => import('../../../lib/test-utils/router'),
@@ -17,7 +24,7 @@ vi.mock('../../../lib/hooks/useUpstreamStates', () => ({
 
 vi.mock('../../../lib/queries', () => ({
   useWifRecheck: () => ({ isPending: false, mutateAsync }),
-  useUpdateUpstream: () => ({ isPending: false, mutateAsync: vi.fn() }),
+  useUpdateUpstream: () => ({ isPending: false, mutateAsync: updateUpstream }),
   useUpstreamCatalog: () => ({}),
 }));
 
@@ -116,4 +123,28 @@ test('verification success does not imply billing recovery', async () => {
   render(checkableDetail(upstream));
   fireEvent.click(screen.getByRole('button', { name: 'Re-check' }));
   expect(await screen.findByText('Billing is not tested.')).toBeDefined();
+});
+
+test('emptying the project of the reporting scope clears only the project', async () => {
+  const record: Upstream = {
+    ...upstream,
+    kind: 'openai_api_key',
+    openai_org_id: 'org-1',
+    openai_project_id: 'proj_1',
+  };
+  render(checkableDetail(record));
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Edit OpenAI reporting scope' }),
+  );
+  fireEvent.change(screen.getByLabelText('OpenAI project ID'), {
+    target: { value: '' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Save scope' }));
+  await waitFor(() =>
+    expect(updateUpstream).toHaveBeenCalledWith({
+      id: record.id,
+      spec_revision: record.spec_revision,
+      body: { openai_org_id: 'org-1', clear_project_id: true },
+    }),
+  );
 });

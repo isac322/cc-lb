@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use cc_lb_aead::EncryptedOAuthTokens;
+use cc_lb_aead::{EncryptedOAuthTokens, OAuthTokenBundle};
 use cc_lb_oauth_protocol::refresh_requires_reconnect;
 use cc_lb_storage_api::UpstreamRecord;
 use cc_lb_storage_api::upstream::UpstreamKind;
@@ -17,7 +17,22 @@ mod repository;
 pub use repository::OAuthRefreshUpstreams;
 
 const DEFAULT_RETRY_DELAY_SECS: u64 = 30;
-const REFRESH_BEFORE_EXPIRY_SECS: u64 = 300;
+
+/// Expiry of a stored access token and when to refresh it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OAuthRefreshTimes {
+    pub expires_at_unix_secs: u64,
+    pub due_at_unix_secs: u64,
+}
+
+impl OAuthRefreshTimes {
+    pub fn of(bundle: &OAuthTokenBundle) -> Self {
+        Self {
+            expires_at_unix_secs: bundle.expires_at_unix_secs,
+            due_at_unix_secs: bundle.refresh_due_at_unix_secs(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OAuthRefreshJob {
@@ -86,10 +101,6 @@ impl OAuthRefreshJob {
             self.generation_idempotency_key(generation, expires_at_unix_secs)
         )
     }
-
-    pub const fn run_at_for_expires_at(expires_at_unix_secs: u64) -> u64 {
-        expires_at_unix_secs.saturating_sub(REFRESH_BEFORE_EXPIRY_SECS)
-    }
 }
 
 impl TraceparentCarrier for OAuthRefreshJob {
@@ -118,7 +129,7 @@ impl Default for OAuthRefreshConfig {
 #[derive(Debug)]
 pub struct RefreshedOAuthTokens {
     pub encrypted_tokens: EncryptedOAuthTokens,
-    pub expires_at_unix_secs: u64,
+    pub refresh_times: OAuthRefreshTimes,
 }
 
 /// Result of attempting a scheduled OAuth refresh.
@@ -175,7 +186,7 @@ where
         Refreshed: Future<Output = Result<RefreshOutcome>> + Send,
         Enqueue: FnOnce(MetadataRefreshJob) -> Enqueued + Send,
         Enqueued: Future<Output = Result<()>> + Send,
-        Schedule: FnOnce(Uuid, u64) -> Scheduled + Send,
+        Schedule: FnOnce(Uuid, OAuthRefreshTimes) -> Scheduled + Send,
         Scheduled: Future<Output = Result<()>> + Send,
     {
         let Some(upstream) = self.upstreams.get_by_id(job.upstream_id).await? else {
@@ -208,7 +219,7 @@ where
                     metadata_job.traceparent = job.traceparent;
                     enqueue_metadata(metadata_job).await?;
                 }
-                schedule_next_refresh(job.upstream_id, refreshed.expires_at_unix_secs).await?;
+                schedule_next_refresh(job.upstream_id, refreshed.refresh_times).await?;
                 Ok(JobOutcome::Done)
             }
             Ok(RefreshOutcome::NotRefreshable) => Ok(JobOutcome::Skip),

@@ -30,6 +30,7 @@ use crate::{
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
     rbac::routes::ProtectedRouter,
+    routes::validation_failed,
 };
 
 const DEFAULT_LIMIT: usize = 100;
@@ -93,9 +94,43 @@ struct SlotQuery {
     slot: PluginSlotKind,
 }
 
+/// Fields of [`RegistryEntryResponse`] that PATCH accepts back with their
+/// stored value only.
+const REGISTRY_READ_ONLY_FIELDS: [&str; 14] = [
+    "id",
+    "sha256_hex",
+    "name",
+    "original_filename",
+    "version",
+    "size_bytes",
+    "uploaded_at_unix_secs",
+    "kind",
+    "description",
+    "usage",
+    "hook_metadata",
+    "is_builtin",
+    "metadata",
+    "supported_slots",
+];
+
+/// Fields of [`RegistryEntryResponse`] that PATCH accepts back with any value:
+/// they change without a new revision, or this version computes them. For
+/// `revision` itself, `If-Match` decides.
+const REGISTRY_IGNORED_FIELDS: [&str; 5] = [
+    "refcount",
+    "revision",
+    "supported_providers",
+    "provider_hooks",
+    "provider_hook_credential_kinds",
+];
+
 #[derive(Debug, Deserialize)]
 struct PatchRegistryBody {
-    label: Option<String>,
+    /// Required. `null` clears the label.
+    #[serde(default, deserialize_with = "deserialize_present_nullable")]
+    label: Option<Option<String>>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +139,7 @@ struct DeleteRegistryQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InsertChainBody {
     slot: PluginSlotKind,
     wasm_registry_id: Uuid,
@@ -112,7 +148,7 @@ struct InsertChainBody {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum Position {
     Named(String),
     Before { before: Uuid },
@@ -128,10 +164,9 @@ struct InsertDefaultChainBody {
     position: Option<Position>,
 }
 
-fn deserialize_present_nullable_uuid<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<Uuid>>, D::Error>
+fn deserialize_present_nullable<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
+    T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
     Deserialize::deserialize(deserializer).map(Some)
@@ -142,17 +177,19 @@ where
 struct ReplaceDefaultShapeBody {
     expected_entry_id: Option<Uuid>,
     expected_revision: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_present_nullable_uuid")]
+    #[serde(default, deserialize_with = "deserialize_present_nullable")]
     wasm_registry_id: Option<Option<Uuid>>,
     config: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReorderBody {
     entries: Vec<ReorderEntry>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReorderEntry {
     id: Uuid,
     order: i64,
@@ -287,6 +324,42 @@ async fn get_registry(
     }
 }
 
+/// Refuses a value that PATCH does not write and that differs from the stored
+/// one. A missing or changed entry is left to the update, which writes only at
+/// `expected_revision`, the revision compared here.
+async fn refuse_changed_read_only_field(
+    storage: &dyn Storage,
+    id: Uuid,
+    expected_revision: u64,
+    sent: &serde_json::Map<String, Value>,
+) -> Option<axum::response::Response> {
+    let read_only: Vec<_> = sent
+        .iter()
+        .filter(|(field, value)| {
+            REGISTRY_READ_ONLY_FIELDS.contains(&field.as_str()) && !value.is_null()
+        })
+        .collect();
+    if read_only.is_empty() {
+        return None;
+    }
+    let entry = match storage.get_registry_entry_by_id(id).await {
+        Ok(entry) => entry.filter(|entry| entry.revision == expected_revision)?,
+        Err(error) => return Some(storage_error(error)),
+    };
+    let size_bytes = match registry_size_bytes(storage, entry.sha256).await {
+        Ok(size_bytes) => size_bytes,
+        Err(error) => return Some(storage_error(error)),
+    };
+    let stored = json!(registry_response(entry, size_bytes));
+    let (field, _) = read_only
+        .into_iter()
+        .find(|(field, value)| stored[field.as_str()] != **value)?;
+    Some(validation_failed(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &format!("read-only field `{field}` cannot be changed"),
+    ))
+}
+
 async fn patch_registry(
     State(state): State<AdminState>,
     Extension(identity): Extension<AdminIdentity>,
@@ -294,6 +367,21 @@ async fn patch_registry(
     headers: HeaderMap,
     Json(body): Json<PatchRegistryBody>,
 ) -> axum::response::Response {
+    if let Some(field) = body.rest.keys().find(|field| {
+        !REGISTRY_READ_ONLY_FIELDS.contains(&field.as_str())
+            && !REGISTRY_IGNORED_FIELDS.contains(&field.as_str())
+    }) {
+        return validation_failed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!("unknown field `{field}`"),
+        );
+    }
+    let Some(label) = body.label else {
+        return validation_failed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "missing field `label`; send null to clear it",
+        );
+    };
     let Some(expected_revision) = if_match_revision(&headers) else {
         return error(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
     };
@@ -303,8 +391,13 @@ async fn patch_registry(
     if id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
         return builtin_plugin_immutable();
     }
+    if let Some(refusal) =
+        refuse_changed_read_only_field(&*storage_handle, id, expected_revision, &body.rest).await
+    {
+        return refusal;
+    }
     match storage_handle
-        .update_registry_label(id, expected_revision, body.label)
+        .update_registry_label(id, expected_revision, label)
         .await
     {
         Ok(entry) => {
@@ -1902,6 +1995,21 @@ async fn post_commit_storage_error(
 #[cfg(test)]
 mod provider_capability_tests {
     use super::*;
+
+    /// A field that joins the response must also be accepted by PATCH.
+    #[test]
+    fn registry_patch_names_every_field_of_the_response() {
+        let entry = WasmRegistryEntry::builtin_subscription_preference(0);
+        let response = json!(registry_response(entry, 0));
+        let mut named: Vec<_> = REGISTRY_READ_ONLY_FIELDS
+            .into_iter()
+            .chain(REGISTRY_IGNORED_FIELDS)
+            .chain(["label"])
+            .collect();
+        named.sort_unstable();
+        let returned: Vec<_> = response.as_object().unwrap().keys().collect();
+        assert_eq!(named, returned);
+    }
 
     #[test]
     fn registry_capabilities_map_qualified_hooks_to_their_provider() {

@@ -61,7 +61,6 @@ async fn save_atomically_replaces_file_preserves_runtime_and_clears_draft() {
         Some(json!({
             "expected_revision": 1,
             "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": false,
         })),
     )
     .await;
@@ -108,7 +107,6 @@ async fn save_rejects_fingerprint_conflict_and_records_failure_audit() {
         Some(json!({
             "expected_revision": 1,
             "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": false,
         })),
     )
     .await;
@@ -147,7 +145,6 @@ async fn save_rechecks_permission_capability_after_validation() {
         Some(json!({
             "expected_revision": 1,
             "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": false,
         })),
     )
     .await;
@@ -189,7 +186,6 @@ async fn save_creates_missing_file_when_parent_supports_atomic_replace() {
         Some(json!({
             "expected_revision": 1,
             "expected_fingerprint": null,
-            "confirm_self_lockout": false,
         })),
     )
     .await;
@@ -290,7 +286,6 @@ async fn m_cfg_save_refuses_deployment_owned_fields_in_every_rbac_mode() {
                 Some(json!({
                     "expected_revision": saved["revision"],
                     "expected_fingerprint": editor["file"]["fingerprint"],
-                    "confirm_self_lockout": true,
                 })),
             )
             .await;
@@ -360,7 +355,6 @@ async fn split_mode_forces_read_only_save_409_while_preserving_download() {
         Some(json!({
             "expected_revision": revision,
             "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": false,
         })),
     )
     .await;
@@ -421,7 +415,6 @@ async fn split_mode_without_config_path_records_validated_revision_and_allows_do
         Some(json!({
             "expected_revision": revision,
             "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": false,
         })),
     )
     .await;

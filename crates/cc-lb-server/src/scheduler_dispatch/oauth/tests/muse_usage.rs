@@ -66,6 +66,7 @@ async fn muse_subscription(
         access_token: "muse-oauth-token".to_owned(),
         refresh_token: String::new(),
         expires_at_unix_secs: OAuthTokenBundle::EXPIRY_UNKNOWN,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: Some("owner@example.test".to_owned()),
         project_id: None,

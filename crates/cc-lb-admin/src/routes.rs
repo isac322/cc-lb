@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     extract::{Extension, MatchedPath, Path, Query, State},
     handler::Handler as _,
-    http::{HeaderValue, Request, Response, StatusCode, header},
+    http::{Request, Response, StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{any, get, post, put},
@@ -218,26 +218,38 @@ async fn json_extractor_rejection(response: Response<Body>) -> Response<Body> {
         .await
         .map(|collected| String::from_utf8_lossy(&collected.to_bytes()).into_owned())
         .unwrap_or_else(|_| "request validation failed".to_owned());
-    let field = validation_field_from_message(&message);
-    let body = Json(json!({
-        "error": "validation_failed",
-        "field": field,
-        "message": message,
-    }));
-    let mut response = (parts.status, body).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
+    validation_failed(parts.status, &message)
 }
 
-fn validation_field_from_message(message: &str) -> Option<String> {
-    message
-        .split('`')
-        .nth(1)
-        .filter(|field| !field.is_empty())
-        .map(ToOwned::to_owned)
+/// The answer to a body that a route does not accept. `field` is set only when
+/// `message` is about a field name: other messages quote a value, which can be
+/// a secret.
+pub(crate) fn validation_failed(status: StatusCode, message: &str) -> axum::response::Response {
+    let mut parts = message.split('`');
+    let field = parts
+        .next()
+        .filter(|before| {
+            // A quoted string value can hold the same words.
+            !before.contains('"')
+                && [
+                    "unknown field ",
+                    "missing field ",
+                    "duplicate field ",
+                    "read-only field ",
+                ]
+                .iter()
+                .any(|words| before.ends_with(words))
+        })
+        .and_then(|_| parts.next());
+    (
+        status,
+        Json(json!({
+            "error": "validation_failed",
+            "field": field,
+            "message": message,
+        })),
+    )
+        .into_response()
 }
 
 async fn health(State(state): State<AdminState>) -> Json<Value> {
