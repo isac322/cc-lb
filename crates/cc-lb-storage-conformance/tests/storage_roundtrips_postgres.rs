@@ -500,6 +500,22 @@ fn plugin_registry_replace_wasm_entry_preserves_id_and_references_postgres() {
 }
 
 #[test]
+fn plugin_registry_replace_rejects_removing_attached_router_slot_postgres() {
+    run_postgres_scenario(
+        "replace_wasm_entry_rejects_removing_attached_router_slot",
+        plugin_registry_store::replace_wasm_entry_rejects_removing_attached_router_slot,
+    );
+}
+
+#[test]
+fn plugin_registry_replace_rejects_removing_attached_shape_slot_postgres() {
+    run_postgres_scenario(
+        "replace_wasm_entry_rejects_removing_attached_shape_slot",
+        plugin_registry_store::replace_wasm_entry_rejects_removing_attached_shape_slot,
+    );
+}
+
+#[test]
 fn plugin_registry_replace_wasm_entry_with_stale_revision_conflicts_postgres() {
     run_postgres_scenario(
         "replace_wasm_entry_with_stale_revision_conflicts",

@@ -821,6 +821,14 @@ plugin_registry_sqlite_test!(
     plugin_registry_default_chain_upgrade_slot_compat_sqlite,
     replace_wasm_entry_rejects_removing_default_template_slot
 );
+plugin_registry_sqlite_test!(
+    plugin_registry_replace_rejects_removing_attached_router_slot_sqlite,
+    replace_wasm_entry_rejects_removing_attached_router_slot
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_replace_rejects_removing_attached_shape_slot_sqlite,
+    replace_wasm_entry_rejects_removing_attached_shape_slot
+);
 
 #[test]
 fn price_catalog_roundtrip_smoke_sqlite() {

@@ -97,6 +97,8 @@ where
     )
     .await?;
     replace_wasm_entry_rejects_removing_default_template_slot_on_storage(storage).await?;
+    replace_wasm_entry_rejects_removing_attached_router_slot_on_storage(storage).await?;
+    replace_wasm_entry_rejects_removing_attached_shape_slot_on_storage(storage).await?;
     Ok(())
 }
 
@@ -179,6 +181,14 @@ plugin_registry_scenario!(
 plugin_registry_scenario!(
     replace_wasm_entry_rejects_removing_default_template_slot,
     replace_wasm_entry_rejects_removing_default_template_slot_on_storage
+);
+plugin_registry_scenario!(
+    replace_wasm_entry_rejects_removing_attached_router_slot,
+    replace_wasm_entry_rejects_removing_attached_router_slot_on_storage
+);
+plugin_registry_scenario!(
+    replace_wasm_entry_rejects_removing_attached_shape_slot,
+    replace_wasm_entry_rejects_removing_attached_shape_slot_on_storage
 );
 
 pub async fn registry_label_update_with_correct_revision_bumps_and_persists<
@@ -2436,7 +2446,11 @@ pub async fn replace_wasm_entry_rejects_removing_default_template_slot_on_storag
         )
         .await;
     ensure!(
-        matches!(err, Err(StorageError::Conflict { .. })),
+        matches!(
+            &err,
+            Err(StorageError::Conflict { message })
+                if message.contains("the default plugin chain still uses this plugin")
+        ),
         "in-place upgrade must reject removing slot referenced by default chain"
     );
 
@@ -2456,6 +2470,106 @@ pub async fn replace_wasm_entry_rejects_removing_default_template_slot_on_storag
 
     storage
         .delete_default_principal_chain_entry(default_entry.id, default_entry.revision)
+        .await?;
+    Ok(())
+}
+
+async fn replace_wasm_entry_rejects_removing_attached_router_slot_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    rejects_removing_attached_slot(storage, 243, PluginSlotKind::Router, PluginSlotKind::Shape)
+        .await
+}
+
+async fn replace_wasm_entry_rejects_removing_attached_shape_slot_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    rejects_removing_attached_slot(storage, 248, PluginSlotKind::Shape, PluginSlotKind::Router)
+        .await
+}
+
+async fn rejects_removing_attached_slot<S: PluginRegistryStore + PrincipalStore>(
+    storage: &S,
+    seed: u8,
+    slot: PluginSlotKind,
+    other: PluginSlotKind,
+) -> Result<()> {
+    let name = format!("attached-{}", slot.as_str());
+    let (created, _) = storage
+        .persist_wasm_upload(
+            blob(seed, format!("{name}-1").into_bytes()),
+            entry_with_slots(&name, vec![slot]),
+        )
+        .await?;
+    let principal =
+        PrincipalStore::create(storage, principal_create(seed), BASE_TS + u64::from(seed)).await?;
+    let attached = storage
+        .insert_chain_entry(chain_with_slot(
+            principal.id,
+            slot,
+            created.id,
+            sparse_order::STEP * 5,
+        ))
+        .await?;
+
+    let refused = storage
+        .replace_wasm_entry(
+            blob(seed + 1, format!("{name}-2").into_bytes()),
+            entry_with_slots(&name, vec![other]),
+            created.revision,
+        )
+        .await;
+    ensure!(
+        matches!(&refused, Err(StorageError::Conflict { message })
+            if message.contains(&format!("`{}`", slot.as_str())) && message.contains("detach")),
+        "removing an attached slot must conflict, got {refused:?}"
+    );
+    let kept = storage
+        .get_registry_entry_by_id(created.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("registry entry disappeared"))?;
+    ensure!(
+        kept.sha256 == created.sha256 && kept.revision == created.revision,
+        "a refused replacement must leave the entry unchanged"
+    );
+
+    let widened = storage
+        .replace_wasm_entry(
+            blob(seed + 2, format!("{name}-3").into_bytes()),
+            entry_with_slots(&name, vec![slot, other]),
+            created.revision,
+        )
+        .await?;
+    storage
+        .delete_chain_entry(attached.id, attached.revision)
+        .await?;
+    let narrowed = storage
+        .replace_wasm_entry(
+            blob(seed + 3, format!("{name}-4").into_bytes()),
+            entry_with_slots(&name, vec![other]),
+            widened.revision,
+        )
+        .await?;
+
+    // An entry that already lacks an attached slot must stay replaceable.
+    storage
+        .insert_chain_entry(chain_with_slot(
+            principal.id,
+            slot,
+            created.id,
+            sparse_order::STEP * 5,
+        ))
+        .await?;
+    storage
+        .replace_wasm_entry(
+            blob(seed + 4, format!("{name}-5").into_bytes()),
+            entry_with_slots(&name, vec![other]),
+            narrowed.revision,
+        )
         .await?;
     Ok(())
 }

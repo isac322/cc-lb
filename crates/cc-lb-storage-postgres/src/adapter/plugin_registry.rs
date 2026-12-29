@@ -222,6 +222,29 @@ impl PluginRegistryStore for PostgresStorage {
             });
         }
 
+        let attached_slots: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT slot FROM plugin_chains_v2 WHERE wasm_registry_id = $1",
+        )
+        .bind(current.id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        // Only a slot this replacement takes away: an entry that already lacked
+        // it is blocked at runtime and must stay replaceable.
+        if let Some(slot) = current.supported_slots.iter().find(|slot| {
+            !input.supported_slots.contains(slot)
+                && attached_slots
+                    .iter()
+                    .any(|attached| attached == slot.as_str())
+        }) {
+            return Err(StorageError::Conflict {
+                message: format!(
+                    "cannot remove slot `{}`: principals still use this plugin there; upload a build that keeps it, or detach the plugin first",
+                    slot.as_str()
+                ),
+            });
+        }
+
         let default_slots: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT slot FROM default_principal_plugin_chains_v1 WHERE wasm_registry_id = $1",
         )
@@ -236,7 +259,7 @@ impl PluginRegistryStore for PostgresStorage {
             if !input.supported_slots.contains(&parsed_slot) {
                 return Err(StorageError::Conflict {
                     message: format!(
-                        "cannot remove slot `{}` referenced by default principal plugin chain",
+                        "cannot remove slot `{}`: the default plugin chain still uses this plugin there; upload a build that keeps it, or detach the plugin first",
                         parsed_slot.as_str()
                     ),
                 });
