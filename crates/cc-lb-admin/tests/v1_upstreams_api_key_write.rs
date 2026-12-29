@@ -595,6 +595,37 @@ async fn pf_04_preflight_persists_nothing_but_audit() {
 /// A dropped `base_ur` would send the key to the provider's own address, and a
 /// dropped `api_key_env` would store an upstream that never gets a key.
 #[tokio::test]
+async fn pf_06_a_refused_value_is_not_reported_as_the_field() {
+    let harness = harness().await;
+    for (uri, body) in [
+        (
+            PREFLIGHT,
+            json!({ "kind": "anthropic_api_key", "api_key_value": 1_234_567 }),
+        ),
+        (
+            UPSTREAMS,
+            json!({ "name": "misplaced", "kind": "sk-misplaced" }),
+        ),
+        (
+            UPSTREAMS,
+            json!({
+                "name": "misplaced",
+                "kind": "anthropic_api_key",
+                "warmup_enabled": "unknown field `sk-misplaced`",
+            }),
+        ),
+    ] {
+        let response = harness.request("POST", uri, Some(body), None).await;
+        assert_flat(
+            &response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        );
+        assert_eq!(response.body["field"], Value::Null, "{:?}", response.body);
+    }
+}
+
+#[tokio::test]
 async fn pf_05_unknown_fields_are_refused() {
     let harness = harness().await;
     let id = create_ok(&harness, "env", PLAIN, json!({})).await;

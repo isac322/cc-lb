@@ -221,10 +221,26 @@ async fn json_extractor_rejection(response: Response<Body>) -> Response<Body> {
     validation_failed(parts.status, &message)
 }
 
-/// The answer to a body that a route does not accept. The first back-quoted
-/// word of `message` is the field.
+/// The answer to a body that a route does not accept. `field` is set only when
+/// `message` is about a field name: other messages quote a value, which can be
+/// a secret.
 pub(crate) fn validation_failed(status: StatusCode, message: &str) -> axum::response::Response {
-    let field = message.split('`').nth(1).filter(|field| !field.is_empty());
+    let mut parts = message.split('`');
+    let field = parts
+        .next()
+        .filter(|before| {
+            // A quoted string value can hold the same words.
+            !before.contains('"')
+                && [
+                    "unknown field ",
+                    "missing field ",
+                    "duplicate field ",
+                    "read-only field ",
+                ]
+                .iter()
+                .any(|words| before.ends_with(words))
+        })
+        .and_then(|_| parts.next());
     (
         status,
         Json(json!({

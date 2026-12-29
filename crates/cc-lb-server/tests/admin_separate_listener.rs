@@ -586,6 +586,12 @@ async fn admin_credential_cli_never_prints_a_misplaced_secret() {
             "HTTP status 422 Unprocessable Entity: validation_failed",
         ),
         (
+            "create with a secret as kind",
+            None,
+            create(SECRET),
+            "HTTP status 422 Unprocessable Entity: validation_failed",
+        ),
+        (
             "create with WIF",
             None,
             with(create("openai_api_key"), json!({ "wif_config": SECRET })),

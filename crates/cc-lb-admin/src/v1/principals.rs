@@ -368,11 +368,11 @@ async fn refuse_changed_read_only_field(
         return None;
     }
     let message = if sent_id.is_some_and(|id| id != record.id) {
-        "`id` cannot be changed"
+        "read-only field `id` cannot be changed"
     } else if kind.is_some_and(|kind| kind != record.kind) {
-        "`kind` cannot be changed"
+        "read-only field `kind` cannot be changed"
     } else if enabled.is_some_and(|enabled| enabled != record.enabled) {
-        "`enabled` cannot be changed here; use POST /admin/v1/principals/{id}/enable or /disable"
+        "read-only field `enabled` cannot be changed here; use POST /admin/v1/principals/{id}/enable or /disable"
     } else {
         return None;
     };

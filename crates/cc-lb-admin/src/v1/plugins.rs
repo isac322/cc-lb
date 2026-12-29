@@ -356,7 +356,7 @@ async fn refuse_changed_read_only_field(
         .find(|(field, value)| stored[field.as_str()] != **value)?;
     Some(validation_failed(
         StatusCode::UNPROCESSABLE_ENTITY,
-        &format!("`{field}` cannot be changed"),
+        &format!("read-only field `{field}` cannot be changed"),
     ))
 }
 

@@ -49,6 +49,7 @@ both destination fields.
 
 JSON requests with a field that the route does not accept return `422` with
 `"error": "validation_failed"` and the name in `field`. Nothing is changed.
+`field` is `null` when a value has the wrong type.
 The routes for Google, OAuth, and WIF credentials, `/destination`, upstream
 links, the WIF checks, and `/federation/connect` return `400` instead. Imported
 OAuth token files, plugin configuration, and configuration drafts may hold any
