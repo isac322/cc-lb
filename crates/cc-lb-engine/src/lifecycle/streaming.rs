@@ -1417,6 +1417,28 @@ pub(super) fn has_json_content_type(headers: &HeaderMap) -> bool {
         })
 }
 
+/// Whether the request asks for a response that is sent while it is generated:
+/// `stream` in the body, `stream` in the query of a stored-response read, or
+/// Gemini's streaming action, which streams for every `alt`.
+pub(super) fn requests_streamed_response(
+    parsed_body: Option<&Value>,
+    path: &str,
+    query: Option<&str>,
+) -> bool {
+    parsed_body
+        .and_then(|body| body.get("stream"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || path.ends_with(":streamGenerateContent")
+        || query.is_some_and(query_sets_stream)
+}
+
+/// Whether a form-encoded query has `stream=true`.
+pub(crate) fn query_sets_stream(query: &str) -> bool {
+    url::form_urlencoded::parse(query.as_bytes())
+        .any(|(name, value)| name == "stream" && value == "true")
+}
+
 pub(super) fn is_sse_response(
     headers: &HeaderMap,
     stream_requested: bool,
@@ -1441,6 +1463,57 @@ pub(super) fn is_sse_response(
                 media_type.trim().eq_ignore_ascii_case("text/event-stream")
             })
         })
+}
+
+#[cfg(test)]
+mod streamed_response_request_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_response_is_read_from_body_query_or_gemini_action() {
+        let streamed = serde_json::json!({"stream": true});
+        let buffered = serde_json::json!({"stream": false});
+        let gemini = serde_json::json!({"contents": []});
+        for (body, path, query, expected) in [
+            (Some(&streamed), "/v1/messages", None, true),
+            (Some(&buffered), "/v1/messages", None, false),
+            (Some(&gemini), "/v1/messages", None, false),
+            (None, "/v1/responses/resp_1", Some("stream=true"), true),
+            (
+                None,
+                "/v1/responses/resp_1",
+                Some("starting_after=4&stream=true"),
+                true,
+            ),
+            (None, "/v1/responses/resp_1", Some("stream=%74rue"), true),
+            (None, "/v1/responses/resp_1", Some("stream=false"), false),
+            (None, "/v1/responses/resp_1", None, false),
+            (
+                Some(&gemini),
+                "/v1beta/models/gemini-test:streamGenerateContent",
+                None,
+                true,
+            ),
+            (
+                Some(&gemini),
+                "/v1internal:streamGenerateContent",
+                Some("alt=json"),
+                true,
+            ),
+            (
+                Some(&gemini),
+                "/v1beta/models/gemini-test:generateContent",
+                Some("alt=sse"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                requests_streamed_response(body, path, query),
+                expected,
+                "{path} {query:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

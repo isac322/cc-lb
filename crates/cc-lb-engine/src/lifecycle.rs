@@ -81,13 +81,13 @@ use self::streaming::{
     held_error_body_is_json, incomplete_sse_event_budget_bytes, is_semantic_content_frame,
     is_sse_response, is_upstream_response_decode_error, keepalive_http_end_is_terminal,
     make_stream_error_frame, maybe_emit_chunk_heartbeat, new_activity_heartbeat_interval,
-    observe_sse_lifecycle_markers, observe_sse_terminal_event, response_from_collected,
-    scrubbed_upstream_error_body, semantic_body_bytes, semantic_terminal_event_type,
-    sse_bytes_may_carry_anthropic_provider_state, unsolicited_anthropic_sse_affinity_keys,
-    upstream_end_after_message_stop_is_acceptable,
+    observe_sse_lifecycle_markers, observe_sse_terminal_event, requests_streamed_response,
+    response_from_collected, scrubbed_upstream_error_body, semantic_body_bytes,
+    semantic_terminal_event_type, sse_bytes_may_carry_anthropic_provider_state,
+    unsolicited_anthropic_sse_affinity_keys, upstream_end_after_message_stop_is_acceptable,
 };
 pub(crate) use self::streaming::{
-    abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal,
+    abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal, query_sets_stream,
     sse_event_completes_response,
 };
 use self::types::{
@@ -11967,6 +11967,19 @@ impl Lifecycle {
             shaped_ctx
                 .downstream_headers
                 .remove(http::header::ACCEPT_ENCODING);
+        }
+        // A compressor that does not flush after each event holds events back,
+        // so a stream is not requested compressed. A request that reaches this
+        // point without Accept-Encoding stays without it.
+        if shaped_ctx
+            .downstream_headers
+            .contains_key(http::header::ACCEPT_ENCODING)
+            && requests_streamed_response(parsed_body, &ctx.path, ctx.query.as_deref())
+        {
+            shaped_ctx.downstream_headers.insert(
+                http::header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
         }
         let shape_context = shaped_ctx.dialect_shape_context();
         // Codex's backend has no hangup route. Both public and Codex-alias

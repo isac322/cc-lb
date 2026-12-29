@@ -114,10 +114,7 @@ pub(crate) fn query_requests_stream(
     query: Option<&str>,
 ) -> bool {
     capability == Some(ProviderCapability::MuseStoredResponse)
-        && query.is_some_and(|query| {
-            url::form_urlencoded::parse(query.as_bytes())
-                .any(|(name, value)| name == "stream" && value == "true")
-        })
+        && query.is_some_and(crate::lifecycle::query_sets_stream)
 }
 
 #[cfg(test)]
