@@ -967,7 +967,6 @@ describe('saving', () => {
       body: {
         expected_revision: 8,
         expected_fingerprint: 'sha256:current',
-        confirm_self_lockout: false,
       },
     });
     expect(
@@ -1106,6 +1105,36 @@ describe('saving', () => {
       await screen.findByText('Restart cc-lb to apply 1 change'),
     ).toBeDefined();
   });
+
+  it.each([
+    ['listener.admin_addr', 'Admin listens on (listener.admin_addr)'],
+    ['storage.url', 'Database URL (storage.url)'],
+    ['admin.auth', 'Admin sign-in providers (admin.auth)'],
+    ['upstream_wif', 'Workload identity (upstream_wif)'],
+  ])(
+    'names the setting %s that only the deployment can change',
+    async (field, name) => {
+      server.answers['POST /admin/v1/config/save'] = () =>
+        Response.json(
+          { error: 'deployment_owned_config', field },
+          { status: 409 },
+        );
+      const { user } = await openSettings();
+      await edit(user, 'Upstream total timeout', '20');
+      const dialog = await review(user);
+      await user.click(
+        within(dialog).getByRole('button', { name: 'Save 1 change' }),
+      );
+      expect(
+        await within(dialog).findByText('The config file could not be saved'),
+      ).toBeDefined();
+      expect(dialog.textContent).toContain(`${name} cannot be changed here.`);
+      expect(dialog.textContent).toContain('Your changes are kept.');
+      expect(document.body.textContent).not.toContain(
+        'deployment_owned_config',
+      );
+    },
+  );
 
   it('does not show a bare code when the file could not be written', async () => {
     server.answers['POST /admin/v1/config/save'] = () =>
@@ -1398,9 +1427,12 @@ describe('sign-in changes', () => {
     );
     await user.click(save);
     await waitFor(() =>
-      expect(writes().at(-1)).toMatchObject({
+      expect(writes().at(-1)).toEqual({
         route: 'POST /admin/v1/config/save',
-        body: { confirm_self_lockout: true },
+        body: {
+          expected_revision: 8,
+          expected_fingerprint: 'sha256:current',
+        },
       }),
     );
   });
@@ -1544,30 +1576,6 @@ describe('sign-in changes', () => {
     ).toBeNull();
     await waitFor(() =>
       expect(document.activeElement?.textContent).toBe('Add sign-in provider'),
-    );
-  });
-
-  it('asks for the confirmation when only the server sees the risk', async () => {
-    server.answers['POST /admin/v1/config/save'] = () =>
-      refusal(409, 'self_lockout_confirmation_required', 'confirm first');
-    const { user } = await openSettings();
-    await edit(user, 'Upstream total timeout', '20');
-    const dialog = await review(user);
-    expect(within(dialog).queryByRole('checkbox')).toBeNull();
-    await user.click(
-      within(dialog).getByRole('button', { name: 'Save 1 change' }),
-    );
-    await user.click(await within(dialog).findByRole('checkbox'));
-    server.answers = {};
-    await user.click(
-      within(dialog).getByRole('button', {
-        name: 'Save and accept lockout risk',
-      }),
-    );
-    await waitFor(() =>
-      expect(writes().at(-1)?.body).toMatchObject({
-        confirm_self_lockout: true,
-      }),
     );
   });
 

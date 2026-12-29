@@ -274,7 +274,7 @@ test('a failed save keeps the stored chain and says so', async ({
     await createJson<PluginChainEntry>(
       request,
       `/principals/${scenario.principal.id}/plugin-chain`,
-      { slot: 'router', wasm_registry_id: scenario.pluginId, order: 0 },
+      { slot: 'router', wasm_registry_id: scenario.pluginId },
     );
     const original = await scenario.chain();
     const entryPath = `/admin/v1/plugin-chain-entries/${original[0]!.id}`;
