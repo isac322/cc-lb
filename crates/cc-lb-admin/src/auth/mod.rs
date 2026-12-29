@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use cc_lb_config::{AdminAuthConfig, AdminAuthProviderConfig};
@@ -23,6 +23,7 @@ pub use identity::{AdminActorKind, AdminIdentity};
 
 use self::cloudflare_access::CloudflareAccessProvider;
 use self::static_token::StaticTokenProvider;
+use crate::AdminState;
 use crate::audit::record_auth_rejected_with_suppressed;
 
 const MAX_CONCURRENT_REJECT_SLEEPS: usize = 64;
@@ -318,73 +319,22 @@ pub fn build_providers(
         .collect()
 }
 
+/// Authenticates and authorizes a request for a registered admin route.
 pub(crate) async fn require_admin_auth(
     State(layer): State<AuthLayerState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let state = &layer.admin;
-    let mut identity = match state.admin_auth.authenticate(request.headers()).await {
+    let mut identity = match authenticate_or_reject(
+        &layer.admin,
+        request.headers(),
+        request.method(),
+        request.uri().path(),
+    )
+    .await
+    {
         Ok(identity) => identity,
-        Err(error) => {
-            let guard = &state.admin_auth.rejection_guard;
-            let Some(_sleep_permit) = guard.try_acquire_sleep() else {
-                guard.record_suppressed(1);
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    [(header::RETRY_AFTER, "1")],
-                    Json(json!({
-                        "error": "too_many_requests",
-                        "auth_mode": state.admin_auth.mode(),
-                    })),
-                )
-                    .into_response();
-            };
-
-            if let Some(claim) = guard.try_begin_audit(Instant::now()) {
-                match tokio::time::timeout(
-                    REJECT_AUDIT_WRITE_TIMEOUT,
-                    record_auth_rejected_with_suppressed(
-                        state,
-                        request.method(),
-                        request.uri().path(),
-                        error.reason(),
-                        claim.suppressed(),
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(())) => claim.mark_succeeded(),
-                    Ok(Err(audit_error)) => {
-                        claim.mark_failed();
-                        tracing::warn!(
-                            error = %audit_error,
-                            reason = error.reason(),
-                            "admin authentication rejection audit write failed"
-                        );
-                    }
-                    Err(_) => {
-                        claim.mark_uncertain();
-                        tracing::warn!(
-                            reason = error.reason(),
-                            timeout_secs = REJECT_AUDIT_WRITE_TIMEOUT.as_secs(),
-                            "admin authentication rejection audit write timed out"
-                        );
-                    }
-                }
-            } else {
-                guard.record_suppressed(1);
-            }
-            tokio::time::sleep(REJECT_SLEEP_DURATION).await;
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": "unauthorized",
-                    "auth_mode": state.admin_auth.mode(),
-                })),
-            )
-                .into_response();
-        }
+        Err(rejection) => return rejection,
     };
 
     if let Err(error) = authorize::authorize(&layer, &mut identity, &mut request).await {
@@ -393,6 +343,95 @@ pub(crate) async fn require_admin_auth(
 
     request.extensions_mut().insert(identity);
     next.run(request).await
+}
+
+/// Authenticates only. For the fallbacks that answer a path or method no admin
+/// route is registered for; every registered route needs [`require_admin_auth`].
+pub(crate) async fn require_admin_authentication(
+    State(state): State<AdminState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match authenticate_or_reject(
+        &state,
+        request.headers(),
+        request.method(),
+        request.uri().path(),
+    )
+    .await
+    {
+        Ok(_) => next.run(request).await,
+        Err(rejection) => rejection,
+    }
+}
+
+async fn authenticate_or_reject(
+    state: &AdminState,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+) -> Result<AdminIdentity, Response> {
+    let error = match state.admin_auth.authenticate(headers).await {
+        Ok(identity) => return Ok(identity),
+        Err(error) => error,
+    };
+    let guard = &state.admin_auth.rejection_guard;
+    let Some(_sleep_permit) = guard.try_acquire_sleep() else {
+        guard.record_suppressed(1);
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "1")],
+            Json(json!({
+                "error": "too_many_requests",
+                "auth_mode": state.admin_auth.mode(),
+            })),
+        )
+            .into_response());
+    };
+
+    if let Some(claim) = guard.try_begin_audit(Instant::now()) {
+        match tokio::time::timeout(
+            REJECT_AUDIT_WRITE_TIMEOUT,
+            record_auth_rejected_with_suppressed(
+                state,
+                method,
+                path,
+                error.reason(),
+                claim.suppressed(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => claim.mark_succeeded(),
+            Ok(Err(audit_error)) => {
+                claim.mark_failed();
+                tracing::warn!(
+                    error = %audit_error,
+                    reason = error.reason(),
+                    "admin authentication rejection audit write failed"
+                );
+            }
+            Err(_) => {
+                claim.mark_uncertain();
+                tracing::warn!(
+                    reason = error.reason(),
+                    timeout_secs = REJECT_AUDIT_WRITE_TIMEOUT.as_secs(),
+                    "admin authentication rejection audit write timed out"
+                );
+            }
+        }
+    } else {
+        guard.record_suppressed(1);
+    }
+    tokio::time::sleep(REJECT_SLEEP_DURATION).await;
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "unauthorized",
+            "auth_mode": state.admin_auth.mode(),
+        })),
+    )
+        .into_response())
 }
 
 #[cfg(test)]

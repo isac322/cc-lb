@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use axum::{Router, body::Body, http::HeaderMap};
 use cc_lb_config::{AdminAuthConfig, AdminAuthProviderConfig, Config};
-use cc_lb_storage_api::{AuditQueryScope, AuditStore, MetaStore, RBAC_BUILTIN_ADMIN_ID};
+use cc_lb_storage_api::{
+    AuditQueryScope, AuditStore, MetaStore, RBAC_BUILTIN_ADMIN_ID, RbacStore as _,
+};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -85,8 +87,14 @@ async fn drain_audit_tasks(auth: &AdminAuthenticator) {
     .unwrap();
 }
 
-#[tokio::test]
-async fn m_pay_aud_shadow_and_denial_never_audit_bodies_or_wait_on_storage() {
+struct Fixture {
+    _dir: tempfile::TempDir,
+    storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
+    auth: Arc<AdminAuthenticator>,
+    app: Router,
+}
+
+async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let mut state = crate::routes::tests::test_state_without_storage();
     let url = format!("sqlite://{}", dir.path().join("rbac.sqlite").display());
@@ -125,7 +133,22 @@ async fn m_pay_aud_shadow_and_denial_never_audit_bodies_or_wait_on_storage() {
     state.storage = Some(storage.clone());
     state.config = Arc::new(config);
     state.admin_auth = auth.clone();
-    let app = crate::router(state);
+    Fixture {
+        _dir: dir,
+        storage,
+        auth,
+        app: crate::router(state),
+    }
+}
+
+#[tokio::test]
+async fn m_pay_aud_shadow_and_denial_never_audit_bodies_or_wait_on_storage() {
+    let Fixture {
+        _dir,
+        storage,
+        auth,
+        app,
+    } = fixture().await;
     let session_path = "/admin/v1/auth/session";
     let mode_path = "/admin/v1/rbac/settings/mode";
     let roles_path = "/admin/v1/rbac/roles";
@@ -361,6 +384,91 @@ async fn m_pay_aud_shadow_and_denial_never_audit_bodies_or_wait_on_storage() {
     );
     assert!(!audit.to_string().contains(marker));
     assert!(!audit.to_string().contains("never-audited-claim"));
+}
+
+#[tokio::test]
+async fn unmatched_paths_and_methods_are_answered_without_a_policy_decision() {
+    let Fixture {
+        _dir,
+        storage,
+        auth,
+        app,
+    } = fixture().await;
+    let session_path = "/admin/v1/auth/session";
+    let (_, manager) = call(&app, Some("manager"), "GET", session_path, None, None).await;
+    let binding_path = format!(
+        "/admin/v1/rbac/actors/{}/bindings",
+        manager["actor_id"].as_str().unwrap()
+    );
+    let (status, _) = call(
+        &app,
+        None,
+        "POST",
+        &binding_path,
+        Some(&manager["actor_etag"]),
+        Some(json!({"role_id":RBAC_BUILTIN_ADMIN_ID,"role_etag":0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    for (from, mode) in [
+        (None, "off"),
+        (Some("off"), "shadow"),
+        (Some("shadow"), "enforce"),
+    ] {
+        if let Some(from) = from {
+            let (_, session) = call(&app, Some("manager"), "GET", session_path, None, None).await;
+            let (status, _) = call(
+                &app,
+                Some("manager"),
+                "POST",
+                "/admin/v1/rbac/settings/mode",
+                Some(&session["settings_etag"]),
+                Some(json!({"from":from,"to":mode})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        for (method, path, expected) in [
+            ("GET", "/admin/v1/not-a-route", StatusCode::NOT_FOUND),
+            (
+                "OPTIONS",
+                "/admin/v1/status",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-fixture-subject", "never-enrolled")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{mode} {method} {path}");
+        }
+        drain_audit_tasks(&auth).await;
+        let decisions = storage
+            .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 100, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| {
+                matches!(
+                    row.admin_action.as_deref(),
+                    Some("authz_denied" | "shadow_would_deny")
+                )
+            })
+            .count();
+        assert_eq!(decisions, 0, "mode {mode}");
+        let snapshot = storage.rbac_snapshot().await.unwrap();
+        assert!(
+            snapshot
+                .actors
+                .iter()
+                .all(|actor| actor.subject != "never-enrolled"),
+            "mode {mode}"
+        );
+    }
 }
 
 async fn call_with_view_as(

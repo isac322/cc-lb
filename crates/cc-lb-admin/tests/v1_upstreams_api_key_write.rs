@@ -1605,8 +1605,8 @@ async fn auth_02_every_new_route_requires_admin_auth() {
         assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
     let get_preflight = harness.request("GET", PREFLIGHT, None, None).await;
-    assert_eq!(get_preflight.status, StatusCode::FORBIDDEN);
-    assert_eq!(get_preflight.body["error"], "forbidden");
+    assert_eq!(get_preflight.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(get_preflight.header("allow"), Some("POST"));
 }
 
 #[tokio::test]
