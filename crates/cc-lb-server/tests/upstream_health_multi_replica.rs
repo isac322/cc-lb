@@ -7,6 +7,7 @@ use cc_lb_engine::upstream_health::{
     UpstreamAvailability, UpstreamHealthConfig, UpstreamHealthTransition,
 };
 use cc_lb_server::upstream_health_sync::{hydrate_from_store, spawn_upstream_health_sync};
+use cc_lb_storage_api::upstream::{UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStore};
 use cc_lb_storage_api::{
     MAX_CHANGE_PAYLOAD_LEN, Storage as StorageTrait, UpstreamHealthSnapshot, UpstreamHealthUpsert,
     decode_upstream_health_notify_payload, encode_upstream_health_notify_payload,
@@ -278,6 +279,92 @@ async fn sqlite_upsert_preserves_independent_lane_a_and_lane_b_state() {
     assert_eq!(s3.rate_limited_remaining_ms, 0);
 }
 
+fn demoted(upstream_id: Uuid) -> UpstreamHealthUpsert {
+    UpstreamHealthUpsert {
+        upstream_id,
+        lane_a_state: 1,
+        demoted_remaining_ms: 0,
+        rate_limited_remaining_ms: 0,
+        failure_streak: 1,
+        last_reason: HealthDegradationReason::Overload as u8,
+        clear_probe_lease: false,
+        update_lane_a: true,
+        update_rate_limit: false,
+    }
+}
+
+async fn create_upstream(storage: &dyn StorageTrait, id: Uuid, name: &str) -> UpstreamRecord {
+    UpstreamStore::create(
+        storage,
+        UpstreamCreate {
+            id,
+            name: name.to_owned(),
+            kind: UpstreamKind::AnthropicApiKey,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+        },
+    )
+    .await
+    .expect("create upstream")
+}
+
+/// The stored health rows, with the lease owner of each.
+async fn health_rows(storage: &dyn StorageTrait) -> Vec<(Uuid, Option<String>)> {
+    storage
+        .list_active_upstream_health()
+        .await
+        .expect("list health")
+        .into_iter()
+        .map(|row| (row.upstream_id, row.probe_lease_owner))
+        .collect()
+}
+
+async fn assert_soft_delete_removes_only_its_own_health_row(storage: &dyn StorageTrait) {
+    let deleted = create_upstream(storage, Uuid::from_u128(1), "deleted").await;
+    let kept = create_upstream(storage, Uuid::from_u128(2), "kept").await;
+    for id in [deleted.id, kept.id] {
+        storage
+            .upsert_upstream_health(&demoted(id))
+            .await
+            .expect("store health");
+    }
+    let stale = UpstreamStore::soft_delete(storage, deleted.id, deleted.revision + 1).await;
+    assert!(stale.is_err(), "stale revision");
+    assert_eq!(
+        health_rows(storage).await,
+        [(deleted.id, None), (kept.id, None)],
+        "a refused delete keeps the row"
+    );
+
+    UpstreamStore::soft_delete(storage, deleted.id, deleted.revision)
+        .await
+        .expect("delete upstream");
+    assert_eq!(health_rows(storage).await, [(kept.id, None)]);
+}
+
+#[tokio::test]
+async fn sqlite_soft_delete_removes_only_its_own_health_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage: Arc<dyn StorageTrait> = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite(
+            dir.path().join("delete.db").to_str().expect("utf8 path"),
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+        .await
+        .expect("sqlite open"),
+    );
+    storage.initialize().await.expect("sqlite init");
+    assert_soft_delete_removes_only_its_own_health_row(&*storage).await;
+}
+
 #[cfg(feature = "postgres")]
 mod postgres_multi_replica {
     use super::*;
@@ -290,9 +377,7 @@ mod postgres_multi_replica {
     use cc_lb_config::{AdminAuthProviderConfig, Config, PostgresPoolConfig, StorageConfig};
     use cc_lb_server::app::{ProxyRole, build_app_with_storage, build_proxy_app_with_storage};
     use cc_lb_storage_api::principal::{PrincipalCreate, PrincipalKind, PrincipalStore};
-    use cc_lb_storage_api::upstream::{
-        UpstreamCreate, UpstreamKind, UpstreamStore, UpstreamUpdate,
-    };
+    use cc_lb_storage_api::upstream::UpstreamUpdate;
     use cc_lb_storage_api::{
         ChangeChannel, ManagedKeyStore, MetaStore, ProbeLeaseResult, RuntimeChangeNotifier,
         UpstreamHealthStateStore,
@@ -898,6 +983,100 @@ mod postgres_multi_replica {
         assert_eq!(s3.rate_limited_remaining_ms, 0);
 
         drop(storage);
+        drop_schema(&base_url, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_soft_delete_removes_only_its_own_health_row() {
+        let Some(base_url) = pg_url() else {
+            eprintln!("skipped: no CI_POSTGRES_URL/TEST_DATABASE_URL/DATABASE_URL set");
+            return;
+        };
+        let (scoped_url, pool_opts, schema) =
+            open_isolated_pg().await.expect("open isolated PG schema");
+        let pool = pool_opts.connect(&scoped_url).await.expect("pool");
+        let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+        storage.initialize().await.expect("init PG schema");
+        assert_soft_delete_removes_only_its_own_health_row(&storage).await;
+        pool.close().await;
+        drop_schema(&base_url, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn late_peer_notice_for_a_deleted_upstream_takes_no_probe_lease() {
+        let Some(base_url) = pg_url() else {
+            eprintln!("skipped: no CI_POSTGRES_URL/TEST_DATABASE_URL/DATABASE_URL set");
+            return;
+        };
+        let (scoped_url, pool_opts, schema) =
+            open_isolated_pg().await.expect("open isolated PG schema");
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let pool_a = pool_opts
+            .clone()
+            .connect(&scoped_url)
+            .await
+            .expect("pool A");
+        let pool_b = pool_opts.connect(&scoped_url).await.expect("pool B");
+        let storage_a = Arc::new(PostgresStorage::new(pool_a.clone(), clock.clone()));
+        storage_a.initialize().await.expect("init PG schema");
+        let peer = PostgresStorage::new(pool_b.clone(), clock.clone());
+
+        // Leases are requested in ID order, so the deleted upstream would go first.
+        let deleted = create_upstream(&*storage_a, Uuid::from_u128(1), "deleted").await;
+        let live = create_upstream(&*storage_a, Uuid::from_u128(2), "live").await;
+
+        let mut changes = storage_a.subscribe().await.expect("subscribe A");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let notifier = tokio::spawn({
+            let (storage, cancel) = (storage_a.clone(), cancel.clone());
+            async move { storage.run(cancel).await }
+        });
+        let established = changes.recv().await.expect("listener event");
+        assert_eq!(established.payload, "postgres-listener-established");
+
+        let availability = Arc::new(
+            UpstreamAvailability::new(UpstreamHealthConfig::default(), clock)
+                .with_replica_id("replica-a"),
+        );
+        availability.retain_upstreams([deleted.id, live.id].into());
+        let sync = spawn_upstream_health_sync(availability.clone(), storage_a.clone());
+
+        UpstreamStore::soft_delete(&*storage_a, deleted.id, deleted.revision)
+            .await
+            .expect("delete upstream");
+        availability.retain_upstreams([live.id].into());
+
+        // The peer has not seen the delete yet. Notices arrive in order.
+        for id in [deleted.id, live.id] {
+            peer.upsert_upstream_health(&demoted(id))
+                .await
+                .expect("peer stores health");
+        }
+        let rows = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let rows = health_rows(&peer).await;
+                if rows
+                    .iter()
+                    .any(|(id, owner)| *id == live.id && owner.is_some())
+                {
+                    return rows;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replica A leases the live upstream");
+        assert_eq!(
+            rows,
+            [(deleted.id, None), (live.id, Some("replica-a".to_owned()))]
+        );
+        assert!(availability.slot_snapshot(deleted.id).is_none());
+
+        sync.shutdown().await;
+        cancel.cancel();
+        let _ = notifier.await;
+        pool_a.close().await;
+        pool_b.close().await;
         drop_schema(&base_url, &schema).await;
     }
 }

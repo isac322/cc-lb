@@ -320,15 +320,6 @@ impl UpstreamHealthStateStore for PostgresStorage {
         }
     }
 
-    async fn delete_upstream_health(&self, upstream_id: Uuid) -> StorageResult<()> {
-        sqlx::query("DELETE FROM upstream_health_state_v1 WHERE upstream_id = $1")
-            .bind(upstream_id)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
-        Ok(())
-    }
-
     async fn list_api_key_stops(&self) -> StorageResult<Vec<ApiKeyStop>> {
         super::upstream_api_key_stop::list(self).await
     }
