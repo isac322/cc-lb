@@ -760,6 +760,22 @@ impl LazyRefreshClaimGuard for CompleteRefreshClaimGuard {
         })
     }
 
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<crate::refresh::OAuthRefreshLeaseState> {
+        Ok(crate::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &crate::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
+
     async fn complete_and_bump_generation(
         &self,
         _upstream_id: Uuid,
@@ -789,6 +805,22 @@ impl LazyRefreshClaimGuard for AcquiredClaimGuard {
     ) -> StorageResult<LazyRefreshClaim> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(LazyRefreshClaim::Acquired)
+    }
+
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<crate::refresh::OAuthRefreshLeaseState> {
+        Ok(crate::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &crate::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
     }
 
     async fn complete_and_bump_generation(
@@ -2279,9 +2311,12 @@ async fn scheduled_oauth_refresh_retains_lease_when_shutdown_cancels_after_provi
             .storage
             .get_meta_value(&lease_key1)
             .await
-            .expect("read retained meta")
-            .as_deref(),
-        Some(held_before1.as_str())
+            .expect("read retained meta"),
+        Some(held_before1.replacen(
+            &format!("held:{starting_gen1}:"),
+            &format!("held:{starting_gen1}:retained-"),
+            1
+        ))
     );
 
     let second_claim = crate::refresh::try_acquire_oauth_refresh_lease_cancellation_safe(
@@ -2553,9 +2588,12 @@ async fn scheduled_oauth_refresh_uses_persisted_lease_expiry_after_lost_renewal_
             .storage
             .get_meta_value(&lease_key)
             .await
-            .expect("read retained renewed meta")
-            .as_deref(),
-        Some(renewed_held.as_str())
+            .expect("read retained renewed meta"),
+        Some(format!(
+            "held:{}:retained-{}:{renewed_expiry}",
+            parts[1], parts[2]
+        )),
+        "the marker keeps the expiry that storage holds"
     );
     server.abort();
 }

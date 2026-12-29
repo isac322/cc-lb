@@ -414,6 +414,22 @@ impl LazyRefreshClaimGuard for ImmediateClaims {
         Ok(LazyRefreshClaim::Acquired)
     }
 
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<cc_lb_server::refresh::OAuthRefreshLeaseState> {
+        Ok(cc_lb_server::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &cc_lb_server::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
+
     async fn complete_and_bump_generation(
         &self,
         _upstream_id: Uuid,
@@ -448,6 +464,22 @@ impl LazyRefreshClaimGuard for TerminalOnWait {
         Ok(LazyRefreshClaim::Enqueued {
             idempotency_key: "terminal-worker".to_owned(),
         })
+    }
+
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<cc_lb_server::refresh::OAuthRefreshLeaseState> {
+        Ok(cc_lb_server::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &cc_lb_server::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
     }
 
     async fn complete_and_bump_generation(
@@ -601,6 +633,22 @@ impl LazyRefreshClaimGuard for DoneOnWait {
         Ok(LazyRefreshClaim::Enqueued {
             idempotency_key: "completed-without-token-change".to_owned(),
         })
+    }
+
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<cc_lb_server::refresh::OAuthRefreshLeaseState> {
+        Ok(cc_lb_server::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &cc_lb_server::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
     }
 
     async fn complete_and_bump_generation(

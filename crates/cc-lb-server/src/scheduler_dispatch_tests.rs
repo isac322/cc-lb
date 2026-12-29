@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "scheduler_dispatch_tests/support.rs"]
 mod support;
+#[path = "scheduler_dispatch_tests/token_refresh.rs"]
+mod token_refresh;
 #[path = "scheduler_dispatch_tests/vertex_catalogs.rs"]
 mod vertex_catalogs;
 #[path = "scheduler_dispatch_tests/warmup_lanes.rs"]
@@ -115,7 +117,7 @@ impl KeepaliveDispatcher for StaticRenewalDispatcher {
 
 #[cfg(all(test, feature = "storage-sqlite"))]
 #[tokio::test]
-async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_advances() {
+async fn lazy_refresh_fails_while_a_retry_is_scheduled_and_joins_it_once_it_runs() {
     use cc_lb_aead::{EncryptedOAuthTokens, OAuthTokenBundle};
     use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
     use cc_lb_scheduler::worker::{SchedulerBackend, SchedulerCtx, build_adaptive_worker};
@@ -131,8 +133,8 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
 
     struct ObservedClaims {
         inner: ApalisLazyRefreshClaimGuard,
-        pool: sqlx::SqlitePool,
-        pending_observed: mpsc::UnboundedSender<()>,
+        /// The job state each caller read, in order.
+        states: mpsc::UnboundedSender<LazyRefreshTaskState>,
     }
 
     #[async_trait]
@@ -168,6 +170,24 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
                 .await
         }
 
+        async fn lease_state(
+            &self,
+            upstream_id: Uuid,
+            now_unix_secs: u64,
+        ) -> StorageResult<crate::refresh::OAuthRefreshLeaseState> {
+            self.inner.lease_state(upstream_id, now_unix_secs).await
+        }
+
+        async fn mark_fallback_claim_retained(
+            &self,
+            upstream_id: Uuid,
+            lease: &crate::refresh::LazyRefreshFallbackLease,
+        ) -> StorageResult<()> {
+            self.inner
+                .mark_fallback_claim_retained(upstream_id, lease)
+                .await
+        }
+
         async fn complete_and_bump_generation(
             &self,
             upstream_id: Uuid,
@@ -185,17 +205,7 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
 
         async fn task_state(&self, key: &str) -> StorageResult<LazyRefreshTaskState> {
             let state = self.inner.task_state(key).await?;
-            let pending: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM Jobs WHERE idempotency_key = ? AND status = 'Pending' AND attempts = 1",
-            )
-            .bind(key)
-            .fetch_one(&self.pool)
-            .await
-            .expect("observe retried OAuth task");
-            if pending == 1 {
-                assert_eq!(state, LazyRefreshTaskState::Active);
-                let _ = self.pending_observed.send(());
-            }
+            let _ = self.states.send(state.clone());
             Ok(state)
         }
 
@@ -333,14 +343,13 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
         #[cfg(feature = "storage-postgres")]
         SchedulerBackend::Postgres(_) => panic!("expected SQLite scheduler"),
     };
-    let (pending_tx, mut pending_rx) = mpsc::unbounded_channel();
+    let (states_tx, mut states) = mpsc::unbounded_channel();
     let claims = Arc::new(ObservedClaims {
         inner: ApalisLazyRefreshClaimGuard::new(
             fixture.backend.backend.clone(),
             fixture.storage.clone(),
         ),
-        pool: pool.clone(),
-        pending_observed: pending_tx,
+        states: states_tx,
     });
     let refresher = Arc::new(LazyRefresher::new_with_claim_guard(
         LazyRefresherDeps {
@@ -392,7 +401,10 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
         endpoint,
     };
     let upstream_id = upstream.id;
-    let waiter = tokio::spawn(async move { refresher.refresh_one(upstream_id).await });
+    let waiter = tokio::spawn({
+        let refresher = refresher.clone();
+        async move { refresher.refresh_one(upstream_id).await }
+    });
     let key = OAuthRefreshJob::new(upstream_id).generation_idempotency_key(starting_generation, 1);
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -406,23 +418,40 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
                 && attempts >= 1
                 && !matches!(status.as_str(), "Queued" | "Running")
             {
-                assert_eq!(status, "Pending", "transient refresh must stay active");
+                assert_eq!(status, "Pending", "transient refresh must be retried");
                 assert_eq!(attempts, 1);
                 break;
             }
             tokio::task::yield_now().await;
         }
-        pending_rx
-            .recv()
-            .await
-            .expect("lazy waiter observed Pending retry as Active");
     })
     .await
-    .expect("first refresh retries and waiter observes active task");
-    assert!(
-        !waiter.is_finished(),
-        "waiter must not fail or fall back across Pending retry"
-    );
+    .expect("first refresh schedules a retry");
+    let parked_until: i64 = sqlx::query_scalar("SELECT run_at FROM Jobs WHERE idempotency_key = ?")
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("read scheduled retry");
+    tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter does not wait for the scheduled retry")
+        .expect("waiter task")
+        .expect_err("the first attempt failed");
+    tokio::time::timeout(Duration::from_secs(5), refresher.refresh_one(upstream_id))
+        .await
+        .expect("later caller does not wait for the scheduled retry")
+        .expect_err("no refresh is running or due");
+    let mut last_state = None;
+    while let Ok(state) = states.try_recv() {
+        last_state = Some(state);
+    }
+    assert_eq!(last_state, Some(LazyRefreshTaskState::RetryScheduled));
+    let run_at: i64 = sqlx::query_scalar("SELECT run_at FROM Jobs WHERE idempotency_key = ?")
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("read scheduled retry");
+    assert_eq!(run_at, parked_until, "requests must not move the retry");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         fixture
@@ -441,6 +470,15 @@ async fn lazy_refresh_waits_across_rescheduled_pending_retry_until_generation_ad
         .await
         .expect("second worker attempt starts")
         .expect("second token request");
+    let waiter = tokio::spawn(async move { refresher.refresh_one(upstream_id).await });
+    // The second read proves that the caller waits for the running attempt.
+    for _ in 0..2 {
+        let state = tokio::time::timeout(Duration::from_secs(30), states.recv())
+            .await
+            .expect("waiter reads the job")
+            .expect("waiter holds the claims");
+        assert_eq!(state, LazyRefreshTaskState::Active);
+    }
     assert!(
         !waiter.is_finished(),
         "waiter remains pending before generation advances"

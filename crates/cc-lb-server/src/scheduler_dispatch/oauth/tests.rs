@@ -1411,6 +1411,22 @@ impl LazyRefreshClaimGuard for RecordingClaimGuard {
         })
     }
 
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<crate::refresh::OAuthRefreshLeaseState> {
+        Ok(crate::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &crate::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
+
     async fn complete_and_bump_generation(
         &self,
         _upstream_id: Uuid,
