@@ -1471,7 +1471,7 @@ cc-lb admin --base-url "http://[::1]:9090" \
   upstreams import --id <UPSTREAM_ID> --revision <SPEC_REVISION> --input ./auth.json
 ```
 
-To create an upstream with the CLI, copy the file and add `name` and `"kind": "muse_oauth"` beside `providers`.
+To create an upstream with the CLI, copy the file and add `name` and `"kind": "muse_oauth"` beside `providers`. The CLI ignores other top-level keys that Muse Code writes.
 
 | Status and code | Meaning |
 |---|---|

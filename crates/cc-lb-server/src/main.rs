@@ -317,7 +317,6 @@ fn take_muse_code_login(
     providers: Value,
 ) -> Result<(), AdminCliError> {
     use cc_lb_oauth_protocol::{MuseImportError, parse_muse_import};
-    spec.remove("schema_version");
 
     if ["oauth_tokens", "oauth_token_bundle"]
         .iter()
@@ -363,7 +362,9 @@ fn split_credential(
             "provide either base_url or clear_base_url, not both",
         ));
     }
-    if let Some(providers) = spec.remove("providers") {
+    let providers = spec.remove("providers");
+    let from_muse_code = providers.is_some();
+    if let Some(providers) = providers {
         take_muse_code_login(spec, providers)?;
     }
     let tokens = spec.remove("oauth_tokens");
@@ -386,6 +387,16 @@ fn split_credential(
         (Some(tokens), None, None, None) => {
             body.insert("oauth_tokens".to_owned(), tokens);
             move_field(spec, &mut body, "project_id");
+            if from_muse_code {
+                // Muse Code owns the file and may add keys to it. Keep only the
+                // settings that a Muse upstream has.
+                spec.retain(|field, _| {
+                    matches!(
+                        field.as_str(),
+                        "name" | "kind" | "enabled" | "warmup_enabled" | "warmup_dialect_plugin"
+                    )
+                });
+            }
             "oauth-credential"
         }
         (None, Some(key), None, None) => {

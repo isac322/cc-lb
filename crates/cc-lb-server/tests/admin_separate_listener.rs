@@ -638,6 +638,47 @@ async fn admin_credential_cli_never_prints_a_misplaced_secret() {
     }
 }
 
+/// Muse Code owns `auth.json` and may add keys to it.
+#[tokio::test]
+async fn admin_credential_cli_ignores_other_keys_of_a_muse_auth_file() {
+    let server = common::spawn_test_server().await;
+    let file = json!({
+        "schema_version": 1,
+        "last_used_provider": "meta",
+        "providers": { "meta": { "access_token": "cli-fixture-secret", "mechanism": "oauth" } },
+        // An address that no upstream may use stops the import before Meta.
+        "base_url": "not a URL",
+    });
+    let mut create = file.clone();
+    create["name"] = json!("cli-muse");
+    create["kind"] = json!("muse_oauth");
+    let output = run_cli_import(server.admin_addr, "credential", None, None, create).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The upstream exists, so only the credential route refused something.
+    assert!(stderr.contains("has committed changes"), "{stderr}");
+    assert!(stderr.contains("HTTP status 400"), "{stderr}");
+
+    let created = common::admin_get(server.admin_addr, "/admin/v1/upstreams", "admin-token")
+        .await
+        .unwrap();
+    let list: Value = serde_json::from_str(&created.body).unwrap();
+    let upstream = list["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|upstream| upstream["name"] == "cli-muse")
+        .unwrap();
+    let existing = (
+        upstream["id"].as_str().unwrap(),
+        upstream["spec_revision"].as_u64().unwrap(),
+    );
+    let output = run_cli_import(server.admin_addr, "credential", Some(existing), None, file).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // No upstream update came first.
+    assert!(!stderr.contains("has committed changes"), "{stderr}");
+    assert!(stderr.contains("HTTP status 400"), "{stderr}");
+}
+
 /// Returns the fields of a credential route as its refusal of an unknown one
 /// lists them.
 async fn credential_route_fields(
