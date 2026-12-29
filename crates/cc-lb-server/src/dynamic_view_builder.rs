@@ -3800,8 +3800,12 @@ impl Signer for RefreshingSubscriptionSigner {
                     signed_generation: signed_generation_for(self.record.kind, signed_generation),
                 }),
             },
-            Err(_) => {
-                if let Some(generation) = attempted_generation {
+            Err(error) => {
+                // A refresh that did not finish says nothing about the credential,
+                // and the refresh itself records a rejection by the provider.
+                if let Some(generation) = attempted_generation
+                    && matches!(error, SignerError::ExpiredToken { .. })
+                {
                     persist_subscription_unauthorized(
                         self.store.as_ref(),
                         self.record.id,
@@ -8713,6 +8717,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refresh_that_fails_after_a_401_marks_only_a_rejected_credential() {
+        #[derive(Clone, Copy, Debug)]
+        enum Refresh {
+            /// Fails without an answer about the credential.
+            FailsTemporarily,
+            /// Cannot read the stored credential.
+            CannotReadStorage,
+            /// The provider rejects the refresh token. The refresh records it.
+            IsRejected,
+            /// The credential has no refresh token to use.
+            IsNotPossible,
+        }
+
+        struct FailingRefresh {
+            storage: Arc<Storage>,
+            rejected: bool,
+        }
+
+        #[async_trait]
+        impl cc_lb_signer_anthropic_oauth::LazyRefreshHandle for FailingRefresh {
+            async fn refresh_one(
+                &self,
+                upstream_id: Uuid,
+            ) -> Result<(), cc_lb_signer_anthropic_oauth::LazyRefreshError> {
+                if self.rejected {
+                    UpstreamStore::set_status(
+                        self.storage.as_ref(),
+                        upstream_id,
+                        UpstreamStatusUpdate {
+                            last_apply_error: Some(Some("status_400".to_owned())),
+                            ..UpstreamStatusUpdate::default()
+                        },
+                    )
+                    .await
+                    .expect("record rejection");
+                }
+                Err(cc_lb_signer_anthropic_oauth::LazyRefreshError::Failed {
+                    reason: "scripted refresh failure".to_owned(),
+                })
+            }
+        }
+
+        let openai = (
+            UpstreamKind::OpenaiOauth,
+            Upstream::OpenaiDirect { base_url: None },
+        );
+        let gemini = (
+            UpstreamKind::GeminiOauth,
+            Upstream::GeminiDirect { base_url: None },
+        );
+        let xai = (
+            UpstreamKind::XaiOauth,
+            Upstream::XaiDirect { base_url: None },
+        );
+        for ((kind, upstream), case, marked) in [
+            (openai.clone(), Refresh::FailsTemporarily, None),
+            (gemini.clone(), Refresh::FailsTemporarily, None),
+            (xai.clone(), Refresh::FailsTemporarily, None),
+            (openai.clone(), Refresh::CannotReadStorage, None),
+            (gemini.clone(), Refresh::CannotReadStorage, None),
+            (xai.clone(), Refresh::CannotReadStorage, None),
+            (openai.clone(), Refresh::IsRejected, Some("status_400")),
+            (gemini.clone(), Refresh::IsRejected, Some("status_400")),
+            (xai.clone(), Refresh::IsRejected, Some("status_400")),
+            (openai, Refresh::IsNotPossible, Some("status_401")),
+            (gemini, Refresh::IsNotPossible, Some("status_401")),
+            (xai, Refresh::IsNotPossible, Some("status_401")),
+        ] {
+            let (_dir, storage) = storage_fixture(62).await;
+            let aead = Arc::new(AeadService::from_master_key([19; 32]));
+            let mut tokens = expired_tokens();
+            tokens.expires_at_unix_secs = 1_900_000_000;
+            tokens.never_refresh = matches!(case, Refresh::IsNotPossible);
+            let record = oauth_record(&storage, &aead, "rejected", kind, tokens, None).await;
+            let store = Arc::new(CountingUpstreamStore {
+                inner: storage.clone(),
+                get_by_name_calls: AtomicUsize::new(0),
+                get_by_id_calls: AtomicUsize::new(0),
+                fail_get_by_id: std::sync::atomic::AtomicBool::new(false),
+            });
+            let signer = DbCompositeSignerFactory::new(
+                vec![record.clone()],
+                store.clone(),
+                aead,
+                Some(Arc::new(FailingRefresh {
+                    storage: storage.clone(),
+                    rejected: matches!(case, Refresh::IsRejected),
+                })),
+                Arc::new(TestClock::new_at_secs(1_700_000_000)),
+                (Default::default(), Default::default()),
+            )
+            .with_router_choice_state(record.name)
+            .build(&upstream)
+            .await
+            .expect("signer");
+            cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+                .await
+                .expect("the stored token has not expired");
+            store
+                .fail_get_by_id
+                .store(matches!(case, Refresh::CannotReadStorage), Ordering::SeqCst);
+
+            let decision = signer
+                .on_unauthorized(&UpstreamError::Unauthorized {
+                    status: http::StatusCode::UNAUTHORIZED,
+                    body: None,
+                })
+                .await;
+
+            assert!(matches!(decision, RetryDecision::Fail), "{kind:?} {case:?}");
+            let stored = UpstreamStore::get_by_id(storage.as_ref(), record.id)
+                .await
+                .expect("read upstream")
+                .expect("upstream exists");
+            assert_eq!(
+                stored.last_apply_error.as_deref(),
+                marked,
+                "{kind:?} {case:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn dynamic_factory_scrub_secrets_retains_in_flight_tokens_across_many_rotations() {
         struct RotatingRefreshHandle {
             storage: Arc<Storage>,
@@ -9227,6 +9354,7 @@ mod tests {
         inner: Arc<Storage>,
         get_by_name_calls: AtomicUsize,
         get_by_id_calls: AtomicUsize,
+        fail_get_by_id: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -9242,6 +9370,11 @@ mod tests {
 
         async fn get_by_id(&self, id: Uuid) -> StorageResult<Option<UpstreamRecord>> {
             self.get_by_id_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_get_by_id.load(Ordering::SeqCst) {
+                return Err(StorageError::Unavailable {
+                    message: "scripted read failure".to_owned(),
+                });
+            }
             UpstreamStore::get_by_id(&*self.inner, id).await
         }
 
@@ -9334,6 +9467,7 @@ mod tests {
             inner: storage.clone(),
             get_by_name_calls: AtomicUsize::new(0),
             get_by_id_calls: AtomicUsize::new(0),
+            fail_get_by_id: std::sync::atomic::AtomicBool::new(false),
         });
         let vertex_state = Arc::new(VertexState::new(counting_store.clone()));
         let factory = DbCompositeSignerFactory::new_with_vertex_state(
