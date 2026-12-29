@@ -28,7 +28,7 @@ docker compose -f docker-compose.split.yml up --build
 
 Compose reads `.env` from this directory; variables exported in your shell override it. Keep the file out of source control and back it up together with the database. The master key encrypts the stored credentials, and a new key cannot read them.
 
-Services restart until PostgreSQL is reachable. `docker compose -f docker-compose.split.yml down` keeps the database; add `-v` to delete it. Stopping waits up to 90 seconds for open streams.
+Services restart until PostgreSQL is reachable. `docker compose -f docker-compose.split.yml down` keeps the database; add `-v` to delete it. When a proxy stops, open streams get up to 30 seconds to finish (`drain_secs` in `cc-lb.split.toml`), then it closes them. `stop_grace_period: 90s` in the Compose file is only the limit after which Docker kills the container; keep it longer than `drain_secs`.
 
 Use PostgreSQL. A build that also includes SQLite accepts it, but separate files are never shared, and with one shared file admin changes, including key revocation, can take more than a minute to reach the proxy.
 
