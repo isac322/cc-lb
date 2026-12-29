@@ -12,6 +12,16 @@ The walkthrough below uses a static proxy key for quick testing (or open `/conne
 
 The complete Anthropic API-key flow is shown first; the same admin create endpoint also accepts OpenAI, Gemini, xAI, and Muse API-key kinds below.
 
+## Load the admin token
+
+The commands below read `CC_LB_ADMIN_TOKEN` from your shell. In the terminal where you will run them, go to the directory that holds the `.env` file from the setup and load it:
+
+```bash
+set -a
+. ./.env
+set +a
+```
+
 ## Create an Anthropic API-key upstream
 
 First create the upstream without a credential:

@@ -69,13 +69,6 @@
     .btn-icon:hover { border-color: var(--accent); }
 
     .layout { display: grid; grid-template-columns: 260px 1fr; max-width: 1280px; margin: 0 auto; }
-    @media (max-width: 900px) {
-      .layout { grid-template-columns: 1fr; }
-      .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
-      main { padding: 24px 20px 60px; }
-      .topbar input[type="search"] { width: 140px; }
-    }
-
     .sidebar {
       position: sticky; top: 53px; align-self: start;
       height: calc(100vh - 53px); overflow-y: auto;
@@ -238,6 +231,19 @@
     }
     details > summary { cursor: pointer; font-weight: 600; }
     details[open] > summary { margin-bottom: 8px; }
+
+    /* Last, so that these rules override the ones above. */
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: minmax(0, 1fr); }
+      .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+      main { padding: 24px 20px 60px; }
+      main p, main li, td code { overflow-wrap: anywhere; }
+      table { display: block; overflow-x: auto; }
+      th { white-space: nowrap; }
+      .topbar { padding: 10px 20px; gap: 10px; }
+      .topbar .tag { display: none; }
+      .topbar input[type="search"] { width: 140px; }
+    }
   </style>
 </head>
 <body data-theme="dark">
@@ -367,8 +373,9 @@ semaphore_per_upstream  = 100
 
       <li>
         <h3>환경변수 (마스터키 + admin provider 토큰)</h3>
-        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다. <code>.env</code>는 한 번만 만들고 데이터와 함께 백업하세요. 새 마스터키로는 저장된 자격증명을 읽을 수 없습니다. 이미 파일이 있으면 첫 명령은 덮어쓰지 않고 실패합니다. 다시 시작할 때는 두 번째 명령만 실행합니다.</p>
-        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># 처음 한 번만: secret 파일 생성
+        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다. <code>.env</code>는 한 번만 만들고 데이터와 함께 백업하세요. 새 마스터키로는 저장된 자격증명을 읽을 수 없습니다. 이미 <code>.env</code>가 있으면 첫 명령은 덮어쓰지 않고 실패합니다. 다시 시작할 때는 두 번째 명령만 실행합니다.</p>
+        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># 처음 한 번만: 데이터 디렉터리와 secret 파일 생성
+mkdir -p ./data
 (
   umask 077
   set -C
@@ -1083,7 +1090,7 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
     var upstreamName = up === 'custom' ? 'custom_gw' : up;
     var keyFileBaseUrl = up === 'custom' ? ',"base_url":"' + bCustomUrl.value + '"' : '';
     toml += '[runtime]\n';
-    toml += 'data_dir = "/var/lib/cc-lb"\n\n';
+    toml += 'data_dir = "' + (bStorage.checked ? '/var/lib/cc-lb' : './data') + '"\n\n';
 
     toml += '[storage]\n';
     toml += 'kind = "sqlite"\n';
@@ -1114,6 +1121,10 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
 
     // 커맨드 부분
     var cmd = '';
+    if (bStorage.checked) {
+      cmd += '# 0) 데이터 디렉터리를 만들고 현재 사용자에게 권한 부여\n';
+      cmd += 'sudo install -d -o "$(id -un)" /var/lib/cc-lb\n\n';
+    }
     cmd += '# 1) 환경변수: .env가 없을 때만 생성. 새 마스터키로는 저장된 자격증명을 읽을 수 없음\n';
     cmd += '[ -e .env ] || (\n';
     cmd += '  umask 077\n';
@@ -1156,7 +1167,10 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
     }
     cmd += '\n# 5) 호출 (model은 사용 중인 provider에 맞춰 조정)\n';
     var sampleModel = 'claude-sonnet-4-5-20250929';
-    cmd += 'curl -s -X POST http://127.0.0.1:8080/v1/messages \\\n';
+    if (bTls.checked) {
+      cmd += '# 127.0.0.1 대신 인증서에 있는 호스트 이름을 사용\n';
+    }
+    cmd += 'curl -s -X POST ' + (bTls.checked ? 'https' : 'http') + '://127.0.0.1:8080/v1/messages \\\n';
     cmd += '  -H "x-api-key: $CC_LB_PROXY_KEY" \\\n';
     cmd += '  -H "anthropic-version: 2023-06-01" \\\n';
     cmd += '  -H "content-type: application/json" \\\n';
