@@ -420,3 +420,104 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
         "cli-vertex-quota-project"
     );
 }
+
+/// The server refuses a field it does not know. The CLI must not hide such a
+/// field from it, and must show which one was refused.
+#[tokio::test]
+async fn admin_credential_cli_names_refused_fields_and_drops_none() {
+    let server = common::spawn_test_server().await;
+    let storage = cc_lb_storage_sqlite::open_sqlite_existing(
+        &format!("sqlite://{}", server.sqlite_path.display()),
+        Arc::new(cc_lb_clock::SystemClock),
+    )
+    .await
+    .unwrap();
+    const KEY: &str = "sk-proj-cli-fixture-secret-1234567890";
+    let refused = async |existing: Option<(&str, u64)>, body: Value, words: &[&str]| {
+        let request = body.to_string();
+        let output = run_cli_import(&server, "credential", existing, None, body).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{request}");
+        assert!(output.stdout.is_empty(), "{request}");
+        for word in words {
+            assert!(stderr.contains(word), "{request}: {stderr}");
+        }
+        assert!(!stderr.contains("cli-fixture-secret"), "{stderr}");
+        assert!(!stderr.contains("committed changes"), "{stderr}");
+    };
+
+    let new = |field: &str, value: Value| {
+        let mut body = json!({ "name": "cli-refused", "kind": "openai_api_key" });
+        body[field] = value;
+        body
+    };
+    for (body, words) in [
+        (
+            new("enabled", json!(false)),
+            ["HTTP status 422", "`enabled`"],
+        ),
+        (new("api_key", json!(KEY)), ["HTTP status 422", "`api_key`"]),
+        (
+            new("api_key_value", json!([KEY])),
+            ["api_key_value", "string"],
+        ),
+    ] {
+        refused(None, body, &words).await;
+    }
+    assert!(storage.get_by_name("cli-refused").await.unwrap().is_none());
+
+    let created = cli_import(
+        &server,
+        "credential",
+        None,
+        None,
+        json!({
+            "name": "cli-openai",
+            "kind": "openai_api_key",
+            "api_key_value": KEY,
+            "base_url": "http://127.0.0.1:9",
+            "skip_preflight": true,
+        }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let revision = created["spec_revision"].as_u64().unwrap();
+    let stored = async || {
+        storage
+            .get_by_id(id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let before = stored().await;
+    for (field, value) in [
+        ("enabld", json!(false)),
+        ("workspace", json!(null)),
+        // An existing upstream keeps its kind.
+        ("kind", json!("openai_api_key")),
+    ] {
+        let mut body = json!({
+            "api_key_value": "sk-proj-cli-fixture-secret-replacement",
+            "skip_preflight": true,
+        });
+        body[field] = value;
+        let named = format!("`{field}`");
+        refused(Some((id, revision)), body, &["HTTP status 422", &named]).await;
+        assert_eq!(stored().await, before, "{field}");
+    }
+
+    let updated = cli_import(
+        &server,
+        "credential",
+        Some((id, revision)),
+        None,
+        json!({
+            "api_key_value": "sk-proj-cli-fixture-secret-replacement",
+            "openai_org_id": "org-cli0001",
+            "skip_preflight": true,
+        }),
+    )
+    .await;
+    assert_eq!(updated["openai_org_id"], "org-cli0001");
+    assert_ne!(stored().await.api_key_ciphertext, before.api_key_ciphertext);
+}
