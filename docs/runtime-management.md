@@ -1698,7 +1698,7 @@ cc-lb always stores the access-token lifetime the token endpoint actually return
 Long-lived credentials still store the refresh token returned with the grant, but cc-lb never uses it: redeeming it would make Anthropic revoke the 365-day access token and hand back a short-lived one. When Anthropic rejects a long-lived credential with `401`, on a proxied request or the periodic usage poll, cc-lb records the reconnect-required state, routing stops selecting the upstream, and the dashboard surfaces a reconnect prompt; cc-lb does not attempt a rotation as a recovery path. Re-running the connect/reconnect flow requests a long-lived credential again, so an upstream returns to `refreshing` mode only when the provider refuses, clamps, or cannot grant the requested scopes.
 ### Refresh Semantics
 
-cc-lb schedules a refresh 300 seconds before each access token expires. A watchdog recreates missing refresh jobs (every 9360 seconds by default). A 90-second database lease, renewed while a refresh runs, keeps replicas from using the same refresh token at once.
+cc-lb schedules a refresh 300 seconds before each access token expires. If the provider issues a token for 300 seconds or less, cc-lb refreshes it after half that lifetime, but at least 30 seconds after the previous exchange. A watchdog recreates missing refresh jobs (every 9360 seconds by default). A 90-second database lease, renewed while a refresh runs, keeps replicas from using the same refresh token at once.
 
 If the token is expired or within 30 seconds of expiry when a request is signed, the request starts or joins a refresh and continues with the new token.
 

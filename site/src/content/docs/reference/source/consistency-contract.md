@@ -254,7 +254,9 @@ After a failure, the request moves to another eligible upstream. A request bound
 
 The refresh flow commits the new encrypted token in one transaction through `complete_refresh` or `complete_split_refresh`. That transaction increments `oauth_token_generation`, clears `last_apply_error`, and (on Postgres) sends `NOTIFY`. Only then does the signer rebuild from storage and sign the request.
 
-In the last five minutes of a cached Anthropic token, a request signs with it and checks the stored token in the background. If another task or replica has already replaced it, the replica uses the stored token from the next request on, without waiting for `NOTIFY` or reconcile. Otherwise the request asks for the refresh. A stored token that is not due is never refreshed by this path.
+Once the refresh of a cached Anthropic token is due, a request signs with it and checks the stored token in the background. If another task or replica has already replaced it, the replica uses the stored token from the next request on, without waiting for `NOTIFY` or reconcile. Otherwise the request asks for the refresh. A stored token that is not due is never refreshed by this path.
+
+A refresh is due 300 s before the token expires. When the provider issued the token for 300 s or less, it is due after half that lifetime, and at least 30 s after the last exchange. cc-lb does not sign with a token in its last 30 s: a request then refreshes the token first. When the provider issues a token for 30 s or less, requests fail or move to another upstream until the refresh is due.
 
 **Audit is best-effort.** The refresh flow's audit append (`emit_audit`) only logs a warning if it fails. Neither the token nor the proxied request is affected.
 
