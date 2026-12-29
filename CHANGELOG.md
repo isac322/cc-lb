@@ -337,6 +337,7 @@ All notable changes to this project will be documented in this file.
 - A rejected plugin upload whose error text contains non-ASCII characters no longer stops the server. ([#1671](https://github.com/isac322/cc-lb/pull/1671))
 - Confirming a plugin replacement after the plugin changed returns `409 replacement_confirmation_mismatch` instead of `500`. ([#1671](https://github.com/isac322/cc-lb/pull/1671))
 - Adding an unknown plugin to a principal's plugin chain returns `404 unknown_registry_entry` instead of `500`. ([#1671](https://github.com/isac322/cc-lb/pull/1671))
+- Dialogs no longer cut off the key, commands or buttons when a principal, upstream or plugin has a long name without spaces. ([#1671](https://github.com/isac322/cc-lb/pull/1671))
 
 ### Security
 
