@@ -254,81 +254,48 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
 
-      - name: Extract changelog section for this version
-        id: changelog
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          extract_section() {
-            awk -v want="## [${VERSION}]" '
-              index($0, "## [") == 1 {
-                if (found) exit
-                if (index($0, want) == 1) { found = 1; skip_blank = 1; next }
-                next
-              }
-              found && skip_blank {
-                if ($0 == "") next
-                skip_blank = 0
-              }
-              found { print }
-            ' "$1"
-          }
-
-          section=$(extract_section CHANGELOG.md)
-          if [ -z "$section" ]; then
-            # The tag is immutable (validated above/in `prepare`), so a missing section
-            # here reproduces on every retry, including `resume`. By the time `resume`
-            # runs, Docker and Helm are already published for this version, so failing
-            # outright would leave the Release permanently stuck as a draft with no
-            # recovery route other than moving the tag. Fall back to origin/master's
-            # CHANGELOG.md: an operator can land the missing section as a normal commit
-            # there and re-dispatch `resume` without touching the tag.
-            echo "::warning::CHANGELOG.md has no '## [$VERSION]' section at the release tag; falling back to origin/master."
-            gh api "repos/$GH_REPO/contents/CHANGELOG.md?ref=master" \
-              -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/master-CHANGELOG.md"
-            section=$(extract_section "$RUNNER_TEMP/master-CHANGELOG.md")
-          fi
-          if [ -z "$section" ]; then
-            echo "::error::CHANGELOG.md has no '## [$VERSION]' section at the release tag or on origin/master; release-plz's template renders an empty {{ changelog }}, so the Release would publish with no notes. Add the section (a normal commit to master is enough; the tag does not need to move) before releasing or before re-dispatching resume."
-            exit 1
-          fi
-          {
-            echo "section<<CHANGELOG_SECTION_EOF"
-            printf '%s\n' "$section"
-            echo "CHANGELOG_SECTION_EOF"
-          } >> "$GITHUB_OUTPUT"
+      # The tag is immutable, so take the script from the workflow's own commit:
+      # `resume` from master then runs a fixed script against the tagged source.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: scripts/release_notes.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          CHANGELOG_SECTION: ${{ steps.changelog.outputs.section }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          # release-plz-server.toml's git_release_body no longer references the always-
-          # empty {{ changelog }} var (changelog_update = false), so the draft body is
-          # exactly the static "## Artifacts" block. Prepend the CHANGELOG.md section
-          # instead of overwriting, so the Docker/Helm coordinates the template already
-          # rendered are kept verbatim.
-          raw_body=$(gh release view "$TAG" --json body --jq .body)
-          artifacts_body=$(RAW_BODY="$raw_body" python3 -I - <<'PY'
-          import os, re
+          # Notes travel in files: one environment string is limited to 128 KiB.
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/draft-body.md"
+          build_notes() {
+            python3 -I .release-tools/scripts/release_notes.py \
+              --changelog "$1" \
+              --version "$VERSION" \
+              --draft-body "$RUNNER_TEMP/draft-body.md" \
+              --url "https://github.com/$GH_REPO/blob/$2/CHANGELOG.md" \
+              --output "$RUNNER_TEMP/release-notes.md"
+          }
 
-          cleaned = re.sub(
-              r"(?m)^[ \t]*<!--\s*cc-lb-auth-bundle:\{.*?\}\s*-->[ \t]*\n?",
-              "",
-              os.environ["RAW_BODY"],
-          ).rstrip("\n")
-          print(cleaned, end="")
-          PY
-          )
-          if [ -z "$artifacts_body" ]; then
-            echo "::error::draft Release $TAG has an empty body; expected the static Artifacts block from release-plz-server.toml"
+          rc=0
+          build_notes CHANGELOG.md "$TAG" || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            # A section missing at the immutable tag can still land on master as a
+            # normal commit, followed by `resume`.
+            echo "::warning::CHANGELOG.md has no '## [$VERSION]' section at the release tag; falling back to origin/master."
+            gh api "repos/$GH_REPO/contents/CHANGELOG.md?ref=master" \
+              -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/master-CHANGELOG.md"
+            rc=0
+            build_notes "$RUNNER_TEMP/master-CHANGELOG.md" master || rc=$?
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::could not build the release notes; fix CHANGELOG.md or scripts/release_notes.py on master, then re-dispatch resume."
             exit 1
           fi
-          { printf '%s\n\n' "$CHANGELOG_SECTION"; printf '%s\n' "$artifacts_body"; } \
-            | gh release edit "$TAG" --draft=false --notes-file -
+          gh release edit "$TAG" --draft=false --notes-file "$RUNNER_TEMP/release-notes.md"

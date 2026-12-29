@@ -198,6 +198,8 @@ jobs:
         run: python3 scripts/test_check_crate_versions.py -v
       - name: Test chart metadata helper
         run: python3 scripts/test_chart_metadata.py -v
+      - name: Test release notes builder
+        run: python3 scripts/test_release_notes.py -v
       - name: Test Docker release alias selection
         run: node --test scripts/test_release_aliases.mjs
       - name: Test client capture and coverage harness
@@ -313,6 +315,25 @@ jobs:
           fi
           git diff --exit-code -- crates/cc-lb-server/Cargo.toml
 
+      # Same script, CHANGELOG and Artifacts template as release-server.yml.
+      - name: Build release notes
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -I - > "$RUNNER_TEMP/draft-body.md" <<'PY'
+          import os, tomllib
+
+          with open("release-plz-server.toml", "rb") as handle:
+              package, = tomllib.load(handle)["package"]
+          print(package["git_release_body"].replace("{{ version }}", os.environ["VERSION"]))
+          PY
+          python3 scripts/release_notes.py \
+            --changelog CHANGELOG.md \
+            --version "$VERSION" \
+            --draft-body "$RUNNER_TEMP/draft-body.md" \
+            --url "https://github.com/$GITHUB_REPOSITORY/blob/cc-lb-v$VERSION/CHANGELOG.md" \
+            --output "$RUNNER_TEMP/release-notes.md"
 
       - name: Setup Admin SPA dist
         uses: ./.github/actions/setup-admin-spa
