@@ -4608,13 +4608,14 @@ mod tests {
         enum Key {
             Canonical,
             Watchdog,
+            Bridge,
         }
-        use Key::{Canonical, Watchdog};
+        use Key::{Bridge, Canonical, Watchdog};
 
         // Job rows as (key, status, attempts, seconds until due), then what a request
         // does while the lease is free, live, and retained.
         type Row = (Key, &'static str, i64, i64);
-        let jobs: [(&[Row], [Expected; 3]); 9] = [
+        let jobs: [(&[Row], [Expected; 3]); 11] = [
             (&[], [WaitThenExchange, WaitThenFail, FailNow]),
             (
                 &[(Canonical, "Pending", 0, 600)],
@@ -4639,6 +4640,14 @@ mod tests {
             (
                 &[(Canonical, "Killed", 5, 0), (Watchdog, "Pending", 1, 600)],
                 [FailNow, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Killed", 5, 0), (Bridge, "Pending", 1, 600)],
+                [FailNow, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Done", 1, 0), (Bridge, "Running", 1, 0)],
+                [WaitThenExchange, WaitThenFail, FailNow],
             ),
             (
                 &[(Canonical, "Done", 1, 0)],
@@ -4668,10 +4677,12 @@ mod tests {
                     fixture.create_upstream_with_refresh_job().await?;
                 let now = i64::try_from(cc_lb_clock::unix_secs(fixture.clock.now()))?;
                 let watchdog_key = format!("{canonical_key}:watchdog:1");
+                let bridge_key = format!("{canonical_key}:bridge:1");
                 for (key, status, attempts, due_in_secs) in rows {
                     let key = match key {
                         Canonical => &canonical_key,
                         Watchdog => &watchdog_key,
+                        Bridge => &bridge_key,
                     };
                     fixture
                         .store_refresh_job(&job, key, status, *attempts, *due_in_secs)

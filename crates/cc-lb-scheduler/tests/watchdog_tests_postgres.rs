@@ -189,7 +189,7 @@ async fn postgres_task_state_tells_a_scheduled_retry_from_active_work() -> TestR
         self, Active, Done, Missing, RetryScheduled, TerminalFailure,
     };
 
-    // (status, attempts, seconds until due), canonical row first, watchdog rows after it.
+    // (status, attempts, seconds until due), canonical row first, recovery rows after it.
     type Row = (&'static str, i32, i32);
     let families: [(&[Row], AdaptiveTaskKeyState); 15] = [
         (&[], Missing),
@@ -210,13 +210,18 @@ async fn postgres_task_state_tells_a_scheduled_retry_from_active_work() -> TestR
     ];
     with_isolated_postgres(move |pool, backend| {
         Box::pin(async move {
-            for (rows, expected) in families {
+            for (recovery, (rows, expected)) in ["watchdog", "bridge"]
+                .into_iter()
+                .flat_map(|recovery| families.map(|family| (recovery, family)))
+            {
                 let base = format!("adaptive:oauth_refresh:{}:gen:1:exp:1", Uuid::new_v4());
+                let mut last_key = base.clone();
                 for (index, (status, attempts, due_in_secs)) in rows.iter().enumerate() {
                     let key = match index {
                         0 => base.clone(),
-                        tick => format!("{base}:watchdog:{tick}"),
+                        tick => format!("{base}:{recovery}:{tick}"),
                     };
+                    last_key.clone_from(&key);
                     sqlx::query(
                         "INSERT INTO apalis.jobs (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
                          VALUES ('null'::bytea, $1, $2, $3, $4, 5, now() + make_interval(secs => $5), $6)",
@@ -235,11 +240,18 @@ async fn postgres_task_state_tells_a_scheduled_retry_from_active_work() -> TestR
                         "{status} {attempts} {due_in_secs}"
                     );
                 }
-                assert_eq!(
-                    backend.adaptive_task_key_family_state(&base).await?,
-                    expected,
-                    "{rows:?}"
-                );
+                for key in [&base, &last_key] {
+                    assert_eq!(
+                        backend.adaptive_task_key_family_state(key).await?,
+                        expected,
+                        "{recovery} {rows:?}"
+                    );
+                    assert_eq!(
+                        backend.find_active_adaptive_key_in_family(key).await?,
+                        matches!(expected, Active | RetryScheduled).then(|| last_key.clone()),
+                        "{recovery} {rows:?}"
+                    );
+                }
                 if rows.len() <= 1 {
                     assert_eq!(
                         backend.adaptive_task_key_state(&base).await?,

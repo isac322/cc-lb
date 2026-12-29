@@ -1483,6 +1483,49 @@ mod sqlite_tests {
         assert_eq!(retry_due().await, due_before);
     }
 
+    /// Proxy requests look up the refresh job by the key of the stored token, so
+    /// they must find the row that the bridge adds beside a finished one.
+    #[tokio::test]
+    async fn split_bridge_job_is_found_by_the_key_of_the_stored_token() {
+        let SplitRefresh {
+            _dir,
+            backend,
+            refresher,
+            upstream_id,
+            job_key,
+            ..
+        } = split_refresh().await;
+        #[allow(clippy::infallible_destructuring_match)]
+        let pool = match &backend {
+            cc_lb_scheduler::worker::SchedulerBackend::Sqlite(sqlite) => sqlite.pool().clone(),
+            #[allow(unreachable_patterns)]
+            _ => panic!("expected SQLite scheduler"),
+        };
+        sqlx::query("UPDATE Jobs SET status = 'Killed' WHERE idempotency_key = ?1")
+            .bind(&job_key)
+            .execute(&pool)
+            .await
+            .expect("finish the job");
+
+        cc_lb_signer_anthropic_oauth::LazyRefreshHandle::enqueue_only(&refresher, upstream_id)
+            .await
+            .expect("enqueue a bridge job");
+
+        let bridge_key: String =
+            sqlx::query_scalar("SELECT idempotency_key FROM Jobs WHERE status = 'Pending'")
+                .fetch_one(&pool)
+                .await
+                .expect("one bridge job");
+        assert_ne!(bridge_key, job_key);
+        assert_eq!(
+            backend
+                .find_active_adaptive_key_in_family(&job_key)
+                .await
+                .expect("find the active job"),
+            Some(bridge_key)
+        );
+    }
+
     #[tokio::test]
     async fn split_lazy_refresher_joins_active_generation_and_watchdog_jobs() {
         let SplitRefresh {

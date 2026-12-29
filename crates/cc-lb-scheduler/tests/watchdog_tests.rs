@@ -539,6 +539,66 @@ async fn oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_same_genera
 }
 
 #[tokio::test]
+async fn oauth_refresh_watchdog_seeds_beside_a_bridge_row_only_once_it_is_exhausted()
+-> TestResult<()> {
+    use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
+    use cc_lb_scheduler::jobs::watchdog::{OAuthRefreshWatchdogTarget, run_oauth_refresh_watchdog};
+
+    let fixture = Fixture::new().await?;
+    let target = OAuthRefreshWatchdogTarget {
+        upstream_id: Uuid::new_v4(),
+        expected_generation: 3,
+        expected_expires_at_unix_secs: TICK_UNIX_SECS + 3_600,
+        is_anthropic_oauth: false,
+    };
+    let job = OAuthRefreshJob::for_credential(
+        target.upstream_id,
+        target.expected_generation,
+        target.expected_expires_at_unix_secs,
+    );
+    let canonical_key = job.generation_idempotency_key(
+        target.expected_generation,
+        target.expected_expires_at_unix_secs,
+    );
+    let bridge_key = format!("{canonical_key}:bridge:1");
+    for (key, max_attempts) in [(&canonical_key, 5), (&bridge_key, 2)] {
+        fixture
+            .backend
+            .push_adaptive_task(SchedulerPushTask {
+                args: AdaptiveJob::OAuthRefresh(job.clone()),
+                idempotency_key: Some(key.clone()),
+                run_at_unix_secs: Some(TICK_UNIX_SECS),
+                max_attempts: Some(max_attempts),
+            })
+            .await?;
+    }
+    sqlx::query("UPDATE Jobs SET status = 'Killed' WHERE idempotency_key = ?1")
+        .bind(&canonical_key)
+        .execute(&fixture.pool)
+        .await?;
+
+    for (status, attempts, seeded) in [
+        ("Running", 1, 0),
+        ("Pending", 1, 0),
+        ("Failed", 1, 0),
+        ("Failed", 2, 1),
+    ] {
+        sqlx::query(
+            "UPDATE Jobs SET status = ?1, attempts = ?2, run_at = unixepoch() + 600 WHERE idempotency_key = ?3",
+        )
+        .bind(status)
+        .bind(attempts)
+        .bind(&bridge_key)
+        .execute(&fixture.pool)
+        .await?;
+        let result =
+            run_oauth_refresh_watchdog(&fixture.backend, &[target], TICK_UNIX_SECS).await?;
+        assert_eq!(result.seeded, seeded, "{status} {attempts}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn watchdog_scans_keys_without_decoding_corrupt_unrelated_job_payload() -> TestResult<()> {
     let fixture = Fixture::new().await?;
     let active_upstream = Uuid::new_v4();
