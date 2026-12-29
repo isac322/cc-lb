@@ -145,12 +145,16 @@ async fn check_admin_status(
     if status.is_success() {
         return Ok(response);
     }
-    // The admin API names what it refused and never repeats a credential. A
-    // page that a proxy in between answers with is not JSON and is left out.
-    let detail = match response.json::<Value>().await {
-        Ok(body) => format!(": {body}"),
-        Err(_) => String::new(),
-    };
+    // Only the code and the field name: a message can quote a value of the
+    // request, and that may be a secret in the wrong field.
+    let body = response.json::<Value>().await.unwrap_or_default();
+    let mut detail = String::new();
+    if let Some(error) = body["error"].as_str() {
+        detail = format!(": {error}");
+        if let Some(field) = body["field"].as_str() {
+            detail.push_str(&format!(" (field: {field})"));
+        }
+    }
     Err(AdminCliError::HttpStatus { status, detail })
 }
 
@@ -313,8 +317,8 @@ fn take_muse_code_login(
     providers: Value,
 ) -> Result<(), AdminCliError> {
     use cc_lb_oauth_protocol::{MuseImportError, parse_muse_import};
-
     spec.remove("schema_version");
+
     if ["oauth_tokens", "oauth_token_bundle"]
         .iter()
         .any(|field| spec.contains_key(*field))

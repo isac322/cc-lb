@@ -1340,8 +1340,9 @@ Without `--id`, the CLI creates the upstream before installing the bundle
 with the returned revision. To replace credentials, pass
 `--id <UPSTREAM_ID>` and `--revision <SPEC_REVISION>`. Include only
 credential fields to leave settings unchanged. Leave out `kind`: the server
-refuses it for an existing upstream, as it refuses any unknown field, and the
-CLI prints that answer. The CLI sends `base_url` or
+refuses it for an existing upstream, as it refuses any unknown field. The CLI
+prints the error code and, if the server gives it, the field name. It does not
+print the message, which can quote a value of the request. The CLI sends `base_url` or
 `clear_base_url: true` with the credential, or to `/destination` if no
 credential was supplied. It sends other settings in a separate upstream
 write and enables OAuth warmup after credential installation when requested

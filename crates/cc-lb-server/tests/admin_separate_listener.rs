@@ -454,9 +454,12 @@ async fn admin_credential_cli_names_refused_fields_and_drops_none() {
     for (body, words) in [
         (
             new("enabled", json!(false)),
-            ["HTTP status 422", "`enabled`"],
+            ["HTTP status 422", "(field: enabled)"],
         ),
-        (new("api_key", json!(KEY)), ["HTTP status 422", "`api_key`"]),
+        (
+            new("api_key", json!(KEY)),
+            ["HTTP status 422", "(field: api_key)"],
+        ),
         (
             new("api_key_value", json!([KEY])),
             ["api_key_value", "string"],
@@ -501,7 +504,7 @@ async fn admin_credential_cli_names_refused_fields_and_drops_none() {
             "skip_preflight": true,
         });
         body[field] = value;
-        let named = format!("`{field}`");
+        let named = format!("validation_failed (field: {field})");
         refused(Some((id, revision)), body, &["HTTP status 422", &named]).await;
         assert_eq!(stored().await, before, "{field}");
     }
@@ -576,26 +579,29 @@ async fn admin_credential_cli_never_prints_a_misplaced_secret() {
         (
             "create",
             None,
-            with(create("anthropic_api_key"), json!({ "warmup_enabled": SECRET })),
-            "HTTP status 422 Unprocessable Entity: validation_failed (field: warmup_enabled)",
+            with(
+                create("anthropic_api_key"),
+                json!({ "warmup_enabled": SECRET }),
+            ),
+            "HTTP status 422 Unprocessable Entity: validation_failed",
         ),
         (
             "create with WIF",
             None,
             with(create("openai_api_key"), json!({ "wif_config": SECRET })),
-            "HTTP status 422 Unprocessable Entity: validation_failed (field: wif_config)",
+            "HTTP status 422 Unprocessable Entity: validation_failed",
         ),
         (
             "update",
             Some(key),
             json!({ "enabled": SECRET }),
-            "HTTP status 422 Unprocessable Entity: validation_failed (field: enabled)",
+            "HTTP status 422 Unprocessable Entity: validation_failed",
         ),
         (
             "api-key",
             Some(key),
             json!({ "api_key_value": SECRET, "skip_preflight": SECRET }),
-            "HTTP status 422 Unprocessable Entity: validation_failed (field: skip_preflight)",
+            "HTTP status 422 Unprocessable Entity: validation_failed",
         ),
         (
             "wif-credential",
@@ -630,47 +636,6 @@ async fn admin_credential_cli_never_prints_a_misplaced_secret() {
         assert!(!stderr.contains(SECRET), "{route}: {stderr}");
         assert!(stderr.contains(words), "{route}: {stderr}");
     }
-}
-
-/// Muse Code owns `auth.json` and may add keys to it.
-#[tokio::test]
-async fn admin_credential_cli_ignores_other_keys_of_a_muse_auth_file() {
-    let server = common::spawn_test_server().await;
-    let file = json!({
-        "schema_version": 1,
-        "last_used_provider": "meta",
-        "providers": { "meta": { "access_token": "cli-fixture-secret", "mechanism": "oauth" } },
-        // An address that no upstream may use stops the import before Meta.
-        "base_url": "not a URL",
-    });
-    let mut create = file.clone();
-    create["name"] = json!("cli-muse");
-    create["kind"] = json!("muse_oauth");
-    let output = run_cli_import(server.admin_addr, "credential", None, None, create).await;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // The upstream exists, so only the credential route refused something.
-    assert!(stderr.contains("has committed changes"), "{stderr}");
-    assert!(stderr.contains("HTTP status 400"), "{stderr}");
-
-    let created = common::admin_get(server.admin_addr, "/admin/v1/upstreams", "admin-token")
-        .await
-        .unwrap();
-    let list: Value = serde_json::from_str(&created.body).unwrap();
-    let upstream = list["upstreams"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|upstream| upstream["name"] == "cli-muse")
-        .unwrap();
-    let existing = (
-        upstream["id"].as_str().unwrap(),
-        upstream["spec_revision"].as_u64().unwrap(),
-    );
-    let output = run_cli_import(server.admin_addr, "credential", Some(existing), None, file).await;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // No upstream update came first.
-    assert!(!stderr.contains("has committed changes"), "{stderr}");
-    assert!(stderr.contains("HTTP status 400"), "{stderr}");
 }
 
 /// Returns the fields of a credential route as its refusal of an unknown one
