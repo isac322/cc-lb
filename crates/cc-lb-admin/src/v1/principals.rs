@@ -117,6 +117,9 @@ struct CacheKeepaliveBody {
 struct AllowedModelsBody {
     models: Vec<String>,
     expected_revision: u64,
+    // Part of the GET body; `expected_revision` decides.
+    #[serde(rename = "revision")]
+    _revision: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]

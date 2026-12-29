@@ -863,6 +863,29 @@ async fn update_still_accepts_the_body_of_a_get() {
     }
 }
 
+#[tokio::test]
+async fn allowed_models_still_accepts_the_body_of_a_get() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (_, _, created) = create_principal(&server.client, "echo-models").await;
+    let path = format!(
+        "/admin/v1/principals/{}/allowed_models",
+        created_id(&created)
+    );
+    let (_, _, mut body) = server.client.get(&path).await;
+    body["expected_revision"] = body["revision"].clone();
+    body["models"] = json!(["claude-3-*"]);
+
+    let (status, _, updated) = server.client.put_json(&path, body.clone(), None).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["allowed_models"], json!(["claude-3-*"]));
+
+    // `expected_revision` decides, not `revision`.
+    body["revision"] = updated["revision"].clone();
+    let (status, _, stale) = server.client.put_json(&path, body, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"], "stale_revision", "{stale}");
+}
+
 /// Only requests are strict. A newer replica may have written a field this
 /// version does not know.
 #[tokio::test]
