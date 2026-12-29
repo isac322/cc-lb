@@ -207,7 +207,7 @@ All notable changes to this project will be documented in this file.
 - Requests without a valid credential to unknown `/admin/v1` paths now return `401` instead of `404`. ([#PR](https://github.com/isac322/cc-lb/pull/PR))
 - Token totals and cache hit rates on Principals include the cache writes OpenAI reports separately. ([#PR](https://github.com/isac322/cc-lb/pull/PR))
 - A replica reads shared usage before it first admits a key, so a new or restarted replica no longer refuses requests that fit the cap. ([#PR](https://github.com/isac322/cc-lb/pull/PR))
-- When a subscription's token refresh fails temporarily, requests no longer try it again each time. They use another eligible upstream, or return `502` if there is none, until the next scheduled attempt: about 90 seconds after a `5xx`, a timeout or a lost connection, because the provider may already have replaced the refresh token, and 30 seconds after other temporary failures. With a single subscription, requests can keep failing for that long after the token endpoint recovers. ([#PR](https://github.com/isac322/cc-lb/pull/PR))
+- When a subscription's token refresh fails temporarily, requests no longer try it again each time. They use another eligible upstream, or return `502` if there is none, until the next scheduled attempt: about 90 seconds after a `408`, a `5xx`, a timeout or a lost connection, because the provider may already have replaced the refresh token, and 30 seconds after other temporary failures. With a single subscription, requests can keep failing for that long after the token endpoint recovers. ([#PR](https://github.com/isac322/cc-lb/pull/PR))
 
 ### Removed
 

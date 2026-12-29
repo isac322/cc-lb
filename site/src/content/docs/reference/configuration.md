@@ -8,7 +8,7 @@ cc-lb reads configuration from `cc-lb.toml` and environment-backed secret refere
 
 ## Required startup inputs
 
-- `CC_LB_MASTER_KEY` for encrypted runtime fields.
+- `CC_LB_MASTER_KEY` for encrypted runtime fields. Generate it once and keep it; with a different key, cc-lb cannot decrypt stored credentials.
 - An admin authentication provider and its secret, such as `CC_LB_ADMIN_TOKEN`.
 - A storage URL or path supported by the selected server build.
 - A proxy and admin listener configuration.

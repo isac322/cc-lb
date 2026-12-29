@@ -46,7 +46,9 @@ export CC_LB_ADMIN_TOKEN="$(openssl rand -hex 24)"
 mkdir -p ./data
 ```
 
-Keep the values outside source control. Create `cc-lb.toml`:
+Generate the master key once, save it in a secret store, and set the same value on every start. With a different key, cc-lb cannot decrypt the credentials it has stored. Keep both values outside source control.
+
+Create `cc-lb.toml`:
 
 ```toml
 [runtime]
@@ -89,6 +91,8 @@ The published image is the immutable server release image. Prepare a config file
 CC_LB_MASTER_KEY=replace-with-a-64-character-hex-key
 CC_LB_ADMIN_TOKEN=replace-with-a-long-random-admin-token
 ```
+
+Generate the key once with `openssl rand -hex 32`. Keep this file with the data directory and reuse it when you recreate the container.
 
 `cc-lb.container.toml`:
 
@@ -160,7 +164,7 @@ Keep at least one `proxy-worker` or `worker` running. Without one, requests to a
 
 ### Split environment, ports, and config contract
 
-- **Environment variables**: set `CC_LB_MASTER_KEY` (64-character hex) on every `cc-lb-proxy` and `cc-lb-admin` process so all nodes decrypt credentials consistently; set `CC_LB_ADMIN_TOKEN` on `cc-lb-admin`.
+- **Environment variables**: set `CC_LB_MASTER_KEY` (64-character hex) on every `cc-lb-proxy` and `cc-lb-admin` process so all nodes decrypt credentials consistently; set `CC_LB_ADMIN_TOKEN` on `cc-lb-admin`. Generate the master key once and keep it. The database outlives the containers, and with a different key cc-lb cannot decrypt the credentials in it.
 - **Shared configuration**: mount the shared PostgreSQL config read-only (for example, [`deploy/compose/cc-lb.split.toml`](https://github.com/isac322/cc-lb/blob/master/deploy/compose/cc-lb.split.toml) at `/etc/cc-lb/cc-lb.toml:ro`). Because `cc-lb-admin` cannot rewrite proxy config files across separate filesystems, `GET /admin/v1/config/editor` reports `file.mode = "read_only"` and `POST /admin/v1/config/save` returns `409 file_not_writable`, while draft editing, validation, and `POST /admin/v1/config/draft/download` (`200 OK` TOML) stay enabled.
 - **Compose example**: run [`deploy/compose/docker-compose.split.yml`](https://github.com/isac322/cc-lb/blob/master/deploy/compose/docker-compose.split.yml) (`proxy-a` `:8080` / metrics `:9091` with `--role proxy-worker`, `proxy-b` `:8081` / metrics `:9092` with `--role proxy`, and `admin` `:9090` / metrics `:9093`); see [`deploy/compose/README.md`](https://github.com/isac322/cc-lb/blob/master/deploy/compose/README.md).
 

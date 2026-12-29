@@ -367,7 +367,7 @@ semaphore_per_upstream  = 100
 
       <li>
         <h3>환경변수 (마스터키 + admin provider 토큰)</h3>
-        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다.</p>
+        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다. 마스터키는 한 번만 만들어 안전한 곳에 보관하고, 다시 시작할 때도 같은 값을 쓰세요. 키가 바뀌면 저장된 자격증명을 복호화할 수 없습니다.</p>
         <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code>export CC_LB_MASTER_KEY=$(openssl rand -hex 32)   # 64자 hex 필수
 export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)</code></pre><button class="copy">복사</button></div>
       </li>
@@ -657,6 +657,7 @@ key_env = &quot;CC_LB_MASTER_KEY&quot;
 rustup target add wasm32-unknown-unknown
 cargo build --target wasm32-unknown-unknown --release
 
+# 처음 한 번만 생성해 보관하고, 이후에는 같은 마스터키를 사용
 export CC_LB_MASTER_KEY=$(openssl rand -hex 32)
 export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)
 
@@ -1103,7 +1104,7 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
 
     // 커맨드 부분
     var cmd = '';
-    cmd += '# 1) 환경변수\n';
+    cmd += '# 1) 환경변수 (마스터키는 처음 한 번만 생성해 보관하고, 이후에는 같은 값을 사용)\n';
     cmd += 'export CC_LB_MASTER_KEY=$(openssl rand -hex 32)\n';
     cmd += 'export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)\n';
     cmd += '\n# 2) 위 toml을 cc-lb.toml로 저장 후 validate\n';

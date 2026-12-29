@@ -1699,8 +1699,8 @@ If the token is expired or within 30 seconds of expiry when a request is signed,
 
 If a refresh fails temporarily, requests do not wait for the next attempt. They use another eligible upstream, or return `502` if there is none. cc-lb tries again:
 
-- about 90 seconds after a `5xx`, a timeout or a lost connection, because the provider may already have replaced the refresh token, or when another process held the refresh
-- 30 seconds after a `4xx` that does not require reconnecting, or when no connection could be made
+- about 90 seconds after a `408`, a `5xx`, a timeout or a lost connection, because the provider may already have replaced the refresh token, or when another process held the refresh
+- 30 seconds after any other `4xx` that does not require reconnecting, or when no connection could be made
 
 With a single upstream, requests can therefore return `502` for that long after the token endpoint recovers, and longer if the refresh job itself keeps failing. After six failed attempts the job ends, and the next request or usage poll for that upstream tries again.
 

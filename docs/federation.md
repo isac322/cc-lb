@@ -176,7 +176,7 @@ The issuer's `audiences` list is the trust gate. After verifying the assertion, 
 
 `cc-lb` trims and deduplicates `audiences_any` and rejects blank entries. Remove or replace any rule references before removing an audience from the issuer.
 
-The admin API rejects unknown fields in issuer and rule requests with `422`, so a misspelled condition is never ignored. A rule with no conditions matches every token the issuer accepts.
+The admin API rejects unknown fields in issuer and rule requests with `422`, so a misspelled condition is never ignored. A rule with no conditions matches every token the issuer accepts, except tokens whose subject comes from `fallback_subject_claim`. Those match only an `explicit_principal` rule with both `sub_exact` and `allow_fallback_subject = true`.
 
 **Rolling upgrades:** Upgrade every proxy and admin replica before creating or editing any rule with `audiences_any`.
 

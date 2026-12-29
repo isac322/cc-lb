@@ -90,7 +90,7 @@ CC_LB_VERSION="$(
 CC_LB_IMAGE="ghcr.io/isac322/cc-lb:${CC_LB_VERSION}"
 ```
 
-Generate the master key and admin token into a local `.env` file without printing them:
+Generate the master key and admin token into a local `.env` file without printing them. Do this once: running it again replaces the key, and cc-lb cannot decrypt credentials stored under the old one.
 
 ```bash
 umask 077
