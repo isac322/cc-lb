@@ -52,5 +52,13 @@ web/dist-ssr/**
 web/.vite/**
 **/*.tsbuildinfo
 
+# Local secrets and databases someone keeps next to the sources.
+**/.env
+**/.env.*
+**/*.key
+**/*.db
+**/*.sqlite
+**/*.sqlite-*
+
 # The fuzz tree is a separate workspace, not built by `-p cc-lb-server`.
 fuzz/**
