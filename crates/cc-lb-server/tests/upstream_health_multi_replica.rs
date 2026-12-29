@@ -365,6 +365,84 @@ async fn sqlite_soft_delete_removes_only_its_own_health_row() {
     assert_soft_delete_removes_only_its_own_health_row(&*storage).await;
 }
 
+/// The app is ready to serve once it is built, so by then every upstream of the
+/// view has its stored state, and a deleted one that a peer wrote about after the
+/// delete has none.
+#[tokio::test]
+async fn built_app_has_the_stored_health_of_live_upstreams_only() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite(
+            dir.path().join("start.db").to_str().expect("utf8 path"),
+            clock.clone(),
+        )
+        .await
+        .expect("sqlite open"),
+    );
+    cc_lb_storage_api::MetaStore::initialize(&*storage)
+        .await
+        .expect("sqlite init");
+    let deleted = create_upstream(&*storage, Uuid::from_u128(1), "deleted").await;
+    let isolated = create_upstream(&*storage, Uuid::from_u128(2), "isolated").await;
+    let healthy = create_upstream(&*storage, Uuid::from_u128(3), "healthy").await;
+    UpstreamStore::soft_delete(&*storage, deleted.id, deleted.revision)
+        .await
+        .expect("delete upstream");
+    for id in [deleted.id, isolated.id] {
+        cc_lb_storage_api::UpstreamHealthStateStore::upsert_upstream_health(
+            &*storage,
+            &UpstreamHealthUpsert {
+                demoted_remaining_ms: 600_000,
+                ..demoted(id)
+            },
+        )
+        .await
+        .expect("store health");
+    }
+
+    let mut config = cc_lb_config::Config {
+        storage: cc_lb_config::StorageConfig::Sqlite {
+            path: dir.path().join("start.db"),
+        },
+        ..Default::default()
+    };
+    config.runtime.data_dir = Some(dir.path().to_owned());
+    config.price_catalog.url = "http://127.0.0.1:9/price-catalog.json".to_owned();
+    config.price_catalog.cache_path = dir.path().join("price-catalog.json");
+    config.admin.auth.providers = vec![cc_lb_config::AdminAuthProviderConfig::StaticToken {
+        id: "test".to_owned(),
+        token_env: crate::common::TEST_NONEMPTY_ENV.to_owned(),
+    }];
+    let _app = cc_lb_server::app::build_app_with_storage(
+        config,
+        None,
+        storage.clone(),
+        storage.clone(),
+        Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
+        clock,
+    )
+    .await
+    .expect("build app");
+
+    let rendered = handle.render();
+    let breakers: std::collections::BTreeSet<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("cc_lb_circuit_breaker_state{"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        breakers,
+        [(isolated.id, 2), (healthy.id, 0)]
+            .map(|(id, state)| format!("cc_lb_circuit_breaker_state{{upstream=\"{id}\"}} {state}"))
+            .into()
+    );
+}
+
 #[cfg(feature = "postgres")]
 mod postgres_multi_replica {
     use super::*;

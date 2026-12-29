@@ -855,12 +855,6 @@ pub(super) async fn build_runtime_with_storage_core(
                 .unwrap_or_else(|| "local".to_owned()),
         ),
     );
-    let upstream_health_sync_slot = Arc::new(tokio::sync::Mutex::new(Some(
-        crate::upstream_health_sync::spawn_upstream_health_sync(
-            Arc::clone(&upstream_availability),
-            Arc::clone(&storage),
-        ),
-    )));
 
     let prompt_cache_grace_margin_secs = config.prompt_cache_shadow.grace_margin_secs;
     let observation_store_kind = match &config.storage {
@@ -964,6 +958,16 @@ pub(super) async fn build_runtime_with_storage_core(
         Arc::clone(&http_bulkheads),
         Arc::clone(&websocket_bulkheads),
     ));
+    // After the first view, so that a row left behind by a deleted upstream is
+    // refused, and before the first request, so that none reaches an upstream
+    // whose stored state is still unread.
+    crate::upstream_health_sync::hydrate_from_store(&upstream_availability, &*storage).await;
+    let upstream_health_sync_slot = Arc::new(tokio::sync::Mutex::new(Some(
+        crate::upstream_health_sync::spawn_upstream_health_sync(
+            Arc::clone(&upstream_availability),
+            Arc::clone(&storage),
+        ),
+    )));
     let notify_cancel = CancellationToken::new();
     let notifier: Arc<dyn RuntimeChangeNotifier> = storage_for_dynamic.clone();
     let notify_listener = Arc::new(

@@ -7008,7 +7008,7 @@ fn wiring_the_first_view_publishes_every_breaker_state() {
         let mut disabled = websocket_upstream(2, "disabled", url.clone());
         disabled.enabled = false;
         let demoted = websocket_upstream(3, "demoted", url);
-        // Stored state is loaded before the first view exists.
+        // Wiring publishes the state an upstream already has, not a constant 0.
         availability.record_overload(
             demoted.id,
             None,
