@@ -1146,7 +1146,7 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     '```',
     ...(withRule
       ? [
-          `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
+          `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and \`If-Match: W/"<revision>"\`, sending the same JSON without \`issuer_id\`; a rule cannot move to another issuer${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
           '```json',
           JSON.stringify(rulePayload, null, 2),
           '```',

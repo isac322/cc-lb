@@ -658,6 +658,14 @@ describe('federation setupGenerators', () => {
       ).toEqual([]);
     });
 
+    test('an existing rule is changed without its issuer', () => {
+      const step = buildAdminSetupPrompt({ ...base, idpPreset: 'okta' })
+        .split('\n')
+        .find((line) => line.startsWith('3. '));
+      expect(step).toContain(
+        '`PATCH https://admin.example.com/admin/v1/federation/rules/{id}` and `If-Match: W/"<revision>"`, sending the same JSON without `issuer_id`; a rule cannot move to another issuer',
+      );
+    });
     test('a provider that starts off, or without a rule, stays that way', () => {
       const off = buildAdminSetupPrompt({
         ...base,
