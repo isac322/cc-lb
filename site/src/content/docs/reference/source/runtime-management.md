@@ -1614,8 +1614,9 @@ All mutating federation routes use `If-Match` / `expected_revision` optimistic c
 Migrations run at startup and cannot be reversed. An older version does not start on an upgraded database, and one still running may not work correctly. When a release adds migrations:
 
 1. Stop every replica: proxy, admin and worker.
-2. Back up the database. For SQLite, copy the storage and scheduler files, with any `-wal` files beside them.
-3. Start the new version and wait until it is healthy.
+2. Back up the database. For SQLite, copy the storage and scheduler files, with any `-wal` files beside them. Keep the configuration file, or your Helm values, with the backup.
+3. Remove settings that the new version no longer accepts; the CHANGELOG lists them under **Breaking**. `cc-lb config validate --config <file>` with the new version names them.
+4. Start the new version and wait until it is healthy. On a large database, migrations can take minutes; with Helm, raise `probes.startup.failureThreshold` first.
 
 With Helm:
 
@@ -1630,7 +1631,7 @@ kubectl scale deployment -l app.kubernetes.io/instance=<release> --replicas=<min
 
 Do not switch `updateStrategy.type` to `Recreate` for this: the upgrade can fail on releases installed with Helm 4. If a GitOps controller manages the release, pause it first so that it does not scale the Deployment back up.
 
-To go back, stop every replica, restore the backup, and start the old version.
+To go back, stop every replica, restore the backup, and start the old version with the old configuration file.
 
 ## Editing startup configuration
 
@@ -1655,5 +1656,7 @@ To change the Antigravity client secret, send
 then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.
 The replacement takes precedence over the file value and is never stored in the draft. Download requires `config:export` and returns TOML with
 secrets restored. Handle the file as a credential. The editor cannot publish
-changes to admin admission, the admin listener address, or the policy database
-target. Manage those settings in the deployment configuration.
+changes to settings that belong to the deployment: `admin.auth`, `upstream_wif`,
+`listener.admin_addr`, `storage.kind`, `storage.path`, `storage.url`, and
+`storage.pool.listener_url`. Save answers 409 `deployment_owned_config` and names
+the setting in `field`. Change it in the deployment configuration and restart.
