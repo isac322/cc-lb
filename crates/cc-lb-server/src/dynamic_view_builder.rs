@@ -3561,7 +3561,7 @@ impl RefreshingSubscriptionSigner {
             "upstream",
             &self.record.id.to_string(),
         );
-        let _guard = lock.lock().await;
+        let mut slot = lock.lock().await;
         let (record, tokens) = self.load().await?;
         if tokens.never_refresh {
             return Err(SignerError::ExpiredToken {
@@ -3675,7 +3675,12 @@ impl RefreshingSubscriptionSigner {
                 };
             }
         }
-        let refreshed = self.refresh_handle.refresh_one(self.record.id).await;
+        let refreshed = slot
+            .refresh(
+                requested_at,
+                self.refresh_handle.refresh_one(self.record.id),
+            )
+            .await;
         if muse {
             self.state.write().last_muse_renewal =
                 Some((std::time::Instant::now(), refreshed.is_ok()));
@@ -8631,6 +8636,80 @@ mod tests {
             .expect("upstream fetch")
             .expect("upstream exists");
         assert_eq!(stored.last_apply_error.as_deref(), Some("status_401"));
+    }
+
+    #[tokio::test]
+    async fn waiters_share_one_failed_refresh() {
+        for (kind, upstream) in [
+            (
+                UpstreamKind::OpenaiOauth,
+                Upstream::OpenaiDirect { base_url: None },
+            ),
+            (
+                UpstreamKind::GeminiOauth,
+                Upstream::GeminiDirect { base_url: None },
+            ),
+            (
+                UpstreamKind::XaiOauth,
+                Upstream::XaiDirect { base_url: None },
+            ),
+        ] {
+            let (_dir, storage) = storage_fixture(61).await;
+            let aead = Arc::new(AeadService::from_master_key([19; 32]));
+            let clock: cc_lb_clock::ClockHandle = Arc::new(TestClock::new_at_secs(1_700_000_000));
+            let record =
+                oauth_record(&storage, &aead, "shared", kind, expired_tokens(), None).await;
+            let gate = RefreshGate::new();
+            let handle = Arc::new(DynamicRefreshHandle {
+                storage: storage.clone(),
+                aead: aead.clone(),
+                refreshed_access_token: "unused".to_owned(),
+                calls: AtomicUsize::new(0),
+                fail: true,
+                gate: Some(gate.clone()),
+            });
+            let factory = refreshing_factory(
+                record,
+                storage,
+                aead,
+                handle.clone(),
+                clock,
+                &cc_lb_config::Config::default(),
+            );
+            let mut requests = tokio::task::JoinSet::new();
+            for _ in 0..10 {
+                let signer = factory.build(&upstream).await.expect("signer");
+                requests.spawn(async move {
+                    cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+                        .await
+                        .is_err()
+                });
+            }
+            // This runtime polls tasks in spawn order, so all ten requests wait for
+            // the first refresh when it is released.
+            requests.spawn(async move {
+                gate.released.store(true, Ordering::SeqCst);
+                gate.release.notify_waiters();
+                true
+            });
+            while let Some(failed) = requests.join_next().await {
+                assert!(failed.expect("request task"), "{kind:?}");
+            }
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 1, "{kind:?}");
+
+            let later = factory.build(&upstream).await.expect("signer");
+            assert!(
+                cc_lb_upstream::sign_request(later.as_ref(), shaped_request())
+                    .await
+                    .is_err(),
+                "{kind:?}"
+            );
+            assert_eq!(
+                handle.calls.load(Ordering::SeqCst),
+                2,
+                "{kind:?}: a later request starts its own refresh"
+            );
+        }
     }
 
     #[tokio::test]
