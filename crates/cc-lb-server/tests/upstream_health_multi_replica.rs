@@ -1079,4 +1079,90 @@ mod postgres_multi_replica {
         pool_b.close().await;
         drop_schema(&base_url, &schema).await;
     }
+
+    #[tokio::test]
+    async fn state_reported_before_a_replica_knows_the_upstream_arrives_with_its_view() {
+        let Some(base_url) = pg_url() else {
+            eprintln!("skipped: no CI_POSTGRES_URL/TEST_DATABASE_URL/DATABASE_URL set");
+            return;
+        };
+        let (scoped_url, pool_opts, schema) =
+            open_isolated_pg().await.expect("open isolated PG schema");
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let pool_a = pool_opts
+            .clone()
+            .connect(&scoped_url)
+            .await
+            .expect("pool A");
+        let pool_b = pool_opts.connect(&scoped_url).await.expect("pool B");
+        let storage_a = Arc::new(PostgresStorage::new(pool_a.clone(), clock.clone()));
+        storage_a.initialize().await.expect("init PG schema");
+        let storage_b = Arc::new(PostgresStorage::new(pool_b.clone(), clock.clone()));
+        let mut changes = storage_b.subscribe().await.expect("subscribe B");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let notifier = tokio::spawn({
+            let (storage, cancel) = (storage_b.clone(), cancel.clone());
+            async move { storage.run(cancel).await }
+        });
+        let established = changes.recv().await.expect("listener event");
+        assert_eq!(established.payload, "postgres-listener-established");
+
+        let [new, known] = [1, 2].map(Uuid::from_u128);
+        let replica = |id: &str| {
+            Arc::new(
+                UpstreamAvailability::new(UpstreamHealthConfig::default(), clock.clone())
+                    .with_replica_id(id),
+            )
+        };
+        let (a, b) = (replica("replica-a"), replica("replica-b"));
+        a.retain_upstreams([new, known].into());
+        b.retain_upstreams([known].into());
+        let sync_a = spawn_upstream_health_sync(a.clone(), storage_a.clone());
+        let sync_b = spawn_upstream_health_sync(b.clone(), storage_b.clone());
+        let isolated = async |replica: &UpstreamAvailability, id| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !replica
+                    .slot_snapshot(id)
+                    .is_some_and(|slot| slot.lane_a == LaneAState::Demoted)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        };
+
+        for _ in 0..3 {
+            a.record_overload(new, None, HealthDegradationReason::Overload);
+        }
+        // Wait for the notice, then for a later one that B accepts: B has then
+        // seen and refused the first.
+        loop {
+            let change = changes.recv().await.expect("change event");
+            if change.channel == ChangeChannel::UpstreamHealth {
+                break;
+            }
+        }
+        storage_a
+            .upsert_upstream_health(&demoted(known))
+            .await
+            .expect("store health");
+        isolated(&b, known)
+            .await
+            .expect("B accepts a known upstream");
+        assert!(b.slot_snapshot(new).is_none());
+
+        // Replica A repeats nothing before its cooldown ends, 15 s at the least.
+        b.retain_upstreams([new, known].into());
+        isolated(&b, new)
+            .await
+            .expect("B learns the state of the upstream it just added");
+
+        sync_a.shutdown().await;
+        sync_b.shutdown().await;
+        cancel.cancel();
+        let _ = notifier.await;
+        pool_a.close().await;
+        pool_b.close().await;
+        drop_schema(&base_url, &schema).await;
+    }
 }

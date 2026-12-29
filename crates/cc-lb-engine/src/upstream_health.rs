@@ -232,6 +232,10 @@ pub trait HealthTransitionSink: Send + Sync {
 
     /// A local 429 started or lengthened a cooldown that covers a single model.
     fn on_model_cooldown(&self, _key: ModelCooldownKey) {}
+
+    /// The view gained upstreams. What peers reported about them earlier was
+    /// refused, so their stored state has to be read.
+    fn on_upstreams_admitted(&self) {}
 }
 
 #[derive(Clone)]
@@ -1608,12 +1612,13 @@ impl UpstreamAvailability {
                 Err(_) => publish_state(*id, LaneAState::Healthy),
             }
         }
+        let admitted = current_live_ids
+            .as_ref()
+            .is_none_or(|previous| !live_ids.is_subset(previous));
         *current_live_ids = Some(live_ids);
-        if removed.is_empty() {
-            return;
+        if !removed.is_empty() {
+            self.slots.store(Arc::new(kept.into_boxed_slice()));
         }
-
-        self.slots.store(Arc::new(kept.into_boxed_slice()));
         for (id, slot) in removed {
             let mut detail = slot.detail.lock().unwrap_or_else(|e| e.into_inner());
             detail.removed = true;
@@ -1626,6 +1631,11 @@ impl UpstreamAvailability {
                 self.degraded_count.fetch_sub(1, Ordering::AcqRel);
             }
             publish_state(id, LaneAState::Healthy);
+        }
+        drop(current_live_ids);
+
+        if admitted && let Some(sink) = self.sink.load().as_ref() {
+            sink.0.on_upstreams_admitted();
         }
     }
 
@@ -2393,6 +2403,36 @@ mod tests {
                 LaneAState::Demoted
             );
         });
+    }
+
+    /// Reading the store is only worth it for upstreams that are new to the view.
+    #[test]
+    fn only_a_view_with_new_upstreams_asks_for_their_stored_state() {
+        struct CountSink(AtomicUsize);
+        impl HealthTransitionSink for CountSink {
+            fn on_transition(&self, _event: UpstreamHealthTransition) {}
+
+            fn on_upstreams_admitted(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let avail =
+            UpstreamAvailability::new(UpstreamHealthConfig::default(), Arc::new(TestClock::new()));
+        let sink = Arc::new(CountSink(Default::default()));
+        avail.set_transition_sink(Some(sink.clone()));
+        let [a, b] = [1, 2].map(Uuid::from_u128);
+        for (view, expected) in [
+            (vec![a], 1),
+            (vec![a], 1),
+            (vec![a, b], 2),
+            (vec![b], 2),
+            (vec![a], 3),
+            (vec![], 3),
+        ] {
+            avail.retain_upstreams(view.iter().copied().collect());
+            assert_eq!(sink.0.load(Ordering::Relaxed), expected, "{view:?}");
+        }
     }
 
     #[test]
