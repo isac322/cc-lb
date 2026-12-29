@@ -47,6 +47,26 @@ use `PUT /admin/v1/upstreams/{id}/destination` with the current `ETag` in
 to `upstream_credentials:update`. Ordinary upstream create and update reject
 both destination fields.
 
+Requests with a field that the route does not accept return `422` with
+`"error": "validation_failed"` and the name in `field`. Nothing is changed.
+The routes for Google, OAuth, and WIF credentials, `/destination`, upstream
+links, the WIF checks, and `/federation/connect` return `400` instead. Imported
+OAuth token files and plugin configuration may hold any field.
+
+You can send the response of `GET /admin/v1/principals/{id}`, its
+`/router-terminal`, `GET /admin/v1/plugins/registry/{id}`, or
+`GET /admin/v1/federation/connect` back to the write route of the same
+resource. Fields that the route cannot change must keep their current value.
+`revision`, and a plugin's `refcount`, `supported_providers`, `provider_hooks`,
+and `provider_hook_credential_kinds`, are ignored. To turn a principal on or
+off, use `POST /admin/v1/principals/{id}/enable` or `/disable`. Remove
+`cache_keepalive` from a principal before you send it back.
+
+An upstream response cannot be sent back. Send only the settings you want to
+change. `PATCH /admin/v1/plugins/registry/{id}` requires `label`; `null` clears it.
+On an OpenAI WIF upstream, `clear_project_id: true` removes the project from the
+reporting scope.
+
 Principal create and PATCH reject `cache_keepalive`. To set or clear it, send
 the `cache_keepalive` object or `null` to
 `PUT /admin/v1/principals/{id}/cache-keepalive` with the current principal

@@ -967,7 +967,7 @@ For an upstream with a credential, cc-lb preflights a changed destination with t
 }
 ```
 
-Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `workspace_id` keeps the stored value, and `clear_workspace_id: true` removes it. Sending a non-null workspace and the clear flag together returns `400 invalid_input` with `field: "workspace_id"`.
+Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `workspace_id` keeps the stored value, and `clear_workspace_id: true` removes it. Sending a non-null workspace and the clear flag together returns `400 invalid_input` with `field: "workspace_id"`. On an OpenAI WIF upstream, `clear_project_id: true` removes the project; a missing or `null` `project_id` keeps it. An unknown field returns `422 validation_failed` with the name in `field`, and nothing is changed.
 
 On regional Vertex upstreams, a missing or `null` `fallback_locations` keeps the stored list, and an empty array clears it. Changing only this list does not recheck the credential.
 
@@ -1040,7 +1040,7 @@ cc-lb serves standard Console API keys: workspace keys (`sk-ant-api03-…`) and 
 | `sk-ant-api01…` | Enterprise management key | `key_enterprise_scoped` |
 | `sk-ant-oat01…` | OAuth access token; use an `anthropic_oauth` upstream instead | `key_oat` |
 
-Other prefixes, including unknown ones, go to the probes. Preflight always answers `200` with `Cache-Control: no-store`. The `verdict` is `ok`, `needs_workspace`, `rejected`, or `unreachable`. The response also carries `key_hint`, `classification`, `workspaces`, `capabilities`, `remediation[]`, and `checked_at`. The candidate route (`POST /admin/v1/upstreams/preflight`) stores nothing. The re-check route (`POST /admin/v1/upstreams/{id}/preflight`) probes the stored key and persists the new snapshot without bumping `spec_revision`. `GET /admin/v1/upstreams/preflight` returns `405`.
+Other prefixes, including unknown ones, go to the probes. For a valid request, preflight always answers `200` with `Cache-Control: no-store`. An unknown field returns `422`, and no key is sent. The `verdict` is `ok`, `needs_workspace`, `rejected`, or `unreachable`. The response also carries `key_hint`, `classification`, `workspaces`, `capabilities`, `remediation[]`, and `checked_at`. The candidate route (`POST /admin/v1/upstreams/preflight`) stores nothing. The re-check route (`POST /admin/v1/upstreams/{id}/preflight`) probes the stored key and persists the new snapshot without bumping `spec_revision`. `GET /admin/v1/upstreams/preflight` returns `405`.
 
 The inference probe sends `GET /v1/models`, then `POST /v1/messages/count_tokens`, to the same URLs proxied traffic uses: the scheme, host, and port of the configured `base_url`, with any path on `base_url` replaced by the request path. A `2xx` response that carries `anthropic-workspace-id` marks the key `workspace_bound`. A key whose account can act in several workspaces gets a `400` saying the request must include the `anthropic-workspace-id` header, so preflight reports `needs_workspace` with `workspace_required`. When a supplied workspace id is rejected by Anthropic (`400` "must be a valid workspace ID" or `404`), preflight reports `workspace_not_found`. A `2xx` with neither signal is classified `unknown` and accepted.
 
@@ -1131,7 +1131,7 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
 }
 ```
 
-Unknown fields are rejected with `422`.
+Unknown fields are rejected with `422`, here and in every other principal request. `PATCH` also accepts the body of a `GET` without `cache_keepalive`, but refuses a changed `id`, `kind`, or `enabled`.
 
 #### CacheKeepaliveBody
 
@@ -1227,7 +1227,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 | GET | `/admin/v1/plugins/registry` | Bearer | None | RegistryListResponse | None |
 | GET | `/admin/v1/plugins/registry/{id}` | Bearer | None | RegistryEntryResponse | `unknown_registry_entry` |
 | GET | `/admin/v1/plugins/registry/{id}/references` | Bearer | None | RegistryReferencesResponse | `unknown_registry_entry` |
-| PATCH | `/admin/v1/plugins/registry/{id}` | Bearer | PatchRegistryBody | RegistryEntryResponse | `stale_revision` |
+| PATCH | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | PatchRegistryBody | RegistryEntryResponse | `if_match_required`, `stale_revision`, `builtin_plugin_immutable` |
 | DELETE | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | None | None | `referenced_by`, `stale_revision` |
 | POST | `/admin/v1/plugins/registry/{id}/delete-with-references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
 | GET | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | None | ChainListResponse | None |
@@ -1241,6 +1241,8 @@ already-pinned sole candidate retains the existing preservation behavior.
 | POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
+
+`PatchRegistryBody` requires `label`; `null` clears it.
 
 #### InsertChainBody
 
@@ -1335,7 +1337,9 @@ cc-lb admin --base-url "http://[::1]:9090" \
 Without `--id`, the CLI creates the upstream before installing the bundle
 with the returned revision. To replace credentials, pass
 `--id <UPSTREAM_ID>` and `--revision <SPEC_REVISION>`. Include only
-credential fields to leave settings unchanged. The CLI sends `base_url` or
+credential fields to leave settings unchanged. Leave out `kind`: the server
+refuses it for an existing upstream, as it refuses any unknown field, and the
+CLI prints that answer. The CLI sends `base_url` or
 `clear_base_url: true` with the credential, or to `/destination` if no
 credential was supplied. It sends other settings in a separate upstream
 write and enables OAuth warmup after credential installation when requested
