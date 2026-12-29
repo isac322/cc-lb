@@ -637,7 +637,7 @@ curl -s http://127.0.0.1:9091/metrics | grep cc_lb_requests_completed_total</cod
     <h4>현실</h4>
     <ul>
       <li>plugin은 직접 작성합니다. <code>docs/plugin-author-guide.md</code>의 예제에서 시작하세요.</li>
-      <li>plugin이 들고 있는 매핑은 in-memory. 영속화하려면 plugin storage API (<code>cc_lb_storage_get/put</code>) 사용.</li>
+      <li>plugin이 들고 있는 매핑은 in-memory. plugin이 값을 저장할 수 있는 host API는 없습니다.</li>
     </ul>
 
     <h4>최소 config 발췌</h4>

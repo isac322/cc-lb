@@ -1253,7 +1253,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 }
 ```
 
-`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from principal plugin-chain bindings, default principal plugin-chain templates, and upstream warmup dialect plugin bindings. When upgrading a plugin in place, removing a slot still referenced by a default template fails with `409 wasm_upload_conflict`.
+`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from principal plugin-chain bindings, default principal plugin-chain templates, and upstream warmup dialect plugin bindings. When upgrading a plugin in place, removing a slot that a default template or a principal chain still uses fails with `409 wasm_upload_conflict`.
 
 `POST /admin/v1/plugins/default-chains` returns `409 duplicate_builtin_entry` (with `existing_entry_id`) if `subscription-preference` is already bound in the Router template, `409 router_chain_depth_exceeded` (with `max_depth`) above 16 non-builtin Router entries, and `409 slot_singleton` (with `existing_entry_id`) when a singleton slot is already populated.
 
