@@ -397,6 +397,18 @@ jobs:
           .github/workflows/release-server.yml
           .github/workflows/release-plz.yml
 
+  # The only job that compiles from the `.dockerignore`-filtered context.
+  release-docker-build:
+    name: release docker build
+    needs: guard-crate-versions
+    if: >-
+      github.event_name == 'pull_request' &&
+      startsWith(github.event.pull_request.title, 'chore: release cc-lb v')
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/docker-build.yml
+
   clippy:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
@@ -970,6 +982,7 @@ jobs:
       - fmt
       - guard-crate-versions
       - release-pr-artifacts
+      - release-docker-build
       - clippy
       - seed-cov-cache
       - cargo-deny
@@ -1001,7 +1014,7 @@ jobs:
         # case-insensitive, so its two mirrors compare lowercased values.
         run: |
           set -euo pipefail
-          JOBS=(changes fmt guard-crate-versions release-pr-artifacts clippy
+          JOBS=(changes fmt guard-crate-versions release-pr-artifacts release-docker-build clippy
             seed-cov-cache cargo-deny promtool nextest-cov-part typestate-contracts nextest-cov e2e)
           if ! jq -e --args 'type == "object" and (keys == ($ARGS.positional | sort))' \
             "${JOBS[@]}" <<<"$RESULTS" >/dev/null; then
@@ -1030,7 +1043,7 @@ jobs:
               nextest-cov-part) false ;;
               guard-crate-versions) $guard_skip_ok ;;
               seed-cov-cache) $docs_only || { $is_pr && [[ $changes == success && $code == true && $cov_cache_hit == true ]]; } ;;
-              release-pr-artifacts)
+              release-pr-artifacts | release-docker-build)
                 # Its own `if:`, or a legitimately skipped guard it needs.
                 ! $is_pr || [[ ${PR_TITLE,,} != "chore: release cc-lb v"* ]] ||
                   { [[ $(result_of guard-crate-versions) == skipped ]] && $guard_skip_ok; } ;;

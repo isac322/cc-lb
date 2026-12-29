@@ -31,6 +31,10 @@
 #    directory at compile time, so whitelist all `.sql` rather than guessing.
 !**/*.sql
 
+# 5b) Any file under a crate's `src/` can be a compile-time input
+#     (`include_str!`, `include_bytes!`), whatever its extension.
+!crates/*/src/**
+
 # 6) cc-lb-admin dashboard SPA sources. `crates/cc-lb-admin/build.rs` builds and
 #    embeds `web/dist` via Bun at compile time when `embed-spa` is enabled, so
 #    the web sources must be present. Its own `node_modules` / build output are

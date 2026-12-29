@@ -3,8 +3,11 @@ name: docker-build
 # Build the production image whenever Docker build inputs change, so source
 # linker configuration and Dockerfile/.dockerignore edits cannot silently break
 # the image (hadolint in deploy.yml only lints; it never actually compiles).
-# Other source-only changes are covered by ci.yml and do not trigger this build.
+# ci.yml and the release build compile from a full checkout, so they do not see
+# `.dockerignore`. ci.yml therefore calls this workflow for every server release
+# PR; other source-only changes do not run it.
 on:
+  workflow_call:
   pull_request:
     paths:
       - 'Dockerfile'
@@ -144,6 +147,46 @@ jobs:
           target: smoke
           outputs: type=cacheonly
           build-args: |
+            CARGO_BUILD_JOBS=4
+            CARGO_PROFILE_RELEASE_LTO=off
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            SCCACHE_LOCAL_MOUNT=1
+            REQUIRE_SCCACHE=1
+            GIT_SHA=${{ steps.source.outputs.sha }}
+            BUILD_TIME_EPOCH=${{ steps.source.outputs.build_time_epoch }}
+
+      # The split targets have no release artifact, so this is their only build.
+      # One architecture is enough: the shared crates compile on all four above.
+      - name: Build split proxy target
+        if: matrix.key == 'amd64'
+        uses: docker/build-push-action@v7
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: proxy
+          outputs: type=cacheonly
+          build-args: |
+            FEATURES=postgres
+            CARGO_BUILD_JOBS=4
+            CARGO_PROFILE_RELEASE_LTO=off
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            SCCACHE_LOCAL_MOUNT=1
+            REQUIRE_SCCACHE=1
+            GIT_SHA=${{ steps.source.outputs.sha }}
+            BUILD_TIME_EPOCH=${{ steps.source.outputs.build_time_epoch }}
+
+      - name: Build split admin target
+        if: matrix.key == 'amd64'
+        uses: docker/build-push-action@v7
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: admin
+          outputs: type=cacheonly
+          build-args: |
+            FEATURES=postgres
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE_RELEASE_LTO=off
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
