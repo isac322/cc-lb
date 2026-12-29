@@ -202,7 +202,11 @@ export function PluginUploadDialog({
         });
         return;
       }
-      if (confirmed && cause instanceof ApiError && cause.status === 409) {
+      if (
+        confirmed &&
+        cause instanceof ApiError &&
+        cause.code === 'replacement_confirmation_mismatch'
+      ) {
         const entry = (await library()).find(({ id }) => id === confirmed.id);
         setReplacement(entry ? replacementOf(file, info, entry) : null);
         setError('It was changed elsewhere meanwhile. Try again.');

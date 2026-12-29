@@ -161,6 +161,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+test('a plugin with no hook this version can run asks for a rebuild', () => {
+  stubApi(async () => usageResponse());
+  renderDetail({
+    supported_providers: [],
+    hook_metadata: {
+      shape: {
+        wire_version: 1,
+        description: 'Shapes requests',
+        usage: 'Attach to shape',
+        mode: 'active',
+      },
+    },
+  });
+  screen.getByText(
+    'None in this cc-lb version. Rebuild the plugin for it and upload it again.',
+  );
+});
+
 test('a failed usage load is not "unused", and Retry loads the uses', async () => {
   const usage = vi
     .fn<() => Promise<Response>>()

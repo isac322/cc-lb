@@ -331,6 +331,36 @@ test('replacing a plugin needs a second confirmation of what is replaced', async
   expect(toast.success).toHaveBeenCalledWith('My Plugin replaced');
 });
 
+test('a refused replacement keeps the reason the server gave', async () => {
+  const reason =
+    'cannot remove slot `shape`: principals still use this plugin there; upload a build that keeps it, or detach the plugin first';
+  answers = [
+    json(
+      {
+        error: 'replacement_confirmation_required',
+        name: 'My Plugin',
+        replace_registry_id: 'plugin-1',
+        expected_revision: 7,
+        current_version: '1.0.0',
+        incoming_version: '1.1.0',
+        current_sha256_hex: 'aaaa',
+        incoming_sha256_hex: 'bbbb',
+      },
+      409,
+    ),
+    json({ error: 'wasm_upload_conflict', reason }, 409),
+  ];
+  const { input } = await openUpload();
+  choose(input, wasm('replacement.wasm'));
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Replace My Plugin?',
+  });
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: 'Replace My Plugin' }),
+  );
+  expect((await screen.findByRole('alert')).textContent).toContain(reason);
+});
+
 test('deleting an open plugin names what stops and returns to the library', async () => {
   answers = [json({})];
   renderPage({ plugin: 'plugin-1' });
