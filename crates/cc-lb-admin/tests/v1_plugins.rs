@@ -1,11 +1,14 @@
 use crate::config_admin_common;
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use cc_lb_config::Config;
 use cc_lb_storage_api::{
-    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, PluginChainEntryInput, PluginRegistryStore, PluginSlotKind,
-    PrincipalCreate, PrincipalKind, PrincipalStore, WasmBlob, WasmRegistryEntryInput, sparse_order,
+    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, MetaStore, PluginChainEntryInput, PluginRegistryStore,
+    PluginSlotKind, PrincipalCreate, PrincipalKind, PrincipalStore, WasmBlob,
+    WasmRegistryEntryInput, sparse_order,
 };
 use config_admin_common::{TOKEN, app, authed_json, temp_storage, test_state};
 use http_body_util::BodyExt;
@@ -609,6 +612,129 @@ async fn chain_insert_unknown_plugin_returns_404() {
     }
 }
 
+/// Drops the plugin's `shape` slot after the handler read it and before the
+/// attachment reaches the registry row, then returns the attachment's answer.
+async fn attach_shape_while_its_slot_is_dropped(
+    default_chain: bool,
+) -> Option<(StatusCode, Value, usize)> {
+    let Ok(url) = std::env::var("CI_POSTGRES_URL") else {
+        eprintln!("skip: CI_POSTGRES_URL is required to interleave the transactions");
+        return None;
+    };
+    let isolated = crate::pg_template_helper::IsolatedPg::create_templated(&url)
+        .await
+        .expect("create isolated postgres database");
+    let pool = isolated.pool(4).await.expect("isolated pool");
+    let storage = Arc::new(cc_lb_storage_postgres::PostgresStorage::new(
+        pool,
+        Arc::new(cc_lb_clock::SystemClock),
+    ));
+    let scenario_storage = storage.clone();
+    let outcome = tokio::spawn(async move {
+        let storage = scenario_storage;
+        storage.initialize().await.expect("initialize");
+        crate::admin_test_common::seed_default_admin_policy(storage.as_ref(), 1_800_000_000).await;
+        let principal_id = seed_principal_in(storage.as_ref(), "racing-principal").await;
+        let plugin = seed_registry_in(storage.as_ref(), 62, "racing-plugin", vec![PluginSlotKind::Router, PluginSlotKind::Shape]).await;
+        let mut state = test_state(Config::default(), None);
+        state.storage = Some(storage.clone());
+
+        let mut replacement = storage.pool().begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *replacement)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE wasm_registry_v2 SET supported_slots = ARRAY['router'], revision = revision + 1 WHERE id = $1",
+        )
+        .bind(plugin.id)
+        .execute(&mut *replacement)
+        .await
+        .unwrap();
+
+        let uri = if default_chain {
+            "/admin/v1/plugins/default-chains".to_owned()
+        } else {
+            format!("/admin/v1/principals/{principal_id}/plugin-chain")
+        };
+        let attach = tokio::spawn(async move {
+            request_json(
+                app(state),
+                "POST",
+                &uri,
+                Some(json!({ "slot": "shape", "wasm_registry_id": plugin.id })),
+                None,
+            )
+            .await
+        });
+        // The guard only ends a hang; the lock graph is the signal.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap()
+            {
+                assert!(!attach.is_finished(), "the attachment must wait for the row");
+            }
+        })
+        .await
+        .expect("the attachment reaches the locked row");
+        replacement.commit().await.unwrap();
+
+        let (status, _, body) = attach.await.unwrap();
+        let stored = if default_chain {
+            storage
+                .list_default_principal_chain(PluginSlotKind::Shape)
+                .await
+                .unwrap()
+                .len()
+        } else {
+            storage
+                .list_chain_for_principal(principal_id, PluginSlotKind::Shape)
+                .await
+                .unwrap()
+                .len()
+        };
+        (status, body, stored)
+    })
+    .await;
+    storage.pool().close().await;
+    isolated
+        .drop()
+        .await
+        .expect("drop isolated postgres database");
+    Some(outcome.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic())))
+}
+
+#[tokio::test]
+async fn chain_insert_racing_a_slot_removal_is_refused_postgres() {
+    let Some((status, body, stored)) = attach_shape_while_its_slot_is_dropped(false).await else {
+        return;
+    };
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body,
+        json!({ "error": "unsupported_slot", "slot": "shape" })
+    );
+    assert_eq!(stored, 0);
+}
+
+#[tokio::test]
+async fn default_chain_insert_racing_a_slot_removal_is_refused_postgres() {
+    let Some((status, body, stored)) = attach_shape_while_its_slot_is_dropped(true).await else {
+        return;
+    };
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body,
+        json!({ "error": "unsupported_slot", "slot": "shape" })
+    );
+    assert_eq!(stored, 0);
+}
+
 #[tokio::test]
 async fn default_chain_bodies_reject_unknown_fields() {
     let (_dir, storage) = temp_storage().await;
@@ -970,6 +1096,10 @@ async fn request_bytes(
 }
 
 async fn seed_principal(storage: &cc_lb_storage_sqlite::SqliteStorage, name: &str) -> Uuid {
+    seed_principal_in(storage, name).await
+}
+
+async fn seed_principal_in(storage: &dyn PrincipalStore, name: &str) -> Uuid {
     storage
         .create(
             PrincipalCreate {
@@ -990,6 +1120,15 @@ async fn seed_principal(storage: &cc_lb_storage_sqlite::SqliteStorage, name: &st
 
 async fn seed_registry_with_slots(
     storage: &cc_lb_storage_sqlite::SqliteStorage,
+    seed: u8,
+    name: &str,
+    slots: Vec<PluginSlotKind>,
+) -> cc_lb_storage_api::WasmRegistryEntry {
+    seed_registry_in(storage, seed, name, slots).await
+}
+
+async fn seed_registry_in(
+    storage: &dyn PluginRegistryStore,
     seed: u8,
     name: &str,
     slots: Vec<PluginSlotKind>,

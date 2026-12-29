@@ -1760,7 +1760,7 @@ fn blob(seed: u8, bytes: Vec<u8>) -> WasmBlob {
 }
 
 fn entry(name: &str) -> WasmRegistryEntryInput {
-    entry_with_slots(name, Vec::new())
+    entry_with_slots(name, vec![PluginSlotKind::Router, PluginSlotKind::Shape])
 }
 
 fn entry_with_slots(name: &str, supported_slots: Vec<PluginSlotKind>) -> WasmRegistryEntryInput {
@@ -2522,6 +2522,61 @@ async fn replace_wasm_entry_rejects_removing_attached_shape_slot_on_storage<
         .await
 }
 
+/// Older servers stored replacements that dropped an attached slot. Such an
+/// entry must stay replaceable.
+pub async fn replace_wasm_entry_repairs_entry_without_attached_slot<B>(
+    backend: Arc<B>,
+) -> Result<()>
+where
+    B: ConformanceBackend,
+    B::Storage: PluginRegistryStore + PrincipalStore,
+{
+    let raw = Arc::clone(&backend);
+    with_conformance_fixture(backend, |storage| async move {
+        let storage = storage.as_ref();
+        let (attached, _) = storage
+            .persist_wasm_upload(
+                blob(1, b"drifted".to_vec()),
+                entry_with_slots("drifted", vec![PluginSlotKind::Shape]),
+            )
+            .await?;
+        storage
+            .persist_wasm_upload(
+                blob(2, b"router-only".to_vec()),
+                entry_with_slots("router-only", vec![PluginSlotKind::Router]),
+            )
+            .await?;
+        let principal = PrincipalStore::create(storage, principal_create(1), BASE_TS).await?;
+        storage
+            .insert_chain_entry(chain_with_slot(
+                principal.id,
+                PluginSlotKind::Shape,
+                attached.id,
+                sparse_order::STEP,
+            ))
+            .await?;
+        let drifted = raw
+            .execute_raw_sql(
+                storage,
+                "UPDATE wasm_registry_v2 SET supported_slots = \
+                 (SELECT supported_slots FROM wasm_registry_v2 WHERE original_filename = 'router-only.wasm') \
+                 WHERE original_filename = 'drifted.wasm'",
+            )
+            .await?;
+        ensure!(drifted == 1, "one registry row drifts");
+
+        storage
+            .replace_wasm_entry(
+                blob(3, b"still-router-only".to_vec()),
+                entry_with_slots("drifted", vec![PluginSlotKind::Router]),
+                attached.revision,
+            )
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
 async fn rejects_removing_attached_slot<S: PluginRegistryStore + PrincipalStore>(
     storage: &S,
     seed: u8,
@@ -2577,7 +2632,7 @@ async fn rejects_removing_attached_slot<S: PluginRegistryStore + PrincipalStore>
     storage
         .delete_chain_entry(attached.id, attached.revision)
         .await?;
-    let narrowed = storage
+    storage
         .replace_wasm_entry(
             blob(seed + 3, format!("{name}-4").into_bytes()),
             entry_with_slots(&name, vec![other]),
@@ -2585,22 +2640,23 @@ async fn rejects_removing_attached_slot<S: PluginRegistryStore + PrincipalStore>
         )
         .await?;
 
-    // An entry that already lacks an attached slot must stay replaceable.
-    storage
+    let refused = storage
         .insert_chain_entry(chain_with_slot(
             principal.id,
             slot,
             created.id,
             sparse_order::STEP * 5,
         ))
-        .await?;
-    storage
-        .replace_wasm_entry(
-            blob(seed + 4, format!("{name}-5").into_bytes()),
-            entry_with_slots(&name, vec![other]),
-            narrowed.revision,
-        )
-        .await?;
+        .await;
+    ensure!(
+        matches!(
+            &refused,
+            Err(StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::UnsupportedSlot
+            })
+        ),
+        "attaching to a slot the current build lacks must be refused, got {refused:?}"
+    );
     Ok(())
 }
 

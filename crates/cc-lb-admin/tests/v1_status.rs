@@ -455,7 +455,7 @@ async fn seed_registry(
                 description: format!("{name} description"),
                 usage: "test fixture".to_owned(),
                 hook_metadata: Default::default(),
-                supported_slots: Vec::new(),
+                supported_slots: vec![PluginSlotKind::Router],
             },
         )
         .await

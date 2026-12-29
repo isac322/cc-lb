@@ -443,26 +443,7 @@ impl PluginRegistryStore for PostgresStorage {
     ) -> StorageResult<PluginChainEntry> {
         cc_lb_storage_api::validate_plugin_chain_config(&input.config)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
-        let sha: Vec<u8> =
-            sqlx::query_scalar("SELECT sha256 FROM wasm_registry_v2 WHERE id = $1 FOR UPDATE")
-                .bind(input.wasm_registry_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?
-                .ok_or_else(|| StorageError::PluginRegistryNotFound {
-                    id: input.wasm_registry_id,
-                })?;
-        let blob_present: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT sha256 FROM wasm_blobs_v2 WHERE sha256 = $1")
-                .bind(&sha)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-        if blob_present.is_none() {
-            return Err(StorageError::PluginRegistryConflict {
-                message: "missing wasm blob".to_owned(),
-            });
-        }
+        verify_registry_and_blob_in_tx(&mut tx, input.wasm_registry_id, Some(input.slot)).await?;
         let principal_exists: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM principals_v1 WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
         )

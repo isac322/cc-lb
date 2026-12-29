@@ -2583,7 +2583,7 @@ mod tests {
                     description: String::new(),
                     usage: String::new(),
                     hook_metadata: Default::default(),
-                    supported_slots: vec![PluginSlotKind::Shape],
+                    supported_slots: vec![PluginSlotKind::Router],
                 },
             )
             .await
@@ -2597,7 +2597,14 @@ mod tests {
                 config: serde_json::json!({}),
             })
             .await
-            .expect("insert unsupported slot chain entry");
+            .expect("insert chain entry");
+        // Older servers could store a replacement without an attached slot.
+        sqlx::query("UPDATE wasm_registry_v2 SET supported_slots = ? WHERE id = ?")
+            .bind(r#"["shape"]"#)
+            .bind(entry.id.to_string())
+            .execute(storage_arc.pool())
+            .await
+            .expect("drift the supported slots");
 
         let mut config = Config {
             storage: cc_lb_config::StorageConfig::Sqlite { path: sqlite_path },

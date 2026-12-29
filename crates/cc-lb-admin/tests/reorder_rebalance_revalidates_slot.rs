@@ -17,7 +17,7 @@ async fn reorder_chain_revalidates_slot_drift() {
         &server.storage,
         31,
         "shape-drifted-to-router-reorder",
-        vec![PluginSlotKind::Router],
+        vec![PluginSlotKind::Shape],
     )
     .await;
     let chain = seed_chain_with_slot(
@@ -29,6 +29,13 @@ async fn reorder_chain_revalidates_slot_drift() {
     )
     .await;
 
+    // Older servers could store a replacement without an attached slot.
+    sqlx::query("UPDATE wasm_registry_v2 SET supported_slots = ? WHERE id = ?")
+        .bind(r#"["router"]"#)
+        .bind(registry.id.to_string())
+        .execute(server.storage.pool())
+        .await
+        .expect("drift the supported slots");
     let (status, _, body) = server
         .client
         .post_json(

@@ -833,6 +833,10 @@ plugin_registry_sqlite_test!(
     plugin_registry_replace_rejects_removing_attached_shape_slot_sqlite,
     replace_wasm_entry_rejects_removing_attached_shape_slot
 );
+plugin_registry_sqlite_test!(
+    plugin_registry_replace_repairs_entry_without_attached_slot_sqlite,
+    replace_wasm_entry_repairs_entry_without_attached_slot
+);
 
 #[test]
 fn price_catalog_roundtrip_smoke_sqlite() {

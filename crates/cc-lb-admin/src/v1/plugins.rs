@@ -650,6 +650,9 @@ async fn insert_chain(
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::UnsupportedSlot,
+        }) => unsupported_slot_conflict(slot),
         Err(StorageError::PluginRegistryNotFound { .. }) => {
             error(StatusCode::NOT_FOUND, "unknown_registry_entry")
         }

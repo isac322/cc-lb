@@ -180,7 +180,7 @@ async fn seed_registry(storage: &Storage, seed: u8, name: &str) -> WasmRegistryE
                 description: format!("{name} description"),
                 usage: "test fixture".to_owned(),
                 hook_metadata: Default::default(),
-                supported_slots: Vec::new(),
+                supported_slots: vec![cc_lb_storage_api::PluginSlotKind::Router],
             },
         )
         .await

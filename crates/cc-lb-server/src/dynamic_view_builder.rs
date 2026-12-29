@@ -10551,7 +10551,7 @@ mod tests {
                             ((*hook).to_owned(), meta)
                         })
                         .collect(),
-                    supported_slots: slots,
+                    supported_slots: vec![PluginSlotKind::Shape],
                 },
             )
             .await
@@ -10566,6 +10566,13 @@ mod tests {
             })
             .await
             .expect("legacy chain entry");
+        // Older servers could store a replacement without an attached slot.
+        sqlx::query("UPDATE wasm_registry_v2 SET supported_slots = ? WHERE id = ?")
+            .bind(serde_json::to_string(&slots).expect("slots"))
+            .bind(registry.id.to_string())
+            .execute(storage.pool())
+            .await
+            .expect("store the slots");
         let runtime = Arc::new(
             WasmtimeRuntime::new(cc_lb_runtime_wasmtime::HotEngineConfig::default())
                 .expect("runtime"),
