@@ -1103,6 +1103,7 @@ async fn oauth_patch_combines_spec_fields_without_replacing_the_token() {
             access_token: "fixture-access-token".to_owned(),
             refresh_token: "fixture-refresh-token".to_owned(),
             expires_at_unix_secs: 4_000_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,

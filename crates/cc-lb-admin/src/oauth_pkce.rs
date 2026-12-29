@@ -394,6 +394,7 @@ pub(crate) async fn complete_pkce_form_flow(
             access_token: refreshed.access_token,
             refresh_token: refreshed.refresh_token,
             expires_at: refreshed.expires_at_unix_secs,
+            issued_at_unix_secs: Some(refreshed.issued_at_unix_secs),
             refresh_token_expires_at_unix_secs: refreshed.refresh_token_expires_at_unix_secs,
             scopes: refreshed.scopes,
         },
@@ -696,6 +697,7 @@ fn parse_token_response(
         access_token: refreshed.access_token,
         refresh_token: refreshed.refresh_token,
         expires_at: refreshed.expires_at_unix_secs,
+        issued_at_unix_secs: Some(refreshed.issued_at_unix_secs),
         refresh_token_expires_at_unix_secs: refreshed.refresh_token_expires_at_unix_secs,
         scopes: refreshed.scopes,
     })

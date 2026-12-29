@@ -153,6 +153,7 @@ fn upstream(
         access_token: "mock-secret-access-token".to_owned(),
         refresh_token: "mock-refresh-token".to_owned(),
         expires_at_unix_secs: NOW + 3600,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: Some("mock-account".to_owned()),
         project_id: Some("mock-project".to_owned()),

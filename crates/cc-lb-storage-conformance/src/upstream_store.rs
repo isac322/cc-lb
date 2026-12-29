@@ -554,6 +554,7 @@ fn tokens(label: &str) -> EncryptedOAuthTokens {
             project_id: None,
             refresh_token: format!("refresh-{label}"),
             expires_at_unix_secs: 1234,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["org:profile".to_owned()],
             never_refresh: false,

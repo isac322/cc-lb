@@ -201,8 +201,6 @@ impl SplitSchedulerBridge {
     }
 }
 
-const SPLIT_OAUTH_REFRESH_LOOKAHEAD_SECS: u64 = 60;
-
 enum OAuthRefreshEnrollment {
     AlreadyFresh,
     Enqueued {
@@ -256,10 +254,14 @@ impl SplitSchedulerLazyRefresher {
                     "long-lived oauth credential expired; reauthorization is required".to_owned(),
                 ));
             }
-            if bundle.expires_at_unix_secs
-                > now_secs.saturating_add(SPLIT_OAUTH_REFRESH_LOOKAHEAD_SECS)
-            {
+            if !bundle.needs_refresh_before_use(now_secs) {
                 return Ok(None);
+            }
+            if bundle.refresh_must_wait(now_secs) {
+                return Err(BridgeStepError::Failed(
+                    "last oauth refresh gave no usable token; the next attempt is not due yet"
+                        .to_owned(),
+                ));
             }
             let job = OAuthRefreshJob::for_credential(
                 upstream.id,

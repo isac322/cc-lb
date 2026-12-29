@@ -25,8 +25,8 @@ use cc_lb_runtime_wasmtime::WasmtimeRuntime;
 use cc_lb_scheduler::error::{Result as SchedulerResult, SchedulerError};
 use cc_lb_scheduler::jobs::metadata_refresh::MetadataRefreshJob;
 use cc_lb_scheduler::jobs::oauth_refresh::{
-    OAuthRefreshJob, OAuthRefreshJobHandler, OAuthRefreshUpstreams, RefreshOutcome,
-    RefreshedOAuthTokens,
+    OAuthRefreshJob, OAuthRefreshJobHandler, OAuthRefreshTimes, OAuthRefreshUpstreams,
+    RefreshOutcome, RefreshedOAuthTokens,
 };
 use cc_lb_scheduler::retry::JobOutcome;
 use cc_lb_scheduler::worker::{
@@ -216,6 +216,7 @@ impl Fixture {
                 project_id: None,
                 oauth_profile: Default::default(),
                 expires_at_unix_secs: expires_at,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh,
@@ -565,6 +566,7 @@ async fn long_lived_oauth_401_persists_reconnect_required_until_reconnect() {
             project_id: None,
             oauth_profile: Default::default(),
             expires_at_unix_secs: expires_at,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["messages".to_owned()],
             never_refresh: true,
@@ -1053,7 +1055,7 @@ async fn dispatch_oauth_refresh_job(
                 let backend = backend.clone();
                 move |metadata_job| enqueue_metadata_refresh(backend.clone(), metadata_job)
             },
-            move |upstream_id, expires_at_unix_secs| {
+            move |upstream_id, refresh_times: OAuthRefreshTimes| {
                 let storage = Arc::clone(&storage_for_next);
                 async move {
                     let generation =
@@ -1065,7 +1067,7 @@ async fn dispatch_oauth_refresh_job(
                         backend,
                         upstream_id,
                         generation,
-                        expires_at_unix_secs,
+                        refresh_times.expires_at_unix_secs,
                     )
                     .await
                 }
@@ -1135,6 +1137,7 @@ async fn refresh_tokens(
             project_id: previous.project_id,
             oauth_profile: previous.oauth_profile,
             expires_at_unix_secs,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: refreshed.scopes,
             never_refresh: previous.never_refresh,
@@ -1145,7 +1148,10 @@ async fn refresh_tokens(
     .map_err(|error| SchedulerError::Job(error.to_string()))?;
     Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
         encrypted_tokens,
-        expires_at_unix_secs,
+        refresh_times: OAuthRefreshTimes {
+            expires_at_unix_secs,
+            due_at_unix_secs: expires_at_unix_secs - 300,
+        },
     }))
 }
 
@@ -1191,7 +1197,7 @@ async fn enqueue_next_oauth_refresh(
     let task = SchedulerPushTask {
         args: AdaptiveJob::OAuthRefresh(job),
         idempotency_key: Some(idempotency_key),
-        run_at_unix_secs: Some(OAuthRefreshJob::run_at_for_expires_at(expires_at_unix_secs)),
+        run_at_unix_secs: Some(expires_at_unix_secs - 300),
         max_attempts: None,
     };
     match backend.push_adaptive_task(task).await {

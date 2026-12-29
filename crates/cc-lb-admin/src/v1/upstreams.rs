@@ -36,6 +36,7 @@ use cc_lb_quota::{
     UnifiedQuotaObservation, build_subscription_quota_samples, parse_anthropic_unified_headers,
 };
 use cc_lb_scheduler::error::SchedulerError;
+use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshTimes;
 use cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob;
 use cc_lb_scheduler::worker::{AdaptiveJob, SchedulerPushTask};
 use cc_lb_storage_api::upstream::{
@@ -82,7 +83,6 @@ use crate::{
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 const STORE_PAGE_LIMIT: usize = 1000;
-const METADATA_REFRESH_LOOKAHEAD_SECS: u64 = 60;
 const METADATA_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRE_NOW_REQUEST_TIMEOUT_SECS: u64 = 30;
 
@@ -485,6 +485,9 @@ struct ImportedOAuthBundle {
     #[serde(default)]
     refresh_token: String,
     expires_at_unix_secs: u64,
+    /// Only a token exchange knows it.
+    #[serde(skip)]
+    issued_at_unix_secs: Option<u64>,
     refresh_token_expires_at_unix_secs: Option<u64>,
     account_id: Option<String>,
     project_id: Option<String>,
@@ -1716,7 +1719,7 @@ where
 
     let bundle = decrypt_oauth_bundle(&state, &upstream)?;
     let now = cc_lb_clock::unix_secs(state.clock.now());
-    if bundle.expires_at_unix_secs <= now.saturating_add(METADATA_REFRESH_LOOKAHEAD_SECS) {
+    if bundle.needs_refresh_before_use(now) {
         return Err(UpstreamError::StaleOAuthCredential);
     }
     let user_agent = metadata_user_agent(storage.as_ref()).await?;
@@ -3083,7 +3086,7 @@ async fn update_upstream(
 
     let mut vertex_check = None;
     let mut oauth_tokens = None;
-    let mut oauth_expires_at = None;
+    let mut oauth_refresh_times = None;
     let api_key = match current.kind {
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
             if !body.skip_preflight
@@ -3163,7 +3166,7 @@ async fn update_upstream(
                 let mut bundle = decrypt_oauth_bundle(&state, &current)?;
                 if bundle.project_id.as_deref() != Some(project_id) {
                     bundle.project_id = Some(project_id.to_owned());
-                    oauth_expires_at = Some(bundle.expires_at_unix_secs);
+                    oauth_refresh_times = Some(OAuthRefreshTimes::of(&bundle));
                     oauth_tokens = Some(encrypt_oauth_tokens(&state, current.id, &bundle)?);
                 }
             }
@@ -3232,7 +3235,7 @@ async fn update_upstream(
         },
         fields_changed,
         api_key.check,
-        ("", oauth_expires_at),
+        ("", oauth_refresh_times),
     )
     .await
 }
@@ -3706,7 +3709,7 @@ async fn install_upstream_oauth_credential(
     if let Some(target) = base_url.as_ref() {
         probe_oauth_destination(&state, current.kind, target.as_ref(), &bundle).await?;
     }
-    let oauth_expires_at = bundle.expires_at_unix_secs;
+    let oauth_refresh_times = OAuthRefreshTimes::of(&bundle);
     let oauth_tokens = encrypt_oauth_tokens(&state, current.id, &bundle)?;
     drop(bundle);
     let mut fields_changed = vec!["oauth_tokens"];
@@ -3724,7 +3727,7 @@ async fn install_upstream_oauth_credential(
         },
         fields_changed,
         None,
-        ("/oauth-credential", Some(oauth_expires_at)),
+        ("/oauth-credential", Some(oauth_refresh_times)),
     )
     .await
 }
@@ -3759,7 +3762,7 @@ async fn install_muse_credential(
         probe_oauth_destination(&state, current.kind, target.as_ref(), &import.bundle).await?;
     }
     let tokens = encrypt_oauth_tokens(&state, current.id, &import.bundle)?;
-    let expires_at = import.bundle.expires_at_unix_secs;
+    let refresh_times = OAuthRefreshTimes::of(&import.bundle);
     // `prepare_muse_import` rejects any other account than the stored one.
     let same_account = current.oauth_credentials.is_some();
     let (updated, response) = write_upstream_record(
@@ -3774,7 +3777,7 @@ async fn install_muse_credential(
         },
         vec!["oauth_tokens"],
         None,
-        ("/oauth-credential", Some(expires_at)),
+        ("/oauth-credential", Some(refresh_times)),
     )
     .await?;
     // A newer login may already own the upstream. Only the record this import
@@ -4117,7 +4120,7 @@ async fn write_upstream(
     update: UpstreamUpdate,
     fields_changed: Vec<&'static str>,
     check: Option<KeyCheck>,
-    route: (&'static str, Option<u64>),
+    route: (&'static str, Option<OAuthRefreshTimes>),
 ) -> Result<Response, UpstreamError> {
     write_upstream_record(
         state,
@@ -4140,7 +4143,7 @@ async fn write_upstream_record(
     mut update: UpstreamUpdate,
     mut fields_changed: Vec<&'static str>,
     check: Option<KeyCheck>,
-    (route_suffix, oauth_expires_at): (&'static str, Option<u64>),
+    (route_suffix, oauth_refresh_times): (&'static str, Option<OAuthRefreshTimes>),
 ) -> Result<(UpstreamRecord, Response), UpstreamError> {
     let storage = storage_arc(&state)?;
     let (old_host, new_host) = update.base_url.as_ref().map_or((None, None), |url| {
@@ -4194,9 +4197,9 @@ async fn write_upstream_record(
             let seeded = if matches!(
                 updated.kind,
                 UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-            ) && let Some(expires_at) = oauth_expires_at
+            ) && let Some(refresh_times) = oauth_refresh_times
             {
-                super::oauth::seed_oauth_reconnect_tasks(&state, &updated, expires_at).await
+                super::oauth::seed_oauth_reconnect_tasks(&state, &updated, refresh_times).await
             } else {
                 super::oauth::seed_oauth_bootstrap_tasks(&state, &updated).await
             };
@@ -4690,7 +4693,7 @@ pub(super) async fn fresh_enough_access_token(
             })
         };
     }
-    if bundle.expires_at_unix_secs > now.saturating_add(METADATA_REFRESH_LOOKAHEAD_SECS) {
+    if !bundle.needs_refresh_before_use(now) {
         return Ok(bundle.access_token);
     }
     let refresher = state
@@ -6143,6 +6146,7 @@ mod tests {
             access_token: "test-access-token".to_owned(),
             refresh_token: "test-refresh-token".to_owned(),
             expires_at_unix_secs: u64::MAX / 2,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: Some("test-project".to_owned()),
@@ -6358,6 +6362,7 @@ mod tests {
             access_token: "test-access-token".to_owned(),
             refresh_token: "test-refresh-token".to_owned(),
             expires_at_unix_secs: u64::MAX / 2,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,
@@ -7591,6 +7596,7 @@ mod tests {
             access_token: "test-access-token".to_owned(),
             refresh_token: "test-refresh-token".to_owned(),
             expires_at_unix_secs: u64::MAX / 2,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,

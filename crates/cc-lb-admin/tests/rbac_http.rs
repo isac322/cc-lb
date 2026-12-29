@@ -586,6 +586,7 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
                     account_id: Some("fixture-identity".to_owned()),
                     scopes: vec!["fixture-scope".to_owned()],
                     never_refresh,
+                    issued_at_unix_secs: None,
                     project_id: None,
                     oauth_profile: Default::default(),
                     muse: None,

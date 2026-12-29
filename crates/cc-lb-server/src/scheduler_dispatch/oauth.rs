@@ -13,8 +13,8 @@ use cc_lb_oauth_protocol::{
 use cc_lb_scheduler::error::{Result as SchedulerResult, SchedulerError};
 use cc_lb_scheduler::jobs::metadata_refresh::MetadataRefreshJob;
 use cc_lb_scheduler::jobs::oauth_refresh::{
-    OAuthRefreshJob, OAuthRefreshJobHandler, OAuthRefreshUpstreams, RefreshOutcome,
-    RefreshedOAuthTokens,
+    OAuthRefreshJob, OAuthRefreshJobHandler, OAuthRefreshTimes, OAuthRefreshUpstreams,
+    RefreshOutcome, RefreshedOAuthTokens,
 };
 use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollObservation;
 use cc_lb_scheduler::retry::JobOutcome;
@@ -93,8 +93,6 @@ impl OAuthUsagePollBatch {
         }
     }
 }
-
-const TOKEN_REFRESH_LOOKAHEAD_SECS: u64 = 60;
 
 /// Coarse time bucket that re-keys long-lived metadata refreshes. Anthropic
 /// refreshing access tokens live ~8 hours, so `oauth_token_generation` — the
@@ -260,7 +258,7 @@ impl SchedulerDispatch {
         self.push_next_oauth_refresh_task(
             upstream.id,
             upstream.oauth_token_generation,
-            bundle.expires_at_unix_secs,
+            OAuthRefreshTimes::of(&bundle),
         )
         .await
     }
@@ -334,11 +332,7 @@ impl SchedulerDispatch {
                 && decrypt_bundle(&upstream, self.aead.as_ref())
                     .ok()
                     .is_some_and(|bundle| {
-                        !bundle.never_refresh
-                            && now
-                                < OAuthRefreshJob::run_at_for_expires_at(
-                                    bundle.expires_at_unix_secs,
-                                )
+                        !bundle.never_refresh && now < bundle.refresh_due_at_unix_secs()
                     });
             if covered || fresh_replacement {
                 return self
@@ -490,12 +484,12 @@ impl SchedulerDispatch {
                         }
                     },
                     |metadata_job| dispatch.enqueue_metadata_refresh(metadata_job),
-                    |upstream_id, expires_at_unix_secs| {
+                    |upstream_id, refresh_times| {
                         let expected_generation = committed_for_schedule.load(Ordering::SeqCst);
                         dispatch.push_next_oauth_refresh_task(
                             upstream_id,
                             expected_generation,
-                            expires_at_unix_secs,
+                            refresh_times,
                         )
                     },
                 )
@@ -710,6 +704,7 @@ impl SchedulerDispatch {
             access_token: refreshed.access_token,
             refresh_token: refreshed.refresh_token,
             expires_at_unix_secs: refreshed.expires_at_unix_secs,
+            issued_at_unix_secs: Some(refreshed.issued_at_unix_secs),
             refresh_token_expires_at_unix_secs: refreshed.refresh_token_expires_at_unix_secs,
             account_id,
             project_id: bundle.project_id,
@@ -723,7 +718,7 @@ impl SchedulerDispatch {
                 .map_err(|error| SchedulerError::Job(error.to_string()))?;
         Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
             encrypted_tokens,
-            expires_at_unix_secs: updated.expires_at_unix_secs,
+            refresh_times: OAuthRefreshTimes::of(&updated),
         }))
     }
 
@@ -845,8 +840,9 @@ impl SchedulerDispatch {
         &self,
         upstream_id: uuid::Uuid,
         expected_generation: u64,
-        expires_at_unix_secs: u64,
+        refresh_times: OAuthRefreshTimes,
     ) -> SchedulerResult<()> {
+        let expires_at_unix_secs = refresh_times.expires_at_unix_secs;
         let job =
             OAuthRefreshJob::for_credential(upstream_id, expected_generation, expires_at_unix_secs);
         let idempotency_key =
@@ -854,7 +850,7 @@ impl SchedulerDispatch {
         let task = SchedulerPushTask {
             args: AdaptiveJob::OAuthRefresh(job),
             idempotency_key: Some(idempotency_key),
-            run_at_unix_secs: Some(OAuthRefreshJob::run_at_for_expires_at(expires_at_unix_secs)),
+            run_at_unix_secs: Some(refresh_times.due_at_unix_secs),
             max_attempts: None,
         };
         match self.backend.push_adaptive_task(task).await {
@@ -1300,7 +1296,7 @@ impl SchedulerDispatch {
                                 .push_next_oauth_refresh_task(
                                     upstream_id,
                                     new_generation,
-                                    refreshed.expires_at_unix_secs,
+                                    refreshed.refresh_times,
                                 )
                                 .await
                             {
@@ -2074,11 +2070,7 @@ impl SchedulerDispatch {
             self.record_reconnect_required(upstream, "refresh_token_expired")
                 .await?;
         } else {
-            if bundle
-                .expires_at_unix_secs
-                .saturating_sub(TOKEN_REFRESH_LOOKAHEAD_SECS)
-                > unix_secs(self.clock.now())
-            {
+            if !bundle.needs_refresh_before_use(unix_secs(self.clock.now())) {
                 return Ok(());
             }
             let Some(lazy_refresher) = self.lazy_refresher.as_ref() else {
@@ -2723,6 +2715,7 @@ mod xai_unit_tests {
                 access_token: access_token.to_owned(),
                 refresh_token: refresh_token.to_owned(),
                 expires_at_unix_secs: 1_900_000_000,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: Some("xai-subject".to_owned()),
                 project_id: None,

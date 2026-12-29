@@ -385,6 +385,7 @@ pub fn sealed_oauth_tokens(upstream_id: uuid::Uuid) -> cc_lb_storage_api::OAuthT
         access_token: "access".to_owned(),
         refresh_token: "refresh".to_owned(),
         expires_at_unix_secs: 4_000_000_000,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: None,
         project_id: Some("test-project".to_owned()),

@@ -133,6 +133,7 @@ pub async fn new_gemini_fixture(
         access_token: "test-access-token".to_owned(),
         refresh_token: "test-refresh-token".to_owned(),
         expires_at_unix_secs: TEST_NOW_UNIX_SECS + 3_600,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: None,
         project_id: Some("test-project".to_owned()),

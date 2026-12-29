@@ -13,11 +13,11 @@ use cc_lb_oauth_protocol::{
     refresh_token_json_body, refreshed_token_parts,
 };
 use cc_lb_scheduler::jobs::metadata_refresh::MetadataRefreshJob;
-use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
+use cc_lb_scheduler::jobs::oauth_refresh::{OAuthRefreshJob, OAuthRefreshTimes};
 use cc_lb_scheduler::worker::{
     AdaptiveJob, AdaptiveTaskKeyState, SchedulerBackend, SchedulerPushTask,
 };
-use cc_lb_signer_anthropic_oauth::{LazyRefreshError, LazyRefreshHandle, REFRESH_SOFT_BUFFER_SECS};
+use cc_lb_signer_anthropic_oauth::{LazyRefreshError, LazyRefreshHandle};
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
     AuditActorFields, AuditEntry, AuditStore, MetaStore, OAuthRefreshFence, StorageError,
@@ -1987,7 +1987,8 @@ impl LazyRefresher {
             Some(starting_generation),
         )
         .await?;
-        if let Some(expires_at_unix_secs) = refreshed.expires_at_unix_secs {
+        if let Some(refresh_times) = refreshed.refresh_times {
+            let expires_at_unix_secs = refresh_times.expires_at_unix_secs;
             let job = OAuthRefreshJob::for_credential(
                 upstream_id,
                 refreshed.generation,
@@ -1998,9 +1999,7 @@ impl LazyRefresher {
             let task = SchedulerPushTask {
                 args: AdaptiveJob::OAuthRefresh(job),
                 idempotency_key: Some(idempotency_key),
-                run_at_unix_secs: Some(OAuthRefreshJob::run_at_for_expires_at(
-                    expires_at_unix_secs,
-                )),
+                run_at_unix_secs: Some(refresh_times.due_at_unix_secs),
                 max_attempts: None,
             };
             match self.apalis_handle.push_adaptive_task(task).await {
@@ -2015,7 +2014,7 @@ impl LazyRefresher {
                 }
             }
         }
-        if refreshed.expires_at_unix_secs.is_some()
+        if refreshed.refresh_times.is_some()
             && is_anthropic_oauth
             && let Some(metadata_hook) = &self.metadata_hook
         {
@@ -2056,6 +2055,9 @@ impl LazyRefresher {
         check_refresh_allowed(&self.stores, &upstream, &bundle, &*self.clock)
             .await
             .map_err(lazy_refresh_error)?;
+        if bundle.refresh_must_wait(unix_secs(self.clock.now())) {
+            return Err(refresh_not_due_error());
+        }
         let holder = lazy_refresh_holder(self.replica_id);
         let expires_at_unix_secs = bundle.expires_at_unix_secs;
         let starting_generation = upstream.oauth_token_generation;
@@ -2501,7 +2503,7 @@ impl LazyRefreshHandle for LazyRefresher {
         }
         let expires_at_unix_secs = bundle.expires_at_unix_secs;
         let now_unix_secs = unix_secs(self.clock.now());
-        if expires_at_unix_secs.saturating_sub(REFRESH_SOFT_BUFFER_SECS) > now_unix_secs {
+        if now_unix_secs < bundle.refresh_due_at_unix_secs() {
             // The caller signed with a token that has since been replaced. Pulling
             // the new token's job forward would refresh it again.
             return Ok(());
@@ -2647,7 +2649,8 @@ async fn record_refresh_failure(
 
 struct RefreshedGeneration {
     generation: u64,
-    expires_at_unix_secs: Option<u64>,
+    /// `None` when another holder already refreshed the token.
+    refresh_times: Option<OAuthRefreshTimes>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2674,7 +2677,7 @@ async fn refresh_flow(
     if current.oauth_token_generation > prior_generation {
         return Ok(RefreshedGeneration {
             generation: current.oauth_token_generation,
-            expires_at_unix_secs: None,
+            refresh_times: None,
         });
     }
     if current.oauth_token_generation != prior_generation {
@@ -2728,6 +2731,7 @@ async fn refresh_flow(
                 access_token: refreshed.access_token,
                 refresh_token: refreshed.refresh_token,
                 expires_at_unix_secs: refreshed.expires_at_unix_secs,
+                issued_at_unix_secs: Some(refreshed.issued_at_unix_secs),
                 refresh_token_expires_at_unix_secs: refreshed.refresh_token_expires_at_unix_secs,
                 scopes: refreshed.scopes,
                 never_refresh: previous.never_refresh,
@@ -2737,7 +2741,7 @@ async fn refresh_flow(
                 muse: None,
             };
             let fingerprint = access_token_fingerprint(&bundle.access_token);
-            let expires_at = bundle.expires_at_unix_secs;
+            let refresh_times = OAuthRefreshTimes::of(&bundle);
             let encrypted = EncryptedOAuthTokens::encrypt(aead, &bundle, upstream.id.as_bytes())
                 .map_err(|_| RefreshError::Encrypt)?;
             let updated = if let Some(lease) = active_lease.as_deref_mut() {
@@ -2777,7 +2781,7 @@ async fn refresh_flow(
                 AuditPayload::UpstreamOauthRefreshSuccess {
                     upstream_id: upstream.id.to_string(),
                     upstream_name: upstream.name.clone(),
-                    expires_at_unix_secs: expires_at,
+                    expires_at_unix_secs: refresh_times.expires_at_unix_secs,
                     access_token_fingerprint: fingerprint,
                     replica_id,
                 },
@@ -2788,7 +2792,7 @@ async fn refresh_flow(
             .await;
             Ok(RefreshedGeneration {
                 generation: updated.oauth_token_generation,
-                expires_at_unix_secs: Some(expires_at),
+                refresh_times: Some(refresh_times),
             })
         }
         Err(error) => {
@@ -3044,7 +3048,8 @@ fn lazy_error(error: StorageError) -> LazyRefreshError {
 
 fn refresh_not_due_error() -> LazyRefreshError {
     LazyRefreshError::Failed {
-        reason: "last oauth refresh failed; the next attempt is not due yet".to_owned(),
+        reason: "last oauth refresh gave no usable token; the next attempt is not due yet"
+            .to_owned(),
     }
 }
 
@@ -3719,6 +3724,7 @@ mod tests {
                 access_token: "sk-ant-oat01-fenced-1".to_owned(),
                 refresh_token: "sk-ant-ort01-fenced-1".to_owned(),
                 expires_at_unix_secs: initial_now + 3600,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -3783,6 +3789,7 @@ mod tests {
                 access_token: "sk-ant-oat01-lost".to_owned(),
                 refresh_token: "sk-ant-ort01-lost".to_owned(),
                 expires_at_unix_secs: now2 + 7200,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -3827,6 +3834,7 @@ mod tests {
                 access_token: "sk-ant-oat01-empty".to_owned(),
                 refresh_token: "sk-ant-ort01-empty".to_owned(),
                 expires_at_unix_secs: now2 + 7200,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -3910,6 +3918,7 @@ mod tests {
                 access_token: "sk-ant-oat01-fenced-renewed".to_owned(),
                 refresh_token: "sk-ant-ort01-fenced-renewed".to_owned(),
                 expires_at_unix_secs: now3 + 7200,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -4137,6 +4146,7 @@ mod tests {
                 access_token: "sk-ant-oat01-reconnected".to_owned(),
                 refresh_token: "sk-ant-ort01-reconnected".to_owned(),
                 expires_at_unix_secs: future_expiry,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -4231,6 +4241,7 @@ mod tests {
                 access_token: "sk-ant-oat01-fresh".to_owned(),
                 refresh_token: "sk-ant-ort01-fresh".to_owned(),
                 expires_at_unix_secs: expires_at,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -4248,7 +4259,7 @@ mod tests {
         use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
         let job = OAuthRefreshJob::for_credential(upstream_id, generation, expires_at);
         let key = job.generation_idempotency_key(generation, expires_at);
-        let due = OAuthRefreshJob::run_at_for_expires_at(expires_at);
+        let due = expires_at - 300;
         fixture
             .scheduler_backend
             .push_adaptive_task(cc_lb_scheduler::worker::SchedulerPushTask {
@@ -4298,6 +4309,7 @@ mod tests {
                 access_token: "sk-ant-oat01-fresh".to_owned(),
                 refresh_token: "sk-ant-ort01-expired".to_owned(),
                 expires_at_unix_secs: now + 28_800,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: Some(now),
                 account_id: None,
                 project_id: None,
@@ -4605,6 +4617,7 @@ mod tests {
                 access_token: "sk-ant-oat01-rec-2".to_owned(),
                 refresh_token: "sk-ant-ort01-rec-2".to_owned(),
                 expires_at_unix_secs: now + 3_600,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -4688,6 +4701,7 @@ mod tests {
                 access_token: "sk-ant-oat01-rec-3".to_owned(),
                 refresh_token: "sk-ant-ort01-rec-3".to_owned(),
                 expires_at_unix_secs: now + 7_200,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -5109,6 +5123,7 @@ mod tests {
                         access_token: "sk-ant-oat01-peer".to_owned(),
                         refresh_token: "sk-ant-ort01-peer".to_owned(),
                         expires_at_unix_secs: now + 3_600,
+                        issued_at_unix_secs: None,
                         refresh_token_expires_at_unix_secs: None,
                         account_id: None,
                         project_id: None,
@@ -8924,6 +8939,7 @@ mod tests {
                 access_token: "access-only-test-token".to_owned(),
                 refresh_token: String::new(),
                 expires_at_unix_secs: 1,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: (kind == UpstreamKind::GeminiOauth).then(|| "test-project".to_owned()),
@@ -9353,6 +9369,7 @@ mod tests {
                     access_token: "sk-ant-oat01-old".to_owned(),
                     refresh_token: "sk-ant-ort01-old".to_owned(),
                     expires_at_unix_secs: 1,
+                    issued_at_unix_secs: None,
                     refresh_token_expires_at_unix_secs: None,
                     account_id: None,
                     project_id: None,
@@ -9763,6 +9780,7 @@ mod tests {
                         access_token: "sk-ant-oat01-rotated".to_owned(),
                         refresh_token: "sk-ant-ort01-rotated".to_owned(),
                         expires_at_unix_secs: 9_999_999_999,
+                        issued_at_unix_secs: None,
                         refresh_token_expires_at_unix_secs: None,
                         account_id: None,
                         project_id: None,

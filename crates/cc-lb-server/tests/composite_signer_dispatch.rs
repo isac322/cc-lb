@@ -604,6 +604,7 @@ impl Fixture {
                         project_id: None,
                         oauth_profile: Default::default(),
                         expires_at_unix_secs: expires_at,
+                        issued_at_unix_secs: None,
                         refresh_token_expires_at_unix_secs: None,
                         scopes: vec!["messages".to_owned()],
                         never_refresh: false,

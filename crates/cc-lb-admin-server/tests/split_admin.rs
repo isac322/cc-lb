@@ -800,6 +800,7 @@ mod sqlite_tests {
             access_token: "split-access".to_owned(),
             refresh_token: "split-refresh".to_owned(),
             expires_at_unix_secs: 1_900_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct-split".to_owned()),
             project_id: None,
@@ -984,6 +985,7 @@ mod sqlite_tests {
             access_token: "old-access".to_owned(),
             refresh_token: "refresh-token".to_owned(),
             expires_at_unix_secs: cc_lb_clock::unix_secs(clock.now()).saturating_add(10),
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct".to_owned()),
             project_id: None,
@@ -1215,6 +1217,7 @@ mod sqlite_tests {
                 access_token: "access".to_owned(),
                 refresh_token: "refresh".to_owned(),
                 expires_at_unix_secs: 4_000_000_000,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -1348,6 +1351,7 @@ mod sqlite_tests {
             access_token: "old-access".to_owned(),
             refresh_token: "refresh-token".to_owned(),
             expires_at_unix_secs: expires_at,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct".to_owned()),
             project_id: None,
@@ -1480,6 +1484,53 @@ mod sqlite_tests {
         .expect_err("no refresh is running or due");
 
         assert_eq!(retry_due().await, due_before);
+    }
+
+    /// The last exchange gave a token that expires before anything can use it.
+    #[tokio::test]
+    async fn split_lazy_refresher_waits_before_replacing_an_unusable_new_token() {
+        let SplitRefresh {
+            _dir,
+            storage,
+            aead,
+            backend,
+            refresher,
+            upstream_id,
+            mut bundle,
+            ..
+        } = split_refresh().await;
+        bundle.issued_at_unix_secs = Some(bundle.expires_at_unix_secs - 10);
+        let record = UpstreamStore::get_by_id(storage.as_ref(), upstream_id)
+            .await
+            .expect("load upstream")
+            .expect("upstream exists");
+        let tokens =
+            cc_lb_aead::EncryptedOAuthTokens::encrypt(&aead, &bundle, upstream_id.as_bytes())
+                .expect("encrypt bundle");
+        let generation = storage
+            .store_oauth_tokens(upstream_id, record.revision, tokens, false)
+            .await
+            .expect("store the new token")
+            .oauth_token_generation;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cc_lb_signer_anthropic_oauth::LazyRefreshHandle::refresh_one(&refresher, upstream_id),
+        )
+        .await
+        .expect("the bridge does not wait")
+        .expect_err("the next refresh is not due");
+
+        let job = cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob::new(upstream_id);
+        assert_eq!(
+            backend
+                .find_active_adaptive_key_in_family(
+                    &job.generation_idempotency_key(generation, bundle.expires_at_unix_secs),
+                )
+                .await
+                .expect("find a job"),
+            None
+        );
     }
 
     /// Proxy requests look up the refresh job by the key of the stored token, so
@@ -1724,6 +1775,7 @@ mod sqlite_tests {
             access_token: "fresh-access".to_owned(),
             refresh_token: "refresh-token".to_owned(),
             expires_at_unix_secs: 1_800_003_600,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct".to_owned()),
             project_id: None,
@@ -1769,6 +1821,7 @@ mod sqlite_tests {
             access_token: "long-lived-access".to_owned(),
             refresh_token: String::new(),
             expires_at_unix_secs: 1_800_000_030,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct".to_owned()),
             project_id: None,
@@ -1814,6 +1867,7 @@ mod sqlite_tests {
             access_token: "expired-long-lived".to_owned(),
             refresh_token: String::new(),
             expires_at_unix_secs: 1_800_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct".to_owned()),
             project_id: None,
@@ -2072,6 +2126,7 @@ mod sqlite_tests {
             access_token: "access".to_owned(),
             refresh_token: "refresh".to_owned(),
             expires_at_unix_secs: 1_900_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct".to_owned()),
             project_id: None,
@@ -2409,6 +2464,7 @@ mod sqlite_tests {
             access_token: "access".to_owned(),
             refresh_token: "refresh".to_owned(),
             expires_at_unix_secs: 1_900_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("acct".to_owned()),
             project_id: None,

@@ -346,6 +346,7 @@ async fn oauth_refresh_watchdog_ignores_obsolete_generation_job_and_seeds_curren
         upstream_id,
         expected_generation: 2,
         expected_expires_at_unix_secs: target_expires,
+        refresh_due_at_unix_secs: target_expires - 300,
         is_anthropic_oauth: true,
     }];
 
@@ -361,10 +362,7 @@ async fn oauth_refresh_watchdog_ignores_obsolete_generation_job_and_seeds_curren
         .bind(&expected_key)
         .fetch_one(&fixture.pool)
         .await?;
-    assert_eq!(
-        u64::try_from(run_at)?,
-        OAuthRefreshJob::run_at_for_expires_at(target_expires)
-    );
+    assert_eq!(u64::try_from(run_at)?, target_expires - 300);
 
     // Subsequent watchdog run sees the active generation-2 successor and does not re-seed.
     let second =
@@ -394,7 +392,7 @@ async fn oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_same_genera
             .push_adaptive_task(SchedulerPushTask {
                 args: AdaptiveJob::OAuthRefresh(canonical_job.clone()),
                 idempotency_key: Some(canonical_key.clone()),
-                run_at_unix_secs: Some(OAuthRefreshJob::run_at_for_expires_at(target_expires)),
+                run_at_unix_secs: Some(target_expires - 300),
                 max_attempts: Some(5),
             })
             .await?;
@@ -410,6 +408,7 @@ async fn oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_same_genera
             upstream_id,
             expected_generation: generation,
             expected_expires_at_unix_secs: target_expires,
+            refresh_due_at_unix_secs: target_expires - 300,
             is_anthropic_oauth: false,
         };
         let retryable =
@@ -450,10 +449,7 @@ async fn oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_same_genera
             .bind(&recovery_key_1)
             .fetch_one(&fixture.pool)
             .await?;
-        assert_eq!(
-            u64::try_from(run_at)?,
-            OAuthRefreshJob::run_at_for_expires_at(target_expires)
-        );
+        assert_eq!(u64::try_from(run_at)?, target_expires - 300);
 
         // Single-snapshot family helpers observe the active recovery row even while
         // the canonical row is terminal, and switch to Running/Pending reschedules seamlessly.
@@ -549,6 +545,7 @@ async fn oauth_refresh_watchdog_seeds_beside_a_bridge_row_only_once_it_is_exhaus
         upstream_id: Uuid::new_v4(),
         expected_generation: 3,
         expected_expires_at_unix_secs: TICK_UNIX_SECS + 3_600,
+        refresh_due_at_unix_secs: TICK_UNIX_SECS + 3_600 - 300,
         is_anthropic_oauth: false,
     };
     let job = OAuthRefreshJob::for_credential(

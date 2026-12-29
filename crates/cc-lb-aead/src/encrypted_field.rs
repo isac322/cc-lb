@@ -131,6 +131,11 @@ pub struct OAuthTokenBundle {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at_unix_secs: u64,
+    /// When the token endpoint answered with this access token, on the clock
+    /// that computed `expires_at_unix_secs`. `None` for imported logins and
+    /// those stored by older versions: their token lifetime is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at_unix_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token_expires_at_unix_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +175,15 @@ impl fmt::Debug for MuseMintedKey {
     }
 }
 
+/// An access token is refreshed this long before it expires.
+const REFRESH_BEFORE_EXPIRY_SECS: u64 = 300;
+
+/// Work outside a client request wants this much time left on an access token.
+const REFRESH_BEFORE_USE_SECS: u64 = 60;
+
+/// Requests no longer use an access token this close to its expiry.
+pub const ACCESS_TOKEN_EXPIRY_SKEW_SECS: u64 = 30;
+
 impl OAuthTokenBundle {
     /// Stored when the provider reports no token lifetime. It fits every signed
     /// 64-bit column and compares as unexpired.
@@ -187,6 +201,7 @@ impl OAuthTokenBundle {
             access_token,
             refresh_token: refresh_token.unwrap_or_default(),
             expires_at_unix_secs: Self::EXPIRY_UNKNOWN,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id,
             project_id: None,
@@ -199,6 +214,44 @@ impl OAuthTokenBundle {
 
     pub fn known_expires_at_unix_secs(&self) -> Option<u64> {
         (self.expires_at_unix_secs != Self::EXPIRY_UNKNOWN).then_some(self.expires_at_unix_secs)
+    }
+
+    /// When to refresh the access token: five minutes before it expires. A
+    /// token that was issued with no more than that is refreshed after half its
+    /// lifetime, but never sooner than [`ACCESS_TOKEN_EXPIRY_SKEW_SECS`] after
+    /// the last exchange. Otherwise each refresh would make the next one due.
+    pub fn refresh_due_at_unix_secs(&self) -> u64 {
+        let before_expiry = self
+            .expires_at_unix_secs
+            .saturating_sub(REFRESH_BEFORE_EXPIRY_SECS);
+        match self.issued_at_unix_secs {
+            Some(issued_at) if before_expiry <= issued_at => {
+                let lifetime = self.expires_at_unix_secs.saturating_sub(issued_at);
+                issued_at.saturating_add((lifetime / 2).max(ACCESS_TOKEN_EXPIRY_SKEW_SECS))
+            }
+            _ => before_expiry,
+        }
+    }
+
+    /// Whether work outside a client request, such as a usage poll, should
+    /// refresh the access token first. A usable token whose refresh is not due
+    /// is as fresh as the provider makes them.
+    pub fn needs_refresh_before_use(&self, now_unix_secs: u64) -> bool {
+        self.expires_at_unix_secs <= now_unix_secs.saturating_add(REFRESH_BEFORE_USE_SECS)
+            && (now_unix_secs >= self.refresh_due_at_unix_secs() || !self.is_usable(now_unix_secs))
+    }
+
+    /// Whether the last exchange gave a token too short-lived to ever sign a
+    /// request, and the next one is not due. The caller must fail: one exchange
+    /// per caller would flood the provider and help nobody.
+    pub fn refresh_must_wait(&self, now_unix_secs: u64) -> bool {
+        self.issued_at_unix_secs.is_some_and(|issued_at| {
+            !self.is_usable(issued_at) && now_unix_secs < self.refresh_due_at_unix_secs()
+        })
+    }
+
+    fn is_usable(&self, now_unix_secs: u64) -> bool {
+        self.expires_at_unix_secs > now_unix_secs.saturating_add(ACCESS_TOKEN_EXPIRY_SKEW_SECS)
     }
 
     /// The secret that signs inference requests.
@@ -220,6 +273,69 @@ mod tests {
         AeadService::from_master_key([42; 32])
     }
 
+    fn bundle_with_lifetime(issued_at: Option<u64>, expires_at: u64) -> OAuthTokenBundle {
+        OAuthTokenBundle {
+            oauth_profile: Default::default(),
+            access_token: "access".to_owned(),
+            refresh_token: "refresh".to_owned(),
+            expires_at_unix_secs: expires_at,
+            issued_at_unix_secs: issued_at,
+            refresh_token_expires_at_unix_secs: None,
+            scopes: Vec::new(),
+            account_id: None,
+            project_id: None,
+            never_refresh: false,
+            muse: None,
+        }
+    }
+
+    #[test]
+    fn refresh_leaves_time_before_the_next_one_for_every_lifetime() {
+        const ISSUED: u64 = 1_700_000_000;
+        for lifetime in 0..=28_800 {
+            let bundle = bundle_with_lifetime(Some(ISSUED), ISSUED + lifetime);
+            let due_after = bundle.refresh_due_at_unix_secs() - ISSUED;
+            if lifetime > 300 {
+                assert_eq!(due_after, lifetime - 300, "lifetime {lifetime}");
+            } else {
+                assert_eq!(due_after, (lifetime / 2).max(30), "lifetime {lifetime}");
+            }
+            for now in [0, 1, 14, 15, 29, 30, 59, 60, due_after, lifetime] {
+                let usable = now + 30 < lifetime;
+                let due = now >= due_after;
+                assert_eq!(
+                    bundle.refresh_must_wait(ISSUED + now),
+                    !due && lifetime <= 30,
+                    "lifetime {lifetime}, {now} s after the exchange"
+                );
+                assert_eq!(
+                    bundle.needs_refresh_before_use(ISSUED + now),
+                    lifetime <= now + 60 && (due || !usable),
+                    "lifetime {lifetime}, {now} s after the exchange"
+                );
+            }
+        }
+        let endless = bundle_with_lifetime(Some(ISSUED), u64::MAX);
+        assert_eq!(endless.refresh_due_at_unix_secs(), u64::MAX - 300);
+    }
+
+    #[test]
+    fn imported_token_is_refreshed_five_minutes_before_expiry() {
+        // The lifetime is unknown, and an expired import must not wait.
+        for expires_at in [0, 1, 300, 1_700_000_000] {
+            let bundle = bundle_with_lifetime(None, expires_at);
+            assert_eq!(
+                bundle.refresh_due_at_unix_secs(),
+                expires_at.saturating_sub(300)
+            );
+            assert!(!bundle.refresh_must_wait(expires_at));
+            assert!(bundle.needs_refresh_before_use(expires_at.saturating_sub(60)));
+            if expires_at > 60 {
+                assert!(!bundle.needs_refresh_before_use(expires_at - 61));
+            }
+        }
+    }
+
     #[test]
     fn encrypt_decrypt_roundtrip() {
         let aead = test_service();
@@ -228,6 +344,7 @@ mod tests {
             access_token: "sk-test-access".to_string(),
             refresh_token: "sk-test-refresh".to_string(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["scope1".to_string(), "scope2".to_string()],
             account_id: None,
@@ -258,6 +375,7 @@ mod tests {
             access_token: "sk-test".to_string(),
             refresh_token: "sk-test-refresh".to_string(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec![],
             account_id: None,
@@ -281,6 +399,7 @@ mod tests {
             access_token: "sk-test".to_string(),
             refresh_token: "sk-test-refresh".to_string(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec![],
             account_id: None,
@@ -309,6 +428,7 @@ mod tests {
             access_token: "sk-test".to_string(),
             refresh_token: "sk-test-refresh".to_string(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["scope1".to_string()],
             account_id: None,
@@ -346,6 +466,7 @@ mod tests {
             access_token: "sk-test".to_string(),
             refresh_token: "sk-test-refresh".to_string(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["scope1".to_string()],
             account_id: None,
@@ -377,6 +498,7 @@ mod tests {
             access_token: "sk-secret-token-that-must-not-appear".to_string(),
             refresh_token: "sk-refresh-secret".to_string(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec![],
             account_id: None,
@@ -492,6 +614,7 @@ mod tests {
             access_token: "access-token".to_owned(),
             refresh_token: "refresh-token".to_owned(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["openid".to_owned()],
             never_refresh: false,
@@ -522,6 +645,7 @@ mod tests {
             access_token: "access-token".to_owned(),
             refresh_token: "refresh-token".to_owned(),
             expires_at_unix_secs: 1234567890,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             scopes: vec!["openid".to_owned()],
             never_refresh: false,

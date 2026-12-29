@@ -365,6 +365,7 @@ impl LazyFixture {
                 access_token: "access-reconnected".to_owned(),
                 refresh_token: "refresh-reconnected".to_owned(),
                 expires_at_unix_secs: now_secs(self.inner.clock.as_ref()).saturating_sub(1),
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: refresh_deadline,
                 account_id: None,
                 project_id: None,

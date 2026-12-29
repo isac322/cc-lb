@@ -2151,6 +2151,7 @@ impl DbCompositeSignerFactory {
                     if let Some(encrypted) = record.oauth_credentials.as_ref()
                         && let Ok(tokens) = encrypted.decrypt(&aead, record.id.as_bytes())
                     {
+                        let refresh_due_at_unix_secs = tokens.refresh_due_at_unix_secs();
                         let requires_reconnect =
                             refresh_requires_reconnect(record.last_apply_error.as_deref());
                         let deleted = record.deleted_at_unix_secs.is_some();
@@ -2172,6 +2173,7 @@ impl DbCompositeSignerFactory {
                                     tokens.access_token.into_boxed_str(),
                                 );
                                 guard.expires_at_unix_secs = tokens.expires_at_unix_secs;
+                                guard.refresh_due_at_unix_secs = refresh_due_at_unix_secs;
                                 guard.never_refresh = tokens.never_refresh;
                                 guard.oauth_token_generation = record.oauth_token_generation;
                                 guard.requires_reconnect = requires_reconnect;
@@ -2190,6 +2192,7 @@ impl DbCompositeSignerFactory {
                                             tokens.access_token.into_boxed_str(),
                                         ),
                                         expires_at_unix_secs: tokens.expires_at_unix_secs,
+                                        refresh_due_at_unix_secs,
                                         never_refresh: tokens.never_refresh,
                                         oauth_token_generation: record.oauth_token_generation,
                                         spec_revision: record.revision,
@@ -2669,6 +2672,7 @@ fn reconcile_existing_subscription_signer_state(
                 access_token: guard.access_token.expose_secret().to_owned(),
                 refresh_token: String::new(),
                 expires_at_unix_secs: guard.expires_at_unix_secs,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: guard.account_id.clone(),
                 project_id: guard.project_id.clone(),
@@ -3494,6 +3498,7 @@ impl RefreshingSubscriptionSigner {
                 access_token: state.access_token.expose_secret().to_owned(),
                 refresh_token: String::new(),
                 expires_at_unix_secs: state.expires_at_unix_secs,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: state.account_id.clone(),
                 project_id: state.project_id.clone(),
@@ -5070,6 +5075,7 @@ mod tests {
                 access_token: "long-lived-access".to_owned(),
                 refresh_token: "long-lived-refresh".to_owned(),
                 expires_at_unix_secs: 1_900_000_000,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -5555,6 +5561,7 @@ mod tests {
                     access_token: "valid-access".to_owned(),
                     refresh_token: "valid-refresh".to_owned(),
                     expires_at_unix_secs: 1_900_000_000,
+                    issued_at_unix_secs: None,
                     refresh_token_expires_at_unix_secs: None,
                     account_id: None,
                     project_id: None,
@@ -6914,6 +6921,7 @@ mod tests {
                 access_token: "valid-access".to_owned(),
                 refresh_token: "valid-refresh".to_owned(),
                 expires_at_unix_secs: 1_900_000_000,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -7153,6 +7161,7 @@ mod tests {
             access_token: access_token.to_owned(),
             refresh_token: refresh_token.to_owned(),
             expires_at_unix_secs: 1_900_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,
@@ -7501,6 +7510,7 @@ mod tests {
             access_token: "old-access".to_owned(),
             refresh_token: "refresh".to_owned(),
             expires_at_unix_secs: 1_700_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: Some("account".to_owned()),
             project_id: Some("project".to_owned()),

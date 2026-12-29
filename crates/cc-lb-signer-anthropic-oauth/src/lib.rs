@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use cc_lb_aead::{AeadService, OAuthTokenBundle};
+use cc_lb_aead::{ACCESS_TOKEN_EXPIRY_SKEW_SECS, AeadService, OAuthTokenBundle};
 use cc_lb_clock::{Clock, ClockHandle, unix_secs};
 use cc_lb_domain::Upstream;
 use cc_lb_signers::strip_provider_credential_headers;
@@ -20,8 +20,6 @@ use http::header::{AUTHORIZATION, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
-const OAUTH_EXPIRY_SKEW_SECS: u64 = 30;
-pub const REFRESH_SOFT_BUFFER_SECS: u64 = 300;
 const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 const ANTHROPIC_CLAUDE_CODE_BETA: &str = "claude-code-20250219";
 /// `last_apply_error` for a credential rejected with HTTP 401;
@@ -33,6 +31,7 @@ pub struct AnthropicOAuthCachedState {
     pub upstream_id: Uuid,
     pub access_token: SecretString,
     pub expires_at_unix_secs: u64,
+    pub refresh_due_at_unix_secs: u64,
     pub never_refresh: bool,
     pub oauth_token_generation: u64,
     pub spec_revision: u64,
@@ -469,6 +468,7 @@ impl SignerFactory for AnthropicOAuthSignerFactory {
                 return Ok(Arc::new(PersistedAnthropicOAuthSigner {
                     access_token: guard.access_token.clone(),
                     expires_at_unix_secs: guard.expires_at_unix_secs,
+                    refresh_due_at_unix_secs: guard.refresh_due_at_unix_secs,
                     never_refresh: guard.never_refresh,
                     store: self.store.clone(),
                     aead: self.aead.clone(),
@@ -492,6 +492,7 @@ impl SignerFactory for AnthropicOAuthSignerFactory {
                 guard.access_token =
                     SecretString::new(tokens.access_token.clone().into_boxed_str());
                 guard.expires_at_unix_secs = tokens.expires_at_unix_secs;
+                guard.refresh_due_at_unix_secs = tokens.refresh_due_at_unix_secs();
                 guard.never_refresh = tokens.never_refresh;
                 guard.oauth_token_generation = record.oauth_token_generation;
                 guard.spec_revision = record.revision;
@@ -501,6 +502,7 @@ impl SignerFactory for AnthropicOAuthSignerFactory {
             }
         }
         Ok(Arc::new(PersistedAnthropicOAuthSigner {
+            refresh_due_at_unix_secs: tokens.refresh_due_at_unix_secs(),
             access_token: SecretString::new(tokens.access_token.into_boxed_str()),
             expires_at_unix_secs: tokens.expires_at_unix_secs,
             never_refresh: tokens.never_refresh,
@@ -522,6 +524,7 @@ impl SignerFactory for AnthropicOAuthSignerFactory {
 struct PersistedAnthropicOAuthSigner {
     access_token: SecretString,
     expires_at_unix_secs: u64,
+    refresh_due_at_unix_secs: u64,
     never_refresh: bool,
     store: Arc<dyn UpstreamStore>,
     aead: Arc<AeadService>,
@@ -648,6 +651,7 @@ impl PersistedAnthropicOAuthSigner {
                 guard.access_token =
                     SecretString::new(tokens.access_token.clone().into_boxed_str());
                 guard.expires_at_unix_secs = tokens.expires_at_unix_secs;
+                guard.refresh_due_at_unix_secs = tokens.refresh_due_at_unix_secs();
                 guard.never_refresh = tokens.never_refresh;
                 guard.oauth_token_generation = record.oauth_token_generation;
                 guard.requires_reconnect = cc_lb_oauth_protocol::refresh_requires_reconnect(
@@ -724,6 +728,7 @@ impl PersistedAnthropicOAuthSigner {
         forced_refresh_generation: Option<u64>,
     ) -> Self {
         Self {
+            refresh_due_at_unix_secs: tokens.refresh_due_at_unix_secs(),
             access_token: SecretString::new(tokens.access_token.into_boxed_str()),
             expires_at_unix_secs: tokens.expires_at_unix_secs,
             never_refresh: tokens.never_refresh,
@@ -746,11 +751,7 @@ impl PersistedAnthropicOAuthSigner {
         if self.never_refresh {
             return;
         }
-        if self
-            .expires_at_unix_secs
-            .saturating_sub(REFRESH_SOFT_BUFFER_SECS)
-            > now_unix_secs
-        {
+        if now_unix_secs < self.refresh_due_at_unix_secs {
             return;
         }
         let Some(handle) = self.refresh_handle.clone() else {
@@ -794,7 +795,7 @@ impl Signer for PersistedAnthropicOAuthSigner {
         capability: &mut SigningCapability,
     ) -> Result<SignedRequest, SignerError> {
         let now = unix_secs(self.clock.now());
-        if self.expires_at_unix_secs <= now.saturating_add(OAUTH_EXPIRY_SKEW_SECS) {
+        if self.expires_at_unix_secs <= now.saturating_add(ACCESS_TOKEN_EXPIRY_SKEW_SECS) {
             return Err(SignerError::ExpiredToken {
                 reason: "oauth access token expired".to_owned(),
             });
@@ -866,7 +867,7 @@ fn decrypt_upstream_tokens(
 }
 
 fn persisted_token_is_usable(expires_at_unix_secs: u64, clock: &dyn Clock) -> bool {
-    expires_at_unix_secs > unix_secs(clock.now()).saturating_add(OAUTH_EXPIRY_SKEW_SECS)
+    expires_at_unix_secs > unix_secs(clock.now()).saturating_add(ACCESS_TOKEN_EXPIRY_SKEW_SECS)
 }
 
 fn storage_error_to_signer(source: StorageError) -> SignerError {
@@ -1702,6 +1703,7 @@ mod tests {
                     account_id: None,
                     project_id: None,
                     expires_at_unix_secs: now + 28_800,
+                    issued_at_unix_secs: None,
                     refresh_token_expires_at_unix_secs: None,
                     scopes: vec!["messages".to_owned()],
                     never_refresh,
@@ -1776,6 +1778,7 @@ mod tests {
             upstream_id,
             access_token: SecretString::from("cached"),
             expires_at_unix_secs,
+            refresh_due_at_unix_secs: expires_at_unix_secs - 300,
             never_refresh: false,
             oauth_token_generation,
             spec_revision: 1,
@@ -1796,6 +1799,7 @@ mod tests {
         PersistedAnthropicOAuthSigner {
             access_token: guard.access_token.clone(),
             expires_at_unix_secs: guard.expires_at_unix_secs,
+            refresh_due_at_unix_secs: guard.refresh_due_at_unix_secs,
             never_refresh: guard.never_refresh,
             store: store.clone(),
             aead: aead.clone(),
@@ -2064,6 +2068,7 @@ mod tests {
                 account_id: None,
                 project_id: None,
                 expires_at_unix_secs,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 scopes: vec!["messages".to_owned()],
                 never_refresh: false,

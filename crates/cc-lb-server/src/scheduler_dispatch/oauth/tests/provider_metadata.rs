@@ -13,6 +13,7 @@ fn bundle(kind: UpstreamKind) -> OAuthTokenBundle {
         access_token: "synthetic-display-token".to_owned(),
         refresh_token: String::new(),
         expires_at_unix_secs: 1_900_000_000,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         account_id: Some(
             match kind {

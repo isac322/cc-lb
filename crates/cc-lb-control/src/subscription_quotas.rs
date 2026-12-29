@@ -2768,6 +2768,7 @@ mod tests {
             access_token: "access".to_owned(),
             refresh_token: "refresh".to_owned(),
             expires_at_unix_secs: 4_000_000_000,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,

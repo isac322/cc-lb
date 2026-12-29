@@ -124,6 +124,7 @@ async fn successful_keepalive_publishes_observation_before_reschedule_cap() {
             access_token: "sk-ant-oat-cold".to_owned(),
             refresh_token: "sk-ant-ort-cold".to_owned(),
             expires_at_unix_secs: NOW + 86_400,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: None,
             project_id: None,

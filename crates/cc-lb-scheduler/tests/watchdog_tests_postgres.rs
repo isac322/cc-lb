@@ -33,7 +33,7 @@ async fn postgres_oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_sa
                     OAuthRefreshJob::for_credential(upstream_id, generation, target_expires);
                 let canonical_key =
                     canonical_job.generation_idempotency_key(generation, target_expires);
-                let run_at = OAuthRefreshJob::run_at_for_expires_at(target_expires);
+                let run_at = target_expires - 300;
 
                 backend
                     .push_adaptive_task(SchedulerPushTask {
@@ -56,6 +56,7 @@ async fn postgres_oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_sa
                     upstream_id,
                     expected_generation: generation,
                     expected_expires_at_unix_secs: target_expires,
+                    refresh_due_at_unix_secs: target_expires - 300,
                     is_anthropic_oauth: false,
                 };
                 let retryable =

@@ -84,6 +84,7 @@ pub struct OAuthRefreshWatchdogTarget {
     pub upstream_id: Uuid,
     pub expected_generation: u64,
     pub expected_expires_at_unix_secs: u64,
+    pub refresh_due_at_unix_secs: u64,
     pub is_anthropic_oauth: bool,
 }
 
@@ -117,7 +118,6 @@ pub async fn run_oauth_refresh_watchdog(
             target.expected_generation,
             target.expected_expires_at_unix_secs,
         );
-        let run_at = OAuthRefreshJob::run_at_for_expires_at(target.expected_expires_at_unix_secs);
         let primary_key = job.generation_idempotency_key(
             target.expected_generation,
             target.expected_expires_at_unix_secs,
@@ -125,7 +125,7 @@ pub async fn run_oauth_refresh_watchdog(
         let primary_task = SchedulerPushTask {
             args: AdaptiveJob::OAuthRefresh(job.clone()),
             idempotency_key: Some(primary_key.clone()),
-            run_at_unix_secs: Some(run_at),
+            run_at_unix_secs: Some(target.refresh_due_at_unix_secs),
             max_attempts: None,
         };
         let pushed = match backend.push_adaptive_task(primary_task).await {
@@ -144,7 +144,7 @@ pub async fn run_oauth_refresh_watchdog(
                         let recovery_task = SchedulerPushTask {
                             args: AdaptiveJob::OAuthRefresh(job),
                             idempotency_key: Some(recovery_key),
-                            run_at_unix_secs: Some(run_at),
+                            run_at_unix_secs: Some(target.refresh_due_at_unix_secs),
                             max_attempts: None,
                         };
                         match backend.push_adaptive_task(recovery_task).await {

@@ -619,6 +619,7 @@ async fn seed_warmup_oauth_upstream(storage: &SqliteStorage) -> Uuid {
         access_token: "sk-ant-oat01-post-commit".to_owned(),
         refresh_token: "sk-ant-ort01-post-commit".to_owned(),
         expires_at_unix_secs: 4_000_000_000,
+        issued_at_unix_secs: None,
         refresh_token_expires_at_unix_secs: None,
         scopes: vec!["user:inference".to_owned()],
         account_id: None,

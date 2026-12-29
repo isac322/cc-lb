@@ -12,7 +12,8 @@ pub mod service;
 
 pub use cc_lb_oauth_protocol::GeminiOAuthProfile;
 pub use encrypted_field::{
-    AeadEncryptedField, EncryptedOAuthTokens, MuseMintedKey, OAuthTokenBundle,
+    ACCESS_TOKEN_EXPIRY_SKEW_SECS, AeadEncryptedField, EncryptedOAuthTokens, MuseMintedKey,
+    OAuthTokenBundle,
 };
 pub use error::{AeadError, AeadResult};
 pub use service::AeadService;

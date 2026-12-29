@@ -11,8 +11,8 @@ use cc_lb_oauth_protocol::{
 use cc_lb_scheduler::error::{Result, SchedulerError};
 use cc_lb_scheduler::jobs::metadata_refresh::MetadataRefreshJob;
 use cc_lb_scheduler::jobs::oauth_refresh::{
-    OAuthRefreshConfig, OAuthRefreshJobHandler, OAuthRefreshUpstreams, RefreshOutcome,
-    RefreshedOAuthTokens,
+    OAuthRefreshConfig, OAuthRefreshJobHandler, OAuthRefreshTimes, OAuthRefreshUpstreams,
+    RefreshOutcome, RefreshedOAuthTokens,
 };
 use cc_lb_scheduler::retry::JobOutcome;
 use cc_lb_scheduler::worker::{
@@ -168,6 +168,7 @@ async fn refresh_tokens(
             access_token: refreshed.access_token,
             refresh_token: refreshed.refresh_token,
             expires_at_unix_secs,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id,
             project_id: None,
@@ -180,7 +181,10 @@ async fn refresh_tokens(
     .map_err(|error| SchedulerError::Job(error.to_string()))?;
     Ok(RefreshOutcome::Refreshed(RefreshedOAuthTokens {
         encrypted_tokens,
-        expires_at_unix_secs,
+        refresh_times: OAuthRefreshTimes {
+            expires_at_unix_secs,
+            due_at_unix_secs: expires_at_unix_secs - 300,
+        },
     }))
 }
 

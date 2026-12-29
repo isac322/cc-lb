@@ -17,7 +17,6 @@ use cc_lb_admin::{AdminState, router};
 use cc_lb_aead::{AeadEncryptedField, AeadService, OAuthTokenBundle};
 use cc_lb_clock::{ClockHandle, TestClock};
 use cc_lb_config::{AnthropicOAuthConfig, Config};
-use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
     AuditEntry, AuditQueryScope, AuditStore, OAuthPkceStore, StoredOAuthPkceFlow, UpstreamCreate,
@@ -420,6 +419,7 @@ impl Fixture {
                 access_token: "sk-ant-oat01-expired-seed".to_owned(),
                 refresh_token: "sk-ant-ort01-expired-seed".to_owned(),
                 expires_at_unix_secs: expired_at,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: None,
                 project_id: None,
@@ -508,6 +508,7 @@ async fn xai_reconnect_start_rejects_missing_or_unrecoverable_saved_subject() {
                 access_token: "opaque-access-token".to_owned(),
                 refresh_token: "refresh-token".to_owned(),
                 expires_at_unix_secs: TEST_NOW_UNIX_SECS + 3600,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: None,
                 account_id: Some(" ".to_owned()),
                 project_id: None,
@@ -1088,6 +1089,7 @@ async fn oauth_draft_bootstrap_matrix(kind: UpstreamKind) {
                 "fixture-refresh".to_owned()
             },
             expires_at_unix_secs: TEST_NOW_UNIX_SECS + 3600,
+            issued_at_unix_secs: None,
             refresh_token_expires_at_unix_secs: None,
             account_id: account_id.map(str::to_owned),
             project_id: project_id.map(str::to_owned),
@@ -1243,9 +1245,12 @@ async fn oauth_bundle_import_is_rejected_before_creating_any_upstream() {
 }
 
 #[cfg(feature = "sqlite")]
-async fn oauth_reconnect_seeds_refresh_at_granted_expiry_and_preserves_disabled_state() {
+async fn oauth_reconnect_seeds_refresh_at_granted_expiry_and_preserves_disabled_state(
+    granted_secs: u64,
+    refresh_before_expiry_secs: u64,
+) {
     let (fixture, scheduler) = Fixture::with_oauth_state_and_scheduler(
-        MockOAuthState::default().with_expires_in_cap(28_800),
+        MockOAuthState::default().with_expires_in_cap(granted_secs),
     )
     .await;
     let upstream = fixture
@@ -1287,7 +1292,7 @@ async fn oauth_reconnect_seeds_refresh_at_granted_expiry_and_preserves_disabled_
         "reconnect must advance the credential generation"
     );
     let bundle = fixture.decrypt_bundle(disabled.id).await;
-    let expected_run_at = OAuthRefreshJob::run_at_for_expires_at(bundle.expires_at_unix_secs);
+    let expected_run_at = bundle.expires_at_unix_secs - refresh_before_expiry_secs;
     assert_eq!(
         scheduler
             .next_run_for_upstream(disabled.id, "oauth_refresh")
@@ -1634,6 +1639,7 @@ async fn oauth_status_reports_refreshing_mode_and_refresh_token_expiry() {
                 access_token: "sk-ant-oat01-refreshing".to_owned(),
                 refresh_token: "sk-ant-ort01-refreshing".to_owned(),
                 expires_at_unix_secs: now_unix_secs(fixture.clock.as_ref()) + 3600,
+                issued_at_unix_secs: None,
                 refresh_token_expires_at_unix_secs: Some(refresh_expires_at),
                 account_id: None,
                 project_id: None,
@@ -1673,6 +1679,7 @@ async fn oauth_status_supports_openai_and_gemini_oauth_modes() {
                     access_token: format!("provider-access-{index}"),
                     refresh_token: format!("provider-refresh-{index}"),
                     expires_at_unix_secs: TEST_NOW_UNIX_SECS + 3_600,
+                    issued_at_unix_secs: None,
                     refresh_token_expires_at_unix_secs: Some(TEST_NOW_UNIX_SECS + 86_400),
                     account_id: None,
                     project_id: (kind == UpstreamKind::GeminiOauth)
@@ -1703,6 +1710,7 @@ async fn oauth_status_supports_openai_and_gemini_oauth_modes() {
                     access_token: format!("provider-long-lived-{index}"),
                     refresh_token: String::new(),
                     expires_at_unix_secs: TEST_NOW_UNIX_SECS + 86_400,
+                    issued_at_unix_secs: None,
                     refresh_token_expires_at_unix_secs: None,
                     account_id: None,
                     project_id: (kind == UpstreamKind::GeminiOauth)
@@ -2330,7 +2338,9 @@ async fn v1_oauth_suite_part_3() {
     openai_oauth_draft_seeds_bootstrap_and_keeps_account_id().await;
     oauth_bundle_import_is_rejected_before_creating_any_upstream().await;
     #[cfg(feature = "sqlite")]
-    oauth_reconnect_seeds_refresh_at_granted_expiry_and_preserves_disabled_state().await;
+    oauth_reconnect_seeds_refresh_at_granted_expiry_and_preserves_disabled_state(28_800, 300).await;
+    #[cfg(feature = "sqlite")]
+    oauth_reconnect_seeds_refresh_at_granted_expiry_and_preserves_disabled_state(200, 100).await;
     #[cfg(feature = "sqlite")]
     long_lived_oauth_reconnect_skips_refresh_task().await;
     long_lived_is_default_and_stored_as_non_refreshable().await;
