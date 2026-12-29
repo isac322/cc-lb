@@ -773,6 +773,196 @@ async fn default_chain_bodies_reject_unknown_fields() {
     assert_eq!(after, before);
 }
 
+/// Asserts a `422 validation_failed` answer and the field it names.
+fn assert_refused(status: StatusCode, response: &Value, field: Option<&str>, request: &str) {
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{request}: {response}"
+    );
+    assert_eq!(
+        response["error"], "validation_failed",
+        "{request}: {response}"
+    );
+    assert_eq!(response["field"], json!(field), "{request}: {response}");
+}
+
+async fn audit_len(storage: &cc_lb_storage_sqlite::SqliteStorage) -> usize {
+    use cc_lb_storage_api::{AuditQueryScope, AuditStore};
+    storage
+        .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 100, true)
+        .await
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn principal_chain_bodies_reject_unknown_fields() {
+    let (_dir, storage) = temp_storage().await;
+    let principal_id = seed_principal(&storage, "strict-chain").await;
+    let plugin = seed_registry(&storage, 61, "strict-principal-chain").await;
+    let first = seed_chain(&storage, principal_id, plugin.id, 1000).await;
+    let second = seed_chain(&storage, principal_id, plugin.id, 2000).await;
+    let chains = async || {
+        (
+            storage
+                .list_chain_for_principal(principal_id, PluginSlotKind::Router)
+                .await
+                .unwrap(),
+            storage
+                .list_default_principal_chain(PluginSlotKind::Router)
+                .await
+                .unwrap(),
+        )
+    };
+    let before = chains().await;
+    let audited = audit_len(&storage).await;
+    let default_entry = before.1[0].clone();
+    let app = app(test_state(Config::default(), Some(storage.clone())));
+
+    let insert = format!("/admin/v1/principals/{principal_id}/plugin-chain");
+    let entry =
+        |id: Uuid, revision: u64| json!({ "id": id, "order": 10, "expected_revision": revision });
+    let with = |mut body: Value, field: &str| {
+        body[field] = json!(1);
+        body
+    };
+    let mut requests = vec![
+        (
+            insert.clone(),
+            json!({ "slot": "router", "wasm_registry_id": plugin.id, "configs": { "a": 1 } }),
+            Some("configs"),
+        ),
+        // Which of the two decides the order is not defined.
+        (
+            insert.clone(),
+            json!({
+                "slot": "router",
+                "wasm_registry_id": plugin.id,
+                "position": { "before": first.id, "after": second.id },
+            }),
+            None,
+        ),
+    ];
+    for (uri, entry) in [
+        (
+            format!("{insert}/reorder"),
+            entry(second.id, second.revision),
+        ),
+        (
+            "/admin/v1/plugins/default-chains/reorder".to_owned(),
+            entry(default_entry.id, default_entry.revision),
+        ),
+    ] {
+        requests.push((
+            uri.clone(),
+            with(json!({ "entries": [entry.clone()] }), "slot"),
+            Some("slot"),
+        ));
+        requests.push((
+            uri,
+            json!({ "entries": [with(entry, "weight")] }),
+            Some("weight"),
+        ));
+    }
+    for (uri, body, field) in requests {
+        let request = format!("{uri} {body}");
+        let (status, _, response) = request_json(app.clone(), "POST", &uri, Some(body), None).await;
+        assert_refused(status, &response, field, &request);
+    }
+    assert_eq!(chains().await, before);
+    assert_eq!(audit_len(&storage).await, audited);
+}
+
+#[tokio::test]
+async fn registry_patch_refuses_unknown_fields() {
+    let (_dir, storage) = temp_storage().await;
+    let entry = seed_registry(&storage, 62, "strict-registry").await;
+    let app = app(test_state(Config::default(), Some(storage.clone())));
+    let uri = format!("/admin/v1/plugins/registry/{}", entry.id);
+    let patch = async |body: Value, if_match: Option<&str>| {
+        let (status, _, response) =
+            request_json(app.clone(), "PATCH", &uri, Some(body), if_match).await;
+        (status, response)
+    };
+    let (status, body) = patch(json!({ "label": "kept" }), Some("W/\"0\"")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, before) = request_json(app.clone(), "GET", &uri, None, None).await;
+    let audited = audit_len(&storage).await;
+
+    for (body, field) in [
+        // Without `label` nothing would be left to write but an empty label.
+        (json!({}), "label"),
+        (json!({ "lable": "x" }), "lable"),
+        (json!({ "name": before["name"] }), "label"),
+        (json!({ "label": "new", "lable": null }), "lable"),
+        (json!({ "label": "new", "name": "other" }), "name"),
+        (json!({ "label": "new", "is_builtin": true }), "is_builtin"),
+        (json!({ "label": "new", "size_bytes": 1 }), "size_bytes"),
+    ] {
+        let request = body.to_string();
+        let (status, response) = patch(body, Some("W/\"1\"")).await;
+        assert_refused(status, &response, Some(field), &request);
+    }
+    let (status, response) = patch(json!({ "lable": "x" }), None).await;
+    assert_refused(status, &response, Some("lable"), "without If-Match");
+
+    // A stale revision keeps its own answer.
+    let changed = json!({ "label": "new", "name": "other" });
+    let (status, body) = patch(changed.clone(), Some("W/\"0\"")).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_eq!(body, json!({ "error": "stale_revision", "current": 1 }));
+    let (status, body) = patch(changed, None).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+
+    let (_, _, after) = request_json(app.clone(), "GET", &uri, None, None).await;
+    assert_eq!(after, before);
+    assert_eq!(audit_len(&storage).await, audited);
+
+    let (status, cleared) = patch(json!({ "label": null }), Some("W/\"1\"")).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["label"], Value::Null);
+}
+
+#[tokio::test]
+async fn registry_patch_accepts_the_body_of_a_get() {
+    let (_dir, storage) = temp_storage().await;
+    let principal_id = seed_principal(&storage, "registry-round-trip").await;
+    let entry = seed_registry(&storage, 63, "round-trip-registry").await;
+    let app = app(test_state(Config::default(), Some(storage.clone())));
+    let uri = format!("/admin/v1/plugins/registry/{}", entry.id);
+    let patch = async |body: Value, revision: u64| {
+        let etag = format!("W/\"{revision}\"");
+        let (status, _, response) =
+            request_json(app.clone(), "PATCH", &uri, Some(body), Some(&etag)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        response
+    };
+    patch(json!({ "label": "kept" }), 0).await;
+    let (_, _, read) = request_json(app.clone(), "GET", &uri, None, None).await;
+    assert_eq!(patch(read.clone(), 1).await["label"], "kept");
+
+    // An attachment changes `refcount` without a new revision.
+    let (_, _, read) = request_json(app.clone(), "GET", &uri, None, None).await;
+    seed_chain(&storage, principal_id, entry.id, 1000).await;
+    let attached = patch(read, 2).await;
+    assert_eq!(attached["label"], "kept");
+    assert_eq!(attached["refcount"], 1);
+
+    // Another cc-lb version may compute these three differently for the same row.
+    let mut other_version = attached.clone();
+    other_version["supported_providers"] = json!(["later"]);
+    other_version["provider_hooks"] = json!({ "later": ["filter"] });
+    other_version["provider_hook_credential_kinds"] = json!({ "later": { "filter": ["later"] } });
+    other_version["label"] = json!("changed");
+    let changed = patch(other_version, 3).await;
+    assert_eq!(changed["label"], "changed");
+    assert_eq!(
+        changed["supported_providers"],
+        attached["supported_providers"]
+    );
+}
+
 async fn chain_insert_rejects_plugin_not_advertising_target_slot() {
     let (_dir, storage) = temp_storage().await;
     let principal_id = seed_principal(&storage, "principal-unsupported-slot").await;

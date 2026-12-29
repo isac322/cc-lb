@@ -16,7 +16,7 @@ use cc_lb_storage_api::{
     FederationMatchClaimsPatch, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
     FederationSigningKeyCreate, FederationSigningKeyRecord, SigningKeyStatus, StorageError,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -121,11 +121,15 @@ struct UpdateIssuerBody {
 
 /// A `PUT` states the whole choice, so leaving either list out is an error.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PutConnectBody {
     expected_revision: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
     default_issuer_id: Option<String>,
     hidden_issuer_ids: BTreeSet<String>,
+    // Part of the GET body; `If-Match` or `expected_revision` decides.
+    #[serde(rename = "revision")]
+    _revision: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]

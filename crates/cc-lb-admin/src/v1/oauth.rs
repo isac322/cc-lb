@@ -210,6 +210,7 @@ impl OAuthProvider {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StartRequest {
     #[serde(default)]
     provider: OAuthProvider,
@@ -274,6 +275,7 @@ struct DraftStartResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompleteRequest {
     state_token: String,
     #[serde(default)]
@@ -281,6 +283,7 @@ struct CompleteRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateFromDraftRequest {
     state_token: String,
     name: String,

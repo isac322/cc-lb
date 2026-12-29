@@ -340,6 +340,40 @@ pub async fn templated_sqlite_storage(path: &std::path::Path, clock: ClockHandle
         .expect("admin templated sqlite opens")
 }
 
+/// Runs `scenario` on an isolated PostgreSQL database, or skips it without `CI_POSTGRES_URL`.
+pub async fn run_on_postgres<F, Fut>(scenario: F)
+where
+    F: FnOnce(Arc<cc_lb_storage_postgres::PostgresStorage>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let Ok(url) = std::env::var("CI_POSTGRES_URL") else {
+        eprintln!("skip: CI_POSTGRES_URL is required for the PostgreSQL run");
+        return;
+    };
+    let isolated = crate::pg_template_helper::IsolatedPg::create_templated(&url)
+        .await
+        .expect("create isolated postgres database");
+    let storage = Arc::new(cc_lb_storage_postgres::PostgresStorage::new(
+        isolated.pool(4).await.expect("isolated pool"),
+        system_clock(),
+    ));
+    let scenario_storage = storage.clone();
+    let outcome = tokio::spawn(async move {
+        scenario_storage.initialize().await.expect("initialize");
+        seed_default_admin_policy(scenario_storage.as_ref(), 1_800_000_000).await;
+        scenario(scenario_storage).await;
+    })
+    .await;
+    storage.pool().close().await;
+    isolated
+        .drop()
+        .await
+        .expect("drop isolated postgres database");
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
 /// The key every admin test server seals credentials with.
 pub fn test_aead() -> cc_lb_aead::AeadService {
     cc_lb_aead::AeadService::from_master_key([0; 32])
@@ -417,6 +451,56 @@ pub async fn sqlite_storage_with_clock(
     let storage = Arc::new(templated_sqlite_storage(&dir.join(filename), clock).await);
     seed_default_admin_policy(storage.as_ref(), now).await;
     storage
+}
+
+impl SpawnedAdminServer {
+    /// Sends a request that must be refused because of `field` and must leave no audit row.
+    pub async fn assert_field_refused(
+        &self,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+        if_match: Option<&str>,
+        field: Option<&str>,
+    ) -> serde_json::Value {
+        let headers: Vec<_> = if_match
+            .map(|tag| (header::IF_MATCH.as_str(), tag))
+            .into_iter()
+            .collect();
+        let audited = self.audit_len().await;
+        let request = body.to_string();
+        let (status, _, response) = self.client.json(method, uri, Some(body), &headers).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {uri} {request}: {response}"
+        );
+        assert_eq!(
+            response["error"], "validation_failed",
+            "{method} {uri} {request}: {response}"
+        );
+        assert_eq!(
+            response["field"],
+            serde_json::json!(field),
+            "{method} {uri} {request}: {response}"
+        );
+        assert_eq!(
+            self.audit_len().await,
+            audited,
+            "{method} {uri} {request} left an audit row"
+        );
+        response
+    }
+
+    pub async fn audit_len(&self) -> usize {
+        use cc_lb_storage_api::{AuditQueryScope, AuditStore};
+
+        self.storage
+            .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 1000, true)
+            .await
+            .expect("read audit rows")
+            .len()
+    }
 }
 
 impl AdminClient {
@@ -541,8 +625,9 @@ impl AdminClient {
         self.json("POST", uri, Some(body), &[]).await
     }
 
-    pub async fn post_raw(
+    pub async fn send_raw(
         &self,
+        method: &str,
         uri: &str,
         content_type: &str,
         body: &'static str,
@@ -552,7 +637,7 @@ impl AdminClient {
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
+                    .method(method)
                     .uri(uri)
                     .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
                     .header(header::CONTENT_TYPE, content_type)

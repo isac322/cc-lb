@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use super::billing::BillingStopKind;
 
-/// `POST /admin/v1/upstreams/preflight` body. Unknown fields are ignored and
-/// `Debug` never prints the key.
+/// `POST /admin/v1/upstreams/preflight` body. `Debug` never prints the key.
 #[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreflightRequest {
     #[serde(default)]
     pub api_key_value: Option<String>,
@@ -376,11 +376,10 @@ mod tests {
     }
 
     #[test]
-    fn preflight_request_ignores_unknown_fields() {
-        let parsed: Result<PreflightRequest, _> = serde_json::from_str(
-            r#"{"api_key_value":"k","api_key_env":"ANTHROPIC_API_KEY","extra":1}"#,
-        );
-        assert!(parsed.is_ok_and(|request| request.api_key_value.as_deref() == Some("k")));
+    fn preflight_request_refuses_unknown_fields() {
+        let parsed: Result<PreflightRequest, _> =
+            serde_json::from_str(r#"{"api_key_value":"k","api_key_env":"ANTHROPIC_API_KEY"}"#);
+        assert!(parsed.is_err_and(|error| error.to_string().contains("`api_key_env`")));
     }
 
     #[test]

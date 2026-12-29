@@ -111,6 +111,7 @@ struct LimitResetGrantResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LimitResetClaimBody {
     account_id: String,
     organization_id: Option<String>,

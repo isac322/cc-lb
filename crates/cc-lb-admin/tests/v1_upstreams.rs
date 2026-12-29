@@ -947,6 +947,33 @@ async fn provider_warmup_plugins_require_the_upstreams_qualified_shape_export() 
                 json!({"updated": index})
             );
         }
+        // GET hides `config` behind `config_set`; accepting the object back
+        // would erase the stored configuration.
+        let read = request(
+            app.clone(),
+            "GET",
+            &format!("/admin/v1/upstreams/{id}"),
+            None,
+            None,
+        )
+        .await;
+        let before = storage.get_by_id(uuid).await.unwrap().unwrap();
+        let echoed = request(
+            app.clone(),
+            "PATCH",
+            &format!("/admin/v1/upstreams/{id}"),
+            Some(json!({"warmup_dialect_plugin": body(&read)["warmup_dialect_plugin"]})),
+            Some("W/\"4\""),
+        )
+        .await;
+        assert_eq!(
+            echoed.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{provider}: {:?}",
+            echoed.body
+        );
+        assert_eq!(body(&echoed)["field"], "config_set");
+        assert_eq!(storage.get_by_id(uuid).await.unwrap().unwrap(), before);
     }
 }
 
@@ -1350,6 +1377,187 @@ async fn qa_sec_admin_secret_fields_are_not_echoed() {
     assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
     assert_eq!(body(&rejected)["field"], "google_credential");
     assert!(!body(&rejected).to_string().contains("PRIVATE"));
+}
+
+/// Collects the log lines written while the returned guard is alive.
+fn capture_log() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || Sink(Arc::clone(&sink)))
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn create_refuses_unknown_fields() {
+    const SECRET: &str = "sk-ant-api03-misplaced-secret";
+    let server = admin_test_common::spawn_admin_server().await;
+    let (log, guard) = capture_log();
+    for (field, value) in [
+        ("enabled", json!(false)),
+        ("workspace", json!("wrkspc_A")),
+        ("workspace", json!(null)),
+        ("api_key", json!(SECRET)),
+    ] {
+        let mut request = json!({ "name": "misspelled", "kind": "anthropic_api_key" });
+        request[field] = value;
+        let refused = server
+            .assert_field_refused("POST", "/admin/v1/upstreams", request, None, Some(field))
+            .await;
+        assert!(!refused.to_string().contains(SECRET), "{refused}");
+    }
+    tracing::debug!("captured");
+    drop(guard);
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("captured"));
+    assert!(!log.contains(SECRET), "{log}");
+    let (_, _, list) = server.client.get("/admin/v1/upstreams").await;
+    assert_eq!(list["upstreams"], json!([]));
+}
+
+#[tokio::test]
+async fn update_refuses_unknown_fields() {
+    let (provider, seen) = provider_probe_server().await;
+    let server = admin_test_common::spawn_admin_server().await;
+    let (status, _, created) = server
+        .client
+        .post_json(
+            "/admin/v1/upstreams",
+            json!({ "name": "strict", "kind": "openai_api_key" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let uri = format!("/admin/v1/upstreams/{}", created["id"].as_str().unwrap());
+    let (status, _, installed) = server
+        .client
+        .put_json(
+            &format!("{uri}/api-key"),
+            json!({ "api_key_value": "sk-proj-strict", "base_url": provider, "skip_preflight": true }),
+            Some("1"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let (_, headers, before) = server.client.get(&uri).await;
+    let etag = server
+        .client
+        .header_str(&headers, header::ETAG.as_str())
+        .to_owned();
+    for method in ["PUT", "PATCH"] {
+        // The known `project_id` alone makes the server probe the provider.
+        for if_match in [Some(etag.as_str()), None] {
+            server
+                .assert_field_refused(
+                    method,
+                    &uri,
+                    json!({ "enabld": false, "project_id": "proj_strict" }),
+                    if_match,
+                    Some("enabld"),
+                )
+                .await;
+        }
+    }
+    assert_eq!(server.client.get(&uri).await.2, before);
+    assert_eq!(*seen.lock().unwrap(), []);
+
+    // The hint for a field that moved to another route wins over the unknown one.
+    for (field, value) in [
+        ("base_url", json!(null)),
+        ("clear_base_url", json!(true)),
+        ("api_key_value", json!("sk-proj-strict")),
+        ("oauth_token_bundle", json!({})),
+        ("oauth_tokens", json!({})),
+        ("google_credential", json!("{}")),
+        ("wif_config", json!({})),
+        ("credential_mode", json!("wif")),
+    ] {
+        let mut body = json!({ "enabld": false });
+        body[field] = value;
+        let headers = [(header::IF_MATCH.as_str(), etag.as_str())];
+        let (status, _, refused) = server
+            .client
+            .json("PATCH", &uri, Some(body.clone()), &headers)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {refused}");
+        assert_eq!(refused["error"], "invalid_input", "{body}: {refused}");
+        assert_eq!(refused["field"], field, "{body}: {refused}");
+        if matches!(field, "wif_config" | "credential_mode") {
+            continue;
+        }
+        body["name"] = json!("strict-create");
+        body["kind"] = json!("openai_api_key");
+        if field == "base_url" {
+            body["base_url"] = json!("https://gateway.example.com/");
+        }
+        let (status, _, refused) = server
+            .client
+            .post_json("/admin/v1/upstreams", body.clone())
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {refused}");
+        assert_eq!(refused["field"], field, "{body}: {refused}");
+    }
+    // An upstream response always holds `base_url`, so it cannot be sent back.
+    let headers = [(header::IF_MATCH.as_str(), etag.as_str())];
+    let (status, _, refused) = server
+        .client
+        .json("PATCH", &uri, Some(before.clone()), &headers)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["field"], "base_url");
+    assert_eq!(server.client.get(&uri).await.2, before);
+    assert_eq!(*seen.lock().unwrap(), []);
+}
+
+/// Strict parsing must not turn a duplicate into "the last one wins".
+#[tokio::test]
+async fn duplicate_known_fields_are_still_refused() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let id = Uuid::new_v4();
+    for (method, uri, body, field) in [
+        (
+            "POST",
+            "/admin/v1/upstreams".to_owned(),
+            r#"{"name":"first","name":"second","kind":"anthropic_api_key"}"#,
+            "name",
+        ),
+        (
+            "PUT",
+            format!("/admin/v1/principals/{id}/router-terminal"),
+            r#"{"strategy":"random","strategy":"first-pick"}"#,
+            "strategy",
+        ),
+        (
+            "PATCH",
+            format!("/admin/v1/plugins/registry/{id}"),
+            r#"{"label":"first","label":"second"}"#,
+            "label",
+        ),
+    ] {
+        let (status, _, response) = server
+            .client
+            .send_raw(method, &uri, "application/json", body)
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response:?}");
+        let response: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response["error"], "validation_failed", "{response}");
+        assert_eq!(response["field"], field, "{response}");
+        let message = response["message"].as_str().unwrap();
+        assert!(message.contains("duplicate field"), "{message}");
+    }
+    let (_, _, list) = server.client.get("/admin/v1/upstreams").await;
+    assert_eq!(list["upstreams"], json!([]));
 }
 
 #[tokio::test]

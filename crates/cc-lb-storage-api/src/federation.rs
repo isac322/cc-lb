@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::limits::Limit;
+use crate::limits::{Limit, LimitInput};
 use crate::principal::{PrincipalCreate, PrincipalRecord};
 use crate::validation::{validate_identifier, validate_limits};
 use crate::{StorageError, StorageResult};
@@ -393,7 +393,7 @@ pub struct FederationJitTemplatePatch {
         deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub default_limits: Option<Vec<Limit>>,
+    pub default_limits: Option<Vec<LimitInput>>,
 }
 
 impl FederationJitTemplate {
@@ -413,7 +413,7 @@ impl FederationJitTemplate {
             self.allowed_upstreams = allowed_upstreams;
         }
         if let Some(default_limits) = patch.default_limits {
-            self.default_limits = default_limits;
+            self.default_limits = default_limits.into_iter().map(Limit::from).collect();
         }
         self
     }

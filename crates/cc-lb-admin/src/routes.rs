@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     extract::{Extension, MatchedPath, Path, Query, State},
     handler::Handler as _,
-    http::{HeaderValue, Request, Response, StatusCode, header},
+    http::{Request, Response, StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{any, get, post, put},
@@ -218,26 +218,22 @@ async fn json_extractor_rejection(response: Response<Body>) -> Response<Body> {
         .await
         .map(|collected| String::from_utf8_lossy(&collected.to_bytes()).into_owned())
         .unwrap_or_else(|_| "request validation failed".to_owned());
-    let field = validation_field_from_message(&message);
-    let body = Json(json!({
-        "error": "validation_failed",
-        "field": field,
-        "message": message,
-    }));
-    let mut response = (parts.status, body).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
+    validation_failed(parts.status, &message)
 }
 
-fn validation_field_from_message(message: &str) -> Option<String> {
-    message
-        .split('`')
-        .nth(1)
-        .filter(|field| !field.is_empty())
-        .map(ToOwned::to_owned)
+/// The answer to a body that a route does not accept. The first back-quoted
+/// word of `message` is the field.
+pub(crate) fn validation_failed(status: StatusCode, message: &str) -> axum::response::Response {
+    let field = message.split('`').nth(1).filter(|field| !field.is_empty());
+    (
+        status,
+        Json(json!({
+            "error": "validation_failed",
+            "field": field,
+            "message": message,
+        })),
+    )
+        .into_response()
 }
 
 async fn health(State(state): State<AdminState>) -> Json<Value> {

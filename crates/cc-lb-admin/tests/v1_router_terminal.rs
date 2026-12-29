@@ -149,6 +149,44 @@ async fn put_router_terminal_rejects_unsupported_strategy() {
     assert_eq!(body["revision"], created["revision"]);
 }
 
+#[tokio::test]
+async fn refuses_unknown_fields_and_accepts_the_body_of_a_get() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (_, _, created) = create_principal(&server.client, "router-terminal-strict").await;
+    let uri = format!(
+        "/admin/v1/principals/{}/router-terminal",
+        created_id(&created)
+    );
+    let (_, headers, before) = server.client.get(&uri).await;
+    let etag = server
+        .client
+        .header_str(&headers, header::ETAG.as_str())
+        .to_owned();
+    server
+        .assert_field_refused(
+            "PUT",
+            &uri,
+            json!({ "strategy": "random", "weight": 1 }),
+            Some(&etag),
+            Some("weight"),
+        )
+        .await;
+    assert_eq!(server.client.get(&uri).await.2, before);
+
+    let (status, headers, unchanged) = server
+        .client
+        .put_json(&uri, before.clone(), Some(&etag))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unchanged}");
+    assert_eq!(unchanged["strategy"], "first-pick");
+    let etag = server.client.header_str(&headers, header::ETAG.as_str());
+    let mut changed = before;
+    changed["strategy"] = json!("random");
+    let (status, _, body) = server.client.put_json(&uri, changed, Some(etag)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["strategy"], "random");
+}
+
 async fn create_principal(
     client: &admin_test_common::AdminClient,
     name: &str,

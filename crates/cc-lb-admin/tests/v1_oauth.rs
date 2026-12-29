@@ -2354,3 +2354,63 @@ async fn v1_oauth_suite_part_4() {
     #[cfg(feature = "sqlite")]
     clamped_upstream_seeds_oauth_refresh_task().await;
 }
+
+/// A misspelled `provider` would start an Anthropic login.
+#[tokio::test]
+async fn start_and_complete_refuse_unknown_fields() {
+    let fixture = Fixture::new().await;
+    let upstream = fixture
+        .create_upstream("strict-oauth", UpstreamKind::AnthropicOauth)
+        .await;
+    let routes = [
+        "/admin/v1/oauth/draft/start".to_owned(),
+        format!("/admin/v1/upstreams/{}/oauth/start", upstream.id),
+    ];
+    let assert_refused = async |uri: &str, body: Value, field: &str| {
+        let (status, refused) = fixture.post_json(uri, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {refused}");
+        assert_eq!(refused["error"], "validation_failed", "{uri}: {refused}");
+        assert_eq!(refused["field"], field, "{uri}: {refused}");
+    };
+    let audited = async || {
+        fixture
+            .storage
+            .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 10, true)
+            .await
+            .unwrap()
+    };
+    let before = audited().await;
+    for uri in &routes {
+        assert_refused(uri, json!({ "provder": "openai" }), "provder").await;
+    }
+    assert_eq!(audited().await, before);
+
+    // A refused request leaves the login usable.
+    let (status, start) = fixture.start(upstream.id).await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let code = authorize_code(start["authorize_url"].as_str().unwrap()).await;
+    let complete = format!("/admin/v1/upstreams/{}/oauth/complete", upstream.id);
+    let mut body = json!({ "state_token": start["state_token"], "code": code, "cod": "x" });
+    assert_refused(&complete, body.clone(), "cod").await;
+    body.as_object_mut().unwrap().remove("cod");
+    let (status, completed) = fixture.post_json(&complete, body).await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+
+    let (status, start) = fixture.start_draft().await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let code = authorize_code(start["authorize_url"].as_str().unwrap()).await;
+    let mut body = json!({ "state_token": start["state_token"], "code": code, "cod": "x" });
+    assert_refused("/admin/v1/oauth/draft/complete", body.clone(), "cod").await;
+    body.as_object_mut().unwrap().remove("cod");
+    let (status, completed) = fixture
+        .post_json("/admin/v1/oauth/draft/complete", body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    let create = "/admin/v1/upstreams/from-oauth-draft";
+    let mut body = json!({ "state_token": start["state_token"], "name": "strict-draft" });
+    body["base_ur"] = json!("https://gateway.example.com/");
+    assert_refused(create, body.clone(), "base_ur").await;
+    body.as_object_mut().unwrap().remove("base_ur");
+    let (status, created) = fixture.post_json(create, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+}

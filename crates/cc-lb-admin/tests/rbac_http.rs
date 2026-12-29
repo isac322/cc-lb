@@ -1020,6 +1020,28 @@ async fn only_credential_writers_can_change_the_upstream_destination_in_enforce(
     assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
     assert_eq!(denied["field"], "base_url");
     assert!(text(&denied, "reason").contains("/destination"));
+    // The grant is checked before the body, so the answer does not name the field.
+    let misspelled = json!({"name": "misspelled", "kind": "anthropic_api_key", "enabld": false});
+    for (caller, expected) in [
+        (&credential_writer, StatusCode::FORBIDDEN),
+        (&spec_writer, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, _, refused) = fixture
+            .request(
+                Some(caller),
+                "POST",
+                "/admin/v1/upstreams",
+                None,
+                Some(misspelled.clone()),
+            )
+            .await;
+        assert_eq!(status, expected, "{refused}");
+        assert_eq!(
+            refused.to_string().contains("enabld"),
+            expected == StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}"
+        );
+    }
 
     let (status, _, shell) = fixture
         .request(
