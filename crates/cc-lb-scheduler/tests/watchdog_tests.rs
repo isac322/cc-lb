@@ -478,10 +478,10 @@ async fn oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_same_genera
             run_oauth_refresh_watchdog(&fixture.backend, &[target], TICK_UNIX_SECS + 60).await?;
         assert_eq!(second.seeded, 0);
 
-        // Rescheduling recovery row from Running back to retryable Pending remains Active
-        // across single-snapshot family queries.
+        // A recovery row that waits for its retry is reported as such, and still covers
+        // the credential: the watchdog must not seed a second job beside it.
         sqlx::query(
-            "UPDATE Jobs SET status = 'Pending', attempts = 1, max_attempts = 5 WHERE idempotency_key = ?1",
+            "UPDATE Jobs SET status = 'Pending', attempts = 1, max_attempts = 5, run_at = unixepoch() + 600 WHERE idempotency_key = ?1",
         )
         .bind(&recovery_key_1)
         .execute(&fixture.pool)
@@ -491,8 +491,11 @@ async fn oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_same_genera
                 .backend
                 .adaptive_task_key_family_state(&recovery_key_1)
                 .await?,
-            cc_lb_scheduler::worker::AdaptiveTaskKeyState::Active
+            cc_lb_scheduler::worker::AdaptiveTaskKeyState::RetryScheduled
         );
+        let parked =
+            run_oauth_refresh_watchdog(&fixture.backend, &[target], TICK_UNIX_SECS + 90).await?;
+        assert_eq!(parked.seeded, 0);
 
         // If the first recovery row also exhausts, family becomes TerminalFailure and a later
         // tick seeds a fresh recovery row.

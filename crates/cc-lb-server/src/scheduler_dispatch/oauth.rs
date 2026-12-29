@@ -779,7 +779,9 @@ impl SchedulerDispatch {
                     .adaptive_task_key_family_state(&canonical_key)
                     .await?
                 {
-                    AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::Done => Ok(()),
+                    AdaptiveTaskKeyState::Active
+                    | AdaptiveTaskKeyState::RetryScheduled
+                    | AdaptiveTaskKeyState::Done => Ok(()),
                     AdaptiveTaskKeyState::Missing | AdaptiveTaskKeyState::TerminalFailure => {
                         let recovery_key = format!("{canonical_key}:watchdog:{tick_unix_secs}");
                         let recovery_task = SchedulerPushTask {

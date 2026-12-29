@@ -1190,7 +1190,7 @@ impl LazyRefreshClaimGuard for ApalisLazyRefreshClaimGuard {
                 .adaptive_task_key_state(&canonical_key)
                 .await
                 .map_err(scheduler_claim_error)?,
-            AdaptiveTaskKeyState::Active
+            AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::RetryScheduled
         ) {
             return Ok(LazyRefreshClaim::Enqueued {
                 idempotency_key: canonical_key,
@@ -1303,9 +1303,9 @@ async fn apalis_lazy_refresh_task_state(
         .await
         .map_err(scheduler_claim_error)?
     {
-        AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::Missing => {
-            Ok(LazyRefreshTaskState::Active)
-        }
+        AdaptiveTaskKeyState::Active
+        | AdaptiveTaskKeyState::RetryScheduled
+        | AdaptiveTaskKeyState::Missing => Ok(LazyRefreshTaskState::Active),
         AdaptiveTaskKeyState::Done => Ok(LazyRefreshTaskState::Done),
         AdaptiveTaskKeyState::TerminalFailure => Ok(LazyRefreshTaskState::TerminalFailure {
             reason: "oauth refresh job failed permanently".to_owned(),
