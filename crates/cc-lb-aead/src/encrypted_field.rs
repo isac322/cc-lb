@@ -175,7 +175,7 @@ impl fmt::Debug for MuseMintedKey {
     }
 }
 
-/// An access token is refreshed this long before it expires.
+/// An access token is refreshed at most this long before it expires.
 const REFRESH_BEFORE_EXPIRY_SECS: u64 = 300;
 
 /// Work outside a client request wants this much time left on an access token.
@@ -216,21 +216,20 @@ impl OAuthTokenBundle {
         (self.expires_at_unix_secs != Self::EXPIRY_UNKNOWN).then_some(self.expires_at_unix_secs)
     }
 
-    /// When to refresh the access token: five minutes before it expires. A
-    /// token that was issued with no more than that is refreshed after half its
-    /// lifetime, but never sooner than [`ACCESS_TOKEN_EXPIRY_SKEW_SECS`] after
-    /// the last exchange. Otherwise each refresh would make the next one due.
+    /// When to refresh the access token: five minutes before it expires, or
+    /// half its lifetime before if that is less, but never sooner than
+    /// [`ACCESS_TOKEN_EXPIRY_SKEW_SECS`] after the last exchange. Otherwise each
+    /// refresh of a short-lived token would make the next one due.
     pub fn refresh_due_at_unix_secs(&self) -> u64 {
-        let before_expiry = self
-            .expires_at_unix_secs
-            .saturating_sub(REFRESH_BEFORE_EXPIRY_SECS);
-        match self.issued_at_unix_secs {
-            Some(issued_at) if before_expiry <= issued_at => {
-                let lifetime = self.expires_at_unix_secs.saturating_sub(issued_at);
-                issued_at.saturating_add((lifetime / 2).max(ACCESS_TOKEN_EXPIRY_SKEW_SECS))
-            }
-            _ => before_expiry,
-        }
+        let Some(issued_at) = self.issued_at_unix_secs else {
+            return self
+                .expires_at_unix_secs
+                .saturating_sub(REFRESH_BEFORE_EXPIRY_SECS);
+        };
+        let lifetime = self.expires_at_unix_secs.saturating_sub(issued_at);
+        self.expires_at_unix_secs
+            .saturating_sub(REFRESH_BEFORE_EXPIRY_SECS.min(lifetime / 2))
+            .max(issued_at.saturating_add(ACCESS_TOKEN_EXPIRY_SKEW_SECS))
     }
 
     /// Whether work outside a client request, such as a usage poll, should
@@ -292,14 +291,24 @@ mod tests {
     #[test]
     fn refresh_leaves_time_before_the_next_one_for_every_lifetime() {
         const ISSUED: u64 = 1_700_000_000;
+        let mut last_due_after = 0;
         for lifetime in 0..=28_800 {
             let bundle = bundle_with_lifetime(Some(ISSUED), ISSUED + lifetime);
             let due_after = bundle.refresh_due_at_unix_secs() - ISSUED;
-            if lifetime > 300 {
-                assert_eq!(due_after, lifetime - 300, "lifetime {lifetime}");
-            } else {
-                assert_eq!(due_after, (lifetime / 2).max(30), "lifetime {lifetime}");
+            assert!(due_after >= 30, "lifetime {lifetime}");
+            assert!(due_after >= last_due_after, "lifetime {lifetime}");
+            last_due_after = due_after;
+            match lifetime {
+                0..=60 => assert_eq!(due_after, 30, "lifetime {lifetime}"),
+                61..600 => assert_eq!(due_after, lifetime.div_ceil(2), "lifetime {lifetime}"),
+                _ => assert_eq!(due_after, lifetime - 300, "lifetime {lifetime}"),
             }
+            // A clock that is far behind the one that stored the token.
+            assert_eq!(
+                bundle.refresh_must_wait(0),
+                lifetime <= 30,
+                "lifetime {lifetime}"
+            );
             for now in [0, 1, 14, 15, 29, 30, 59, 60, due_after, lifetime] {
                 let usable = now + 30 < lifetime;
                 let due = now >= due_after;
@@ -542,6 +551,8 @@ mod tests {
         assert_eq!(bundle.access_token, "sk-old-access");
         assert_eq!(bundle.refresh_token, "sk-old-refresh");
         assert_eq!(bundle.expires_at_unix_secs, 1234567890);
+        assert_eq!(bundle.issued_at_unix_secs, None);
+        assert_eq!(bundle.refresh_due_at_unix_secs(), 1234567890 - 300);
         assert_eq!(bundle.scopes, vec!["user:inference".to_string()]);
         assert!(
             !bundle.never_refresh,

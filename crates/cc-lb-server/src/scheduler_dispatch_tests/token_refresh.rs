@@ -600,6 +600,10 @@ async fn short_lived_tokens_are_not_refreshed_in_a_loop() {
         (200, -100),
         (290, -145),
         (300, -150),
+        (301, -150),
+        (330, -165),
+        (600, -300),
+        (601, -300),
     ] {
         let (token_url, calls) = rotating_token_endpoint(expires_in).await;
         let subscription = ExpiredSubscription::in_the_soft_window(token_url).await;
