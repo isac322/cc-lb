@@ -71,6 +71,7 @@ pub(crate) fn router() -> ProtectedRouter {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateIssuerBody {
     id: Option<String>,
     name: String,
@@ -85,6 +86,7 @@ struct CreateIssuerBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateIssuerBody {
     expected_revision: Option<u64>,
     name: Option<String>,
@@ -127,15 +129,16 @@ struct PutConnectBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateRuleBody {
     id: Option<String>,
     issuer_id: String,
     name: String,
     #[serde(default)]
-    match_claims: FederationMatchClaims,
+    match_claims: FederationMatchClaimsPatch,
     mapping_mode: FederationMappingMode,
     target_principal_id: Option<Uuid>,
-    jit_template: Option<FederationJitTemplate>,
+    jit_template: Option<FederationJitTemplatePatch>,
     #[serde(default = "default_ttl_secs")]
     token_ttl_secs: u64,
     #[serde(default = "default_true")]
@@ -143,6 +146,7 @@ struct CreateRuleBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateRuleBody {
     expected_revision: Option<u64>,
     name: Option<String>,
@@ -509,10 +513,12 @@ async fn create_rule(
         id: body.id,
         issuer_id: body.issuer_id,
         name: body.name,
-        match_claims: body.match_claims,
+        match_claims: FederationMatchClaims::default().apply_patch(body.match_claims),
         mapping_mode: body.mapping_mode,
         target_principal_id: body.target_principal_id,
-        jit_template: body.jit_template,
+        jit_template: body
+            .jit_template
+            .map(|template| FederationJitTemplate::default().apply_patch(template)),
         token_ttl_secs: body.token_ttl_secs,
         enabled: body.enabled,
         seeded_by_config: false,
