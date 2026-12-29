@@ -672,6 +672,18 @@ describe('cost', () => {
     expect(screen.getAllByText(qualifier).length).toBeGreaterThan(0);
   });
 
+  test('the list says when a cost is only a part', async () => {
+    const id = server.state.principals[0].id;
+    server.state.usage.principal = {
+      [id]: [
+        bucketOf({ priced_request_count: 1, virtual_cost_micros: 2_500_000 }),
+        bucketOf({ unpriced_request_count: 1 }),
+      ],
+    };
+    await openPage();
+    expect((await screen.findAllByText(/, 1 unpriced$/)).length).toBe(1);
+  });
+
   test('a known zero stays $0 without a qualifier', async () => {
     everything(bucketOf({ priced_request_count: 1 }));
     await openPage();
@@ -864,6 +876,29 @@ describe('cost', () => {
       expect(use.textContent).toContain('(40%) in the last day');
       expect(use.textContent).toContain('16 requests at once');
       expect(use.textContent).toContain('How many run at once is not recorded');
+    });
+
+    test('names what is missing from a cost that is only partly priced', async () => {
+      server.state.principals = [principalOf({ default_limits: caps })];
+      server.state.usage.none = {
+        all: [
+          bucketOf({ priced_request_count: 1, virtual_cost_micros: 4e6 }),
+          bucketOf({ request_count: 12, unpriced_request_count: 12 }),
+        ],
+      };
+      const { user } = await openPage();
+      const use = await region();
+      expect(await within(use).findByText('$4.00')).toBeDefined();
+      expect(use.textContent).toContain('(40%) in the last day, 12 unpriced');
+
+      await user.click(screen.getByRole('tab', { name: 'Policy' }));
+      await user.click(
+        await screen.findByRole('button', { name: 'Edit caps' }),
+      );
+      const first = within(screen.getByRole('group', { name: 'Cap 1' }));
+      expect(
+        await first.findByText(/^\$4\.00 used in the last day, 12 unpriced/),
+      ).toBeDefined();
     });
 
     test.each([

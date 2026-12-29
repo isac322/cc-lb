@@ -340,7 +340,14 @@ export function UpstreamLimits({
         : 'Loading spend'
       : use && isIndeterminatePricing(use.pricing_completeness)
         ? pricingQualifier(use)
-        : `${numbers.cost(use?.costMicros ?? 0)} ${words}`;
+        : [
+            `${numbers.cost(use?.costMicros ?? 0)} ${words}`,
+            use?.pricing_completeness === 'partial'
+              ? pricingQualifier(use)?.toLowerCase()
+              : null,
+          ]
+            .filter(Boolean)
+            .join(', ');
     return (
       <LogsLink
         target={{ upstream: upstream.id, range: shownRange }}

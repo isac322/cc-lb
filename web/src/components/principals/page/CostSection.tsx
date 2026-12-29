@@ -15,6 +15,7 @@ import {
 import { PROVIDER_FAMILIES, PROVIDER_LABELS } from '../../../lib/providers';
 import { type Principal, useUsage } from '../../../lib/queries';
 import type { TimePreset } from '../../../lib/timePresets';
+import { usageTotals } from '../../../lib/usageTotals';
 import { Settled } from '../../kit/Settled';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
@@ -26,7 +27,6 @@ import { CapUse } from './CapUse';
 import { type CostRow, CostTable } from './CostTable';
 import { plural, RANGE_LABEL, rangeStep } from './model';
 import { UsageRangeControl } from './UsageRangeControl';
-import { usageTotals } from './usageTotals';
 import { useUsageRange } from './useUsageRange';
 
 function Figure({

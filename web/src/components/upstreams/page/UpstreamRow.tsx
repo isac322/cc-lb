@@ -1,10 +1,13 @@
 import { windowLabel } from '../../../lib/api';
 import { faultNote } from '../../../lib/faultNote';
 import type { LimitName } from '../../../lib/limitNames';
+import { pricingQualifier } from '../../../lib/pricingCompleteness';
 import { isOAuthUpstreamKind } from '../../../lib/providers';
 import { formatQuotaPercent, isNearlyFull } from '../../../lib/quotaSeverity';
 import type { LimitView, UpstreamState } from '../../../lib/upstreamState';
+import type { UsageTotals } from '../../../lib/usageTotals';
 import { UsedPercent } from '../../kit/LimitRows';
+import { CostValue } from '../../ui/CostValue';
 import type { EntityListRowContent } from '../../ui/EntityList';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { cx, Skeleton } from '../../ui/primitives';
@@ -100,15 +103,15 @@ export function upstreamRow(
     type,
     limitsPending,
     limitsFailed,
-    spend,
+    used,
     credits,
   }: {
     /** From `upstreamTypeWords`: the plan, or how it signs in. */
     type: string;
     limitsPending: boolean;
     limitsFailed: boolean;
-    /** Formatted cost of the last 7 days, for API keys. */
-    spend: string | undefined;
+    /** Use of the last 7 days, for API keys. */
+    used: UsageTotals | undefined;
     /** Credits left on top of the plan, in words. */
     credits: string | null;
   },
@@ -123,6 +126,10 @@ export function upstreamRow(
     type,
     credits,
     payer ? `credits from ${payer.peer_name}` : null,
+    // The figure beside the name is a part of the cost only.
+    used?.pricing.pricing_completeness === 'partial'
+      ? pricingQualifier(used.pricing)?.toLowerCase()
+      : null,
   ].filter(Boolean);
   return {
     name: upstream.name,
@@ -139,9 +146,9 @@ export function upstreamRow(
     trailing: off ? (
       <span className="font-normal text-text-faint">Off</span>
     ) : !subscription ? (
-      spend && (
+      used && (
         <span title="Cost at list price, last 7 days">
-          {spend}
+          <CostValue micros={used.cost} pricing={used.pricing} />
           <span className="font-normal text-text-faint"> 7 days</span>
         </span>
       )

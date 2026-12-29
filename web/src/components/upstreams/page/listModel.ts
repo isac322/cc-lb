@@ -19,8 +19,12 @@ import {
   type UpstreamState,
 } from '../../../lib/upstreamState';
 import { upstreamTypeWords } from '../../../lib/upstreamType';
+import {
+  knownCost,
+  NO_USAGE,
+  type UsageTotals,
+} from '../../../lib/usageTotals';
 import type { UpstreamFacets, UpstreamSort } from './search';
-import type { Usage7d } from './usage7d';
 
 /** The limit with the most of it used, whatever its pace. */
 export function mostUsedLimit(state: UpstreamState): LimitView | null {
@@ -46,12 +50,13 @@ function compareByAttention(a: UpstreamState, b: UpstreamState): number {
 
 /** The orders of the list. API keys have no limit, so "Most used" is by cost. */
 export function upstreamOrders(
-  usage: ReadonlyMap<string, Usage7d> | undefined,
+  usage: ReadonlyMap<string, UsageTotals> | undefined,
 ): Record<UpstreamSort, (a: UpstreamState, b: UpstreamState) => number> {
   const spent = ({ upstream }: UpstreamState) =>
     isOAuthUpstreamKind(upstream.kind)
       ? 0
-      : (usage?.get(upstream.id)?.cost_usd_micros ?? 0);
+      : // Unknown prices last, as in the tables.
+        (knownCost(usage?.get(upstream.id) ?? NO_USAGE) ?? -1);
   return {
     attention: compareByAttention,
     usage: (a, b) =>
