@@ -4,10 +4,11 @@ name: ci
 # every pull request and the master ruleset can require it. A workflow-level
 # `paths-ignore` on pull_request would skip the whole workflow for docs-only
 # changes, leaving required checks pending forever. The `changes` job applies
-# the same docs-only ignore list instead, and the code jobs skip when every
-# changed file matches it. `CI gate` passes when each needed job succeeded, or
-# was skipped for a reason its own `if:` gives (docs-only change, not a pull
-# request, release-plz branch, non-release title), and fails otherwise.
+# the same docs-only ignore list instead, except for the documents that tests
+# read, and the code jobs skip when every changed file matches it. `CI gate`
+# passes when each needed job succeeded, or was skipped for a reason its own
+# `if:` gives (docs-only change, not a pull request, release-plz branch,
+# non-release title), and fails otherwise.
 #
 # Pushes to master and manual dispatch behave as before: push keeps its
 # `paths-ignore`, `changes` is skipped, and every code job runs.
@@ -64,6 +65,11 @@ jobs:
           while IFS= read -r path; do
             [ -n "$path" ] || continue
             case "$path" in
+              # Tests read these documents, so they count as code.
+              site/src/content/docs/getting-started/install.md|docs/runtime-management.md|docs/cc-lb-guide.html)
+                code=true
+                break
+                ;;
               *.md|docs/*|LICENSE|.gitignore|.editorconfig) ;;
               *)
                 code=true
@@ -642,6 +648,11 @@ jobs:
             while IFS= read -r path; do
               [ -n "$path" ] || continue
               case "$path" in
+                # Tests read these documents, so they count as code.
+                site/src/content/docs/getting-started/install.md|docs/runtime-management.md|docs/cc-lb-guide.html)
+                  code=true
+                  break 2
+                  ;;
                 *.md|docs/*|LICENSE|.gitignore|.editorconfig) ;;
                 *)
                   code=true
