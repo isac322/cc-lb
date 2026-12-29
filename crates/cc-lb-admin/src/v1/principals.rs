@@ -364,7 +364,7 @@ async fn refuse_changed_read_only_field(
         Ok(record) => record?,
         Err(error) => return Some(storage_error(error)),
     };
-    if record.deleted_at_unix_secs.is_some() || record.revision != expected_revision {
+    if record.revision != expected_revision {
         return None;
     }
     let message = if sent_id.is_some_and(|id| id != record.id) {

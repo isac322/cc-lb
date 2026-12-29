@@ -779,12 +779,24 @@ async fn update_refuses_changed_read_only_fields() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["name"], "renamed");
 
-    // A deleted or unknown principal answers as for any other update.
-    let (etag, _) = read_principal(&server, &path).await;
+    // A deleted principal takes other updates, but no change without effect.
+    let (etag, before) = read_principal(&server, &path).await;
     let (status, _, _) = server.client.delete(&path, &etag).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let deleted = patch(&server, &path, &etag, json!({ "name": "late" })).await;
-    assert_eq!(patch(&server, &path, &etag, disable.clone()).await, deleted);
+    let deleted = format!("W/\"{}\"", before["revision"].as_u64().unwrap() + 1);
+    server
+        .assert_field_refused(
+            "PATCH",
+            &path,
+            disable.clone(),
+            Some(&deleted),
+            Some("enabled"),
+        )
+        .await;
+    let (status, body) = patch(&server, &path, &etag, disable.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = patch(&server, &path, &deleted, json!({ "enabled": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let unknown = format!("/admin/v1/principals/{}", uuid::Uuid::new_v4());
     let (status, body) = patch(&server, &unknown, &etag, disable).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
