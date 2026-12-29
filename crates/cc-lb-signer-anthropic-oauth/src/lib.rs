@@ -44,7 +44,7 @@ pub struct AnthropicOAuthCachedState {
 pub type SharedAnthropicOAuthState = Arc<RwLock<AnthropicOAuthCachedState>>;
 
 pub use single_flight::{
-    ForcedRefreshGenerations, RefreshLocks, lock_for, new_forced_refresh_generations,
+    ForcedRefreshGenerations, RefreshLocks, RefreshSlot, lock_for, new_forced_refresh_generations,
     new_refresh_locks,
 };
 #[derive(Debug, thiserror::Error)]
@@ -235,8 +235,9 @@ where
             Ok(signed) => Ok(signed),
             Err(SignerError::ExpiredToken { .. }) => {
                 let upstream_key = self.upstream_id.to_string();
+                let requested_at = std::time::Instant::now();
                 let lock = single_flight::lock_for(&self.refresh_locks, "upstream", &upstream_key);
-                let _guard = lock.lock().await;
+                let mut slot = lock.lock().await;
 
                 match self.inner.build(&self.upstream).await {
                     Ok(rebuilt) => match rebuilt.sign(retry_shape.clone(), capability).await {
@@ -251,7 +252,12 @@ where
                     Err(error) => return Err(error),
                 }
 
-                if let Err(refresh_error) = self.refresh_handle.refresh_one(self.upstream_id).await
+                if let Err(refresh_error) = slot
+                    .refresh(
+                        requested_at,
+                        self.refresh_handle.refresh_one(self.upstream_id),
+                    )
+                    .await
                 {
                     tracing::warn!(
                         upstream_id = %self.upstream_id,
@@ -292,8 +298,9 @@ async fn refresh_or_rebuild_signer<Inner: LazyRefreshConfigurable + Clone>(
     upstream_id: Uuid,
 ) -> Result<Arc<dyn Signer>, SignerError> {
     let upstream_key = upstream_id.to_string();
+    let requested_at = std::time::Instant::now();
     let lock = single_flight::lock_for(refresh_locks, "upstream", &upstream_key);
-    let _guard = lock.lock().await;
+    let mut slot = lock.lock().await;
     // Re-check storage/builder under the per-upstream singleflight mutex before
     // calling refresh_one so concurrent waiters reuse request #1's new token.
     match inner.build(upstream).await {
@@ -301,7 +308,10 @@ async fn refresh_or_rebuild_signer<Inner: LazyRefreshConfigurable + Clone>(
         Err(SignerError::ExpiredToken { .. }) => {}
         Err(error) => return Err(error),
     }
-    if let Err(refresh_error) = refresh_handle.refresh_one(upstream_id).await {
+    if let Err(refresh_error) = slot
+        .refresh(requested_at, refresh_handle.refresh_one(upstream_id))
+        .await
+    {
         tracing::warn!(
             upstream_id = %upstream_id,
             reason = %refresh_error,
@@ -550,8 +560,9 @@ impl PersistedAnthropicOAuthSigner {
         &self,
     ) -> Result<(OAuthTokenBundle, Option<u64>), SignerError> {
         let upstream_key = self.upstream_id.to_string();
+        let requested_at = std::time::Instant::now();
         let lock = single_flight::lock_for(&self.refresh_locks, "upstream", &upstream_key);
-        let _guard = lock.lock().await;
+        let mut slot = lock.lock().await;
 
         let (oauth_token_generation, current) = self.load_current_tokens().await?;
         if self.storage_has_newer_usable_token(&current) {
@@ -584,8 +595,7 @@ impl PersistedAnthropicOAuthSigner {
                 .ok_or_else(|| SignerError::SigningFailed {
                     reason: "oauth refresh handle unavailable".to_owned(),
                 })?;
-        refresh_handle
-            .refresh_one(self.upstream_id)
+        slot.refresh(requested_at, refresh_handle.refresh_one(self.upstream_id))
             .await
             .map_err(|source| SignerError::SigningFailed {
                 reason: source.to_string(),
@@ -1594,6 +1604,155 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer refreshed-access-token")
         );
+    }
+
+    #[tokio::test]
+    async fn waiters_share_one_failed_refresh() {
+        /// Waits until `released` is closed, then fails.
+        struct FailOnRelease {
+            calls: AtomicU32,
+            released: tokio::sync::Semaphore,
+        }
+
+        #[async_trait]
+        impl LazyRefreshHandle for FailOnRelease {
+            async fn refresh_one(&self, _: Uuid) -> Result<(), LazyRefreshError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let _ = self.released.acquire().await;
+                Err(LazyRefreshError::Failed {
+                    reason: "token endpoint is down".to_owned(),
+                })
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum RefreshDuring {
+            /// A rejected long-lived token fails when the signer is built.
+            Build,
+            /// The token expires after the signer was built.
+            Sign,
+            /// The provider rejects a token that has not expired.
+            Unauthorized,
+        }
+
+        for case in [
+            RefreshDuring::Build,
+            RefreshDuring::Sign,
+            RefreshDuring::Unauthorized,
+        ] {
+            let clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
+            let store = Arc::new(MemoryUpstreamStore::default());
+            let record = create_upstream(&store, "primary").await;
+            let service = aead();
+            let ttl = 600;
+            let stored = store
+                .store_oauth_tokens(
+                    record.id,
+                    record.revision,
+                    encrypted_tokens(&service, record.id, now_secs(clock.as_ref()) + ttl),
+                    false,
+                )
+                .await
+                .unwrap();
+            if matches!(case, RefreshDuring::Build) {
+                let bundle = OAuthTokenBundle {
+                    never_refresh: true,
+                    ..stored
+                        .oauth_credentials
+                        .as_ref()
+                        .unwrap()
+                        .decrypt(&service, record.id.as_bytes())
+                        .unwrap()
+                };
+                store
+                    .store_oauth_tokens(
+                        record.id,
+                        stored.revision,
+                        EncryptedOAuthTokens::encrypt(&service, &bundle, record.id.as_bytes())
+                            .unwrap(),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .set_status(
+                        record.id,
+                        UpstreamStatusUpdate {
+                            last_apply_error: Some(Some("status_401".to_owned())),
+                            ..UpstreamStatusUpdate::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let handle = Arc::new(FailOnRelease {
+                calls: AtomicU32::new(0),
+                released: tokio::sync::Semaphore::new(0),
+            });
+            let factory = AnthropicOAuthSignerFactoryWithLazyRefresh::new(
+                AnthropicOAuthSignerFactory::for_upstream_name(
+                    store,
+                    service,
+                    "primary",
+                    clock.clone(),
+                ),
+                handle.clone(),
+                record.id,
+            )
+            .with_shared_refresh_state(new_refresh_locks(), new_forced_refresh_generations());
+            let upstream = Upstream::AnthropicDirect { base_url: None };
+            let signer = match case {
+                RefreshDuring::Build => None,
+                RefreshDuring::Sign | RefreshDuring::Unauthorized => {
+                    Some(factory.build(&upstream).await.expect("token is valid"))
+                }
+            };
+            if matches!(case, RefreshDuring::Sign) {
+                clock.advance_secs(ttl);
+            }
+            let fails = || {
+                let (factory, upstream, signer) =
+                    (factory.clone(), upstream.clone(), signer.clone());
+                async move {
+                    let Some(signer) = signer else {
+                        return factory.build(&upstream).await.is_err();
+                    };
+                    if matches!(case, RefreshDuring::Sign) {
+                        sign_request(signer.as_ref(), shaped_request())
+                            .await
+                            .is_err()
+                    } else {
+                        matches!(
+                            signer.on_unauthorized(&unauthorized_error()).await,
+                            RetryDecision::Fail
+                        )
+                    }
+                }
+            };
+
+            let mut requests = tokio::task::JoinSet::new();
+            for _ in 0..10 {
+                requests.spawn(fails());
+            }
+            // This runtime polls tasks in spawn order, so all ten requests wait for
+            // the first refresh when it is released.
+            let refresh = handle.clone();
+            requests.spawn(async move {
+                refresh.released.close();
+                true
+            });
+            while let Some(failed) = requests.join_next().await {
+                assert!(failed.unwrap(), "{case:?}");
+            }
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 1, "{case:?}");
+
+            assert!(fails().await, "{case:?}");
+            assert_eq!(
+                handle.calls.load(Ordering::SeqCst),
+                2,
+                "{case:?}: a later request starts its own refresh"
+            );
+        }
     }
 
     struct RefreshingLazyHandle {

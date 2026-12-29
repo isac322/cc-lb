@@ -68,7 +68,7 @@ async fn run_test(url: &str) -> Result<()> {
                 description: "test plugin".to_owned(),
                 usage: "test usage".to_owned(),
                 hook_metadata: Default::default(),
-                supported_slots: Vec::new(),
+                supported_slots: vec![PluginSlotKind::Router, PluginSlotKind::Shape],
             },
         )
         .await?;

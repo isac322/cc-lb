@@ -538,8 +538,12 @@ function useDialogBindings(
 const MODAL_BACKDROP_CLASS =
   'fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0';
 // Toasts rise above whatever carries `data-toast-clear` (kit/toastClearance).
-const MODAL_FOOTER_CLASS =
-  'px-5 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]';
+const MODAL_FOOTER_CLASS = cx(
+  'px-5 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]',
+  // A button that names a long object wraps beside Cancel, never past the edge.
+  '[&>button]:whitespace-normal [&>button]:wrap-anywhere md:[&>button]:max-w-3/4',
+  'sm:[&>button]:h-auto sm:[&>button]:py-1 lg:[&>button]:min-h-8',
+);
 const OVERLAY_CLOSE_CLASS =
   'inline-flex h-11 w-11 -mr-2 shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors press hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:control-disabled lg:-mr-1.5 lg:h-8 lg:w-8';
 
@@ -691,7 +695,7 @@ export function Modal({
           data-dialog-size={size}
           className={cx(
             'relative outline-none surface-overlay border-subtle',
-            'grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+            'grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden wrap-break-word',
             'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
             'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
             'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
@@ -825,7 +829,7 @@ export function ConfirmDialog({
           data-dialog-size={size}
           className={cx(
             'relative w-full max-h-[calc(100dvh-2rem)] md:max-h-[min(76dvh,38rem)] outline-none',
-            'surface-overlay border border-subtle rounded-lg grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+            'surface-overlay border border-subtle rounded-lg grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden wrap-break-word',
             'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
             'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
             'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
@@ -1738,7 +1742,7 @@ export function Drawer({
         initialFocus={initialFocus}
         {...dialog.content}
         className={cx(
-          'fixed z-50 flex w-full flex-col overflow-x-hidden surface-overlay border-subtle outline-none',
+          'fixed z-50 flex w-full flex-col overflow-x-hidden wrap-break-word surface-overlay border-subtle outline-none',
           'duration-200 ease-out',
           'motion-safe:transition-transform',
           'motion-reduce:transition-opacity motion-reduce:data-[ending-style]:opacity-0 motion-reduce:data-[starting-style]:opacity-0',

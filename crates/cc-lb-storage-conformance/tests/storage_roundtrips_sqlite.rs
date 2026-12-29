@@ -746,6 +746,10 @@ plugin_registry_sqlite_test!(
     insert_chain_entry_rejects_unknown_principal
 );
 plugin_registry_sqlite_test!(
+    plugin_registry_insert_chain_entry_rejects_unknown_plugin_sqlite,
+    insert_chain_entry_rejects_unknown_plugin
+);
+plugin_registry_sqlite_test!(
     plugin_registry_router_multi_entry_ordered_sqlite,
     router_multi_entry_ordered
 );
@@ -820,6 +824,18 @@ plugin_registry_sqlite_test!(
 plugin_registry_sqlite_test!(
     plugin_registry_default_chain_upgrade_slot_compat_sqlite,
     replace_wasm_entry_rejects_removing_default_template_slot
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_replace_rejects_removing_attached_router_slot_sqlite,
+    replace_wasm_entry_rejects_removing_attached_router_slot
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_replace_rejects_removing_attached_shape_slot_sqlite,
+    replace_wasm_entry_rejects_removing_attached_shape_slot
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_replace_repairs_entry_without_attached_slot_sqlite,
+    replace_wasm_entry_repairs_entry_without_attached_slot
 );
 
 #[test]

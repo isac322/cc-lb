@@ -130,7 +130,7 @@ function WhatItDoes({ plugin }: { plugin: PluginEntry }) {
                     : provider,
                 )
                 .join(', ')
-            : 'Not stated by the plugin'}
+            : 'None in this cc-lb version. Rebuild the plugin for it and upload it again.'}
         </Row>
         {meta && meta.examples.length > 0 ? (
           <Row label={meta.examples.length === 1 ? 'Example' : 'Examples'}>

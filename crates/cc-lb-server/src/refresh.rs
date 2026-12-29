@@ -37,6 +37,8 @@ use uuid::Uuid;
 use crate::dynamic_view_builder::Stores;
 
 mod muse;
+#[cfg(test)]
+pub(crate) mod test_endpoint;
 pub(crate) use muse::{MuseKeyRenewer, MuseRenewal};
 
 const LAZY_REFRESH_CONTENTION_WAIT_SECS: u64 = 60;
@@ -123,6 +125,97 @@ fn parse_oauth_refresh_lease(raw: &str) -> Option<ParsedOAuthRefreshLease> {
         }
         _ => None,
     }
+}
+
+/// Holder prefix of a lease nobody works under any more. It only blocks the next
+/// exchange until expiry. Builds without this marker read it as an ordinary holder.
+const RETAINED_LEASE_HOLDER_PREFIX: &str = "retained-";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OAuthRefreshLeaseState {
+    /// No lease, or an expired one: the next claim may exchange.
+    Free,
+    /// Some process may be exchanging the refresh token now.
+    Live,
+    /// The last exchange ended with an unknown outcome. Nobody exchanges before expiry.
+    Retained,
+}
+
+pub(crate) async fn read_oauth_refresh_lease_state(
+    meta: &dyn MetaStore,
+    upstream_id: Uuid,
+    now_unix_secs: u64,
+) -> StorageResult<OAuthRefreshLeaseState> {
+    let raw = meta
+        .get_meta_value(&oauth_refresh_lease_meta_key(upstream_id))
+        .await?;
+    Ok(match raw.as_deref().and_then(parse_oauth_refresh_lease) {
+        Some(ParsedOAuthRefreshLease::Held {
+            holder,
+            expires_at_unix_secs,
+            ..
+        }) if now_unix_secs < expires_at_unix_secs => {
+            if holder.starts_with(RETAINED_LEASE_HOLDER_PREFIX) {
+                OAuthRefreshLeaseState::Retained
+            } else {
+                OAuthRefreshLeaseState::Live
+            }
+        }
+        _ => OAuthRefreshLeaseState::Free,
+    })
+}
+
+fn retained_oauth_refresh_lease_token(lease_token: &str) -> Option<String> {
+    match parse_oauth_refresh_lease(lease_token)? {
+        ParsedOAuthRefreshLease::Held {
+            generation,
+            holder,
+            expires_at_unix_secs,
+        } => Some(format!(
+            "held:{generation}:{RETAINED_LEASE_HOLDER_PREFIX}{holder}:{expires_at_unix_secs}"
+        )),
+        ParsedOAuthRefreshLease::Idle { .. } => None,
+    }
+}
+
+/// Marks the lease of an exchange that ended with an unknown outcome. Generation
+/// and expiry stay as stored, so the lease blocks the next exchange as before.
+async fn mark_oauth_refresh_lease_retained(
+    meta: &dyn MetaStore,
+    upstream_id: Uuid,
+    lease_token: &str,
+) -> StorageResult<()> {
+    let Some(mut retained) = retained_oauth_refresh_lease_token(lease_token) else {
+        return Ok(());
+    };
+    let key = oauth_refresh_lease_meta_key(upstream_id);
+    let prefix = oauth_refresh_lease_fence_prefix(lease_token);
+    let mut expected = lease_token.to_owned();
+    // Try the exact token first, so the write serializes on the backend's per-key
+    // lock behind an in-flight renewal or commit. A renewal that did land, or one
+    // that did not, leaves the same holder with another expiry.
+    for _ in 0..=OAUTH_REFRESH_LEASE_CAS_ATTEMPTS {
+        if meta
+            .compare_and_put_meta_value(&key, Some(&expected), &retained)
+            .await?
+        {
+            return Ok(());
+        }
+        let Some(existing) = meta.get_meta_value(&key).await? else {
+            return Ok(());
+        };
+        if !existing.starts_with(&prefix) {
+            return Ok(());
+        }
+        let Some(next) = retained_oauth_refresh_lease_token(&existing) else {
+            return Ok(());
+        };
+        retained = next;
+        expected = existing;
+    }
+    Err(StorageError::Conflict {
+        message: "oauth refresh lease changed during every attempt to mark it".to_owned(),
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -382,6 +475,8 @@ trait OAuthLeaseController: Send + Sync + 'static {
         final_generation: u64,
     ) -> StorageResult<()>;
 
+    async fn mark_retained(&self, upstream_id: Uuid, lease_token: &str) -> StorageResult<()>;
+
     fn meta_key(&self, upstream_id: Uuid) -> Option<String>;
 }
 
@@ -406,6 +501,10 @@ impl OAuthLeaseController for MetaStoreLeaseController {
     ) -> StorageResult<()> {
         release_oauth_refresh_lease(self.0.as_ref(), upstream_id, lease_token, final_generation)
             .await
+    }
+
+    async fn mark_retained(&self, upstream_id: Uuid, lease_token: &str) -> StorageResult<()> {
+        mark_oauth_refresh_lease_retained(self.0.as_ref(), upstream_id, lease_token).await
     }
 
     fn meta_key(&self, upstream_id: Uuid) -> Option<String> {
@@ -440,6 +539,13 @@ impl OAuthLeaseController for ClaimGuardLeaseController {
         let lease = LazyRefreshFallbackLease::from_token(lease_token.to_owned());
         self.0
             .finish_fallback_claim(upstream_id, &lease, final_generation)
+            .await
+    }
+
+    async fn mark_retained(&self, upstream_id: Uuid, lease_token: &str) -> StorageResult<()> {
+        let lease = LazyRefreshFallbackLease::from_token(lease_token.to_owned());
+        self.0
+            .mark_fallback_claim_retained(upstream_id, &lease)
             .await
     }
 
@@ -825,28 +931,20 @@ impl ActiveOAuthRefreshLease {
         }
     }
 
-    async fn retire_heartbeat(&mut self) -> Option<u64> {
+    async fn retire_heartbeat(&mut self) -> Option<String> {
         self.released = true;
         self.stop_heartbeat.cancel();
         if let Some(handle) = self.heartbeat.take() {
             let _ = handle.await;
         }
         let mut guard = self.state.lock().await;
-        let expires_at = match &*guard {
+        match std::mem::replace(&mut *guard, LeaseHeartbeatState::Released) {
             LeaseHeartbeatState::Active(token)
             | LeaseHeartbeatState::Lost {
                 cleanup_token: token,
-            } => match parse_oauth_refresh_lease(token) {
-                Some(ParsedOAuthRefreshLease::Held {
-                    expires_at_unix_secs,
-                    ..
-                }) => Some(expires_at_unix_secs),
-                _ => None,
-            },
+            } => Some(token),
             LeaseHeartbeatState::Released => None,
-        };
-        *guard = LeaseHeartbeatState::Released;
-        expires_at
+        }
     }
 
     pub(crate) async fn mark_committed_and_released(&mut self) {
@@ -856,9 +954,28 @@ impl ActiveOAuthRefreshLease {
     /// Stops heartbeat renewals and disarms Drop cleanup without clearing the
     /// persisted `held:...` lease row so exclusive ownership holds until the
     /// existing TTL expires when a post-send failure leaves rotation uncertain.
+    /// Marks the row, so callers fail instead of waiting for a refresh that ended.
     /// Returns the lease expiry unix timestamp when a `held:...` token was held.
     pub(crate) async fn retire_without_release(mut self) -> Option<u64> {
-        self.retire_heartbeat().await
+        let token = self.retire_heartbeat().await?;
+        if let Err(error) = self
+            .controller
+            .mark_retained(self.upstream_id, &token)
+            .await
+        {
+            tracing::warn!(
+                error = %error,
+                upstream_id = %self.upstream_id,
+                "failed to mark oauth refresh lease as retained; requests wait until it expires",
+            );
+        }
+        match parse_oauth_refresh_lease(&token) {
+            Some(ParsedOAuthRefreshLease::Held {
+                expires_at_unix_secs,
+                ..
+            }) => Some(expires_at_unix_secs),
+            _ => None,
+        }
     }
 
     fn spawn_release(
@@ -1070,6 +1187,18 @@ pub trait LazyRefreshClaimGuard: Send + Sync {
         None
     }
 
+    async fn lease_state(
+        &self,
+        upstream_id: Uuid,
+        now_unix_secs: u64,
+    ) -> StorageResult<OAuthRefreshLeaseState>;
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        upstream_id: Uuid,
+        lease: &LazyRefreshFallbackLease,
+    ) -> StorageResult<()>;
+
     async fn finish_fallback_claim(
         &self,
         _upstream_id: Uuid,
@@ -1089,15 +1218,26 @@ pub enum LazyRefreshClaim {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LazyRefreshTaskState {
     Active,
+    /// The last attempt failed and the next one is not due yet.
+    RetryScheduled,
     Done,
-    TerminalFailure { reason: String },
+    TerminalFailure {
+        reason: String,
+    },
 }
 
 enum WaitGenerationOutcome {
     GenerationAdvanced,
     JobDoneWithoutAdvance,
-    JobTerminalFailure { reason: String },
-    TimedOut { reason: String },
+    JobTerminalFailure {
+        reason: String,
+    },
+    /// The last attempt failed and the next one is not due. This caller must not
+    /// start an exchange either.
+    NotDue,
+    TimedOut {
+        reason: String,
+    },
     Cancelled,
 }
 
@@ -1190,7 +1330,7 @@ impl LazyRefreshClaimGuard for ApalisLazyRefreshClaimGuard {
                 .adaptive_task_key_state(&canonical_key)
                 .await
                 .map_err(scheduler_claim_error)?,
-            AdaptiveTaskKeyState::Active
+            AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::RetryScheduled
         ) {
             return Ok(LazyRefreshClaim::Enqueued {
                 idempotency_key: canonical_key,
@@ -1278,6 +1418,22 @@ impl LazyRefreshClaimGuard for ApalisLazyRefreshClaimGuard {
         Some(oauth_refresh_lease_meta_key(upstream_id))
     }
 
+    async fn lease_state(
+        &self,
+        upstream_id: Uuid,
+        now_unix_secs: u64,
+    ) -> StorageResult<OAuthRefreshLeaseState> {
+        read_oauth_refresh_lease_state(self.meta.as_ref(), upstream_id, now_unix_secs).await
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        upstream_id: Uuid,
+        lease: &LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        mark_oauth_refresh_lease_retained(self.meta.as_ref(), upstream_id, lease.token()).await
+    }
+
     async fn finish_fallback_claim(
         &self,
         upstream_id: Uuid,
@@ -1306,6 +1462,7 @@ async fn apalis_lazy_refresh_task_state(
         AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::Missing => {
             Ok(LazyRefreshTaskState::Active)
         }
+        AdaptiveTaskKeyState::RetryScheduled => Ok(LazyRefreshTaskState::RetryScheduled),
         AdaptiveTaskKeyState::Done => Ok(LazyRefreshTaskState::Done),
         AdaptiveTaskKeyState::TerminalFailure => Ok(LazyRefreshTaskState::TerminalFailure {
             reason: "oauth refresh job failed permanently".to_owned(),
@@ -1704,7 +1861,28 @@ impl LazyRefresher {
                     .task_state(idempotency_key)
                     .await
                     .map_err(lazy_error)?;
-                if !matches!(task_state, LazyRefreshTaskState::Active) {
+                // Read after the job, so a retry that just started counts as live.
+                let lease_state = self
+                    .claim_guard
+                    .lease_state(upstream_id, unix_secs(self.clock.now()))
+                    .await
+                    .map_err(lazy_error)?;
+                let ended = match (task_state, lease_state) {
+                    (_, OAuthRefreshLeaseState::Retained)
+                    | (LazyRefreshTaskState::RetryScheduled, OAuthRefreshLeaseState::Free) => {
+                        Some(WaitGenerationOutcome::NotDue)
+                    }
+                    (LazyRefreshTaskState::Active | LazyRefreshTaskState::RetryScheduled, _) => {
+                        None
+                    }
+                    (LazyRefreshTaskState::Done, _) => {
+                        Some(WaitGenerationOutcome::JobDoneWithoutAdvance)
+                    }
+                    (LazyRefreshTaskState::TerminalFailure { reason }, _) => {
+                        Some(WaitGenerationOutcome::JobTerminalFailure { reason })
+                    }
+                };
+                if let Some(ended) = ended {
                     // The worker may have committed complete_refresh AND marked the task
                     // terminal between our generation read above and this task_state read.
                     // Re-read the generation so we observe its post-commit state before
@@ -1723,13 +1901,7 @@ impl LazyRefresher {
                     if post_terminal_generation > starting_generation {
                         return Ok(WaitGenerationOutcome::GenerationAdvanced);
                     }
-                    return Ok(match task_state {
-                        LazyRefreshTaskState::Done => WaitGenerationOutcome::JobDoneWithoutAdvance,
-                        LazyRefreshTaskState::TerminalFailure { reason } => {
-                            WaitGenerationOutcome::JobTerminalFailure { reason }
-                        }
-                        LazyRefreshTaskState::Active => unreachable!(),
-                    });
+                    return Ok(ended);
                 }
             }
 
@@ -1914,6 +2086,7 @@ impl LazyRefresher {
                     WaitGenerationOutcome::Cancelled => Err(LazyRefreshError::Failed {
                         reason: "oauth refresh cancelled".to_owned(),
                     }),
+                    WaitGenerationOutcome::NotDue => Err(refresh_not_due_error()),
                     WaitGenerationOutcome::JobTerminalFailure { reason } => {
                         self.run_exclusive_in_process_fallback(
                             upstream_id,
@@ -1962,6 +2135,7 @@ impl LazyRefresher {
             Claimed(LazyRefreshFallbackLease),
             GenerationAdvanced,
             Contended,
+            NotDue,
         }
 
         let mut attempt = 0usize;
@@ -2014,6 +2188,11 @@ impl LazyRefresher {
                 {
                     return Ok(PollFallback::Claimed(lease));
                 }
+                let lease_state = self
+                    .claim_guard
+                    .lease_state(upstream_id, unix_secs(self.clock.now()))
+                    .await
+                    .map_err(lazy_error)?;
                 if let Some(current_generation) = self
                     .stores
                     .upstreams
@@ -2024,7 +2203,12 @@ impl LazyRefresher {
                 {
                     return Ok(PollFallback::GenerationAdvanced);
                 }
-                Ok(PollFallback::Contended)
+                Ok(match lease_state {
+                    OAuthRefreshLeaseState::Retained => PollFallback::NotDue,
+                    OAuthRefreshLeaseState::Free | OAuthRefreshLeaseState::Live => {
+                        PollFallback::Contended
+                    }
+                })
             };
 
             let outcome = if attempt == 0 {
@@ -2058,6 +2242,7 @@ impl LazyRefresher {
             match outcome {
                 PollFallback::GenerationAdvanced => return Ok(()),
                 PollFallback::Claimed(lease) => break lease,
+                PollFallback::NotDue => return Err(refresh_not_due_error()),
                 PollFallback::Contended => {
                     attempt += 1;
                     let now = tokio::time::Instant::now();
@@ -2367,6 +2552,9 @@ pub enum RefreshError {
     ExistingReconnectRequired,
     #[error("oauth token endpoint request failed: {0}")]
     Http(String),
+    /// No connection was made, so the refresh token was never sent.
+    #[error("oauth token endpoint request failed: {0}")]
+    Connect(String),
     #[error("oauth token response parse failed: {0}")]
     Parse(cc_lb_oauth_protocol::TokenEndpointParseError),
     #[error("oauth refresh cancelled")]
@@ -2701,7 +2889,14 @@ async fn request_refresh(
         response = tokio::time::timeout(http.timeout, http.client.request(request)) => {
             response
                 .map_err(|_| RefreshError::Http("request timed out".to_owned()))?
-                .map_err(|error| RefreshError::Http(error.to_string()))?
+                .map_err(|error| {
+                    // Set only before the client hands the request to a connection.
+                    if error.is_connect() {
+                        RefreshError::Connect(error.to_string())
+                    } else {
+                        RefreshError::Http(error.to_string())
+                    }
+                })?
         }
     };
     let status = response.status();
@@ -2808,7 +3003,7 @@ fn reason_for(error: &RefreshError) -> String {
         RefreshError::Status(status) => format!("status_{}", status.as_u16()),
         RefreshError::RefreshTokenExpired => "refresh_token_expired".to_owned(),
         RefreshError::ExistingReconnectRequired => "reauthorization_required".to_owned(),
-        RefreshError::Http(_) => "network".to_owned(),
+        RefreshError::Http(_) | RefreshError::Connect(_) => "network".to_owned(),
         RefreshError::Parse(_) => "parse".to_owned(),
         RefreshError::Cancelled => "cancelled".to_owned(),
         RefreshError::LeaseLost => "lease_lost".to_owned(),
@@ -2838,6 +3033,12 @@ fn lazy_refresh_error(error: RefreshError) -> LazyRefreshError {
 fn lazy_error(error: StorageError) -> LazyRefreshError {
     LazyRefreshError::Failed {
         reason: error.to_string(),
+    }
+}
+
+fn refresh_not_due_error() -> LazyRefreshError {
+    LazyRefreshError::Failed {
+        reason: "last oauth refresh failed; the next attempt is not due yet".to_owned(),
     }
 }
 
@@ -3039,6 +3240,22 @@ mod tests {
                 Ok(LazyRefreshClaim::Enqueued {
                     idempotency_key: "done:no-bump".to_owned(),
                 })
+            }
+
+            async fn lease_state(
+                &self,
+                _upstream_id: Uuid,
+                _now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                Ok(super::OAuthRefreshLeaseState::Free)
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                _upstream_id: Uuid,
+                _lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                Ok(())
             }
 
             async fn complete_and_bump_generation(
@@ -3791,6 +4008,14 @@ mod tests {
                 Ok(())
             }
 
+            async fn mark_retained(
+                &self,
+                _upstream_id: Uuid,
+                _lease_token: &str,
+            ) -> StorageResult<()> {
+                Ok(())
+            }
+
             fn meta_key(&self, upstream_id: Uuid) -> Option<String> {
                 Some(super::oauth_refresh_lease_meta_key(upstream_id))
             }
@@ -3815,6 +4040,14 @@ mod tests {
                 _upstream_id: Uuid,
                 _lease_token: &str,
                 _final_generation: u64,
+            ) -> StorageResult<()> {
+                Ok(())
+            }
+
+            async fn mark_retained(
+                &self,
+                _upstream_id: Uuid,
+                _lease_token: &str,
             ) -> StorageResult<()> {
                 Ok(())
             }
@@ -4015,6 +4248,24 @@ mod tests {
                         expected_generation,
                         now_unix_secs,
                     )
+                    .await
+            }
+
+            async fn lease_state(
+                &self,
+                upstream_id: Uuid,
+                now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                self.inner.lease_state(upstream_id, now_unix_secs).await
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                upstream_id: Uuid,
+                lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                self.inner
+                    .mark_fallback_claim_retained(upstream_id, lease)
                     .await
             }
 
@@ -4339,125 +4590,438 @@ mod tests {
         Ok(())
     }
 
+    /// Every state of the refresh job crossed with every state of the lease, one
+    /// request each, no worker.
     #[tokio::test]
-    async fn lazy_refresher_keeps_waiting_when_recovery_job_reschedules_from_running_to_pending()
+    async fn refresh_waits_only_while_an_exchange_runs_or_is_due()
     -> Result<(), Box<dyn std::error::Error>> {
-        use tokio::sync::watch;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Expected {
+            FailNow,
+            WaitThenFail,
+            ExchangeNow,
+            WaitThenExchange,
+        }
+        use Expected::{ExchangeNow, FailNow, WaitThenExchange, WaitThenFail};
 
-        struct ObservingRescheduleClaims {
-            inner: super::ApalisLazyRefreshClaimGuard,
-            active_count: watch::Sender<usize>,
+        #[derive(Clone, Copy)]
+        enum Key {
+            Canonical,
+            Watchdog,
+            Bridge,
+        }
+        use Key::{Bridge, Canonical, Watchdog};
+
+        // Job rows as (key, status, attempts, seconds until due), then what a request
+        // does while the lease is free, live, and retained.
+        type Row = (Key, &'static str, i64, i64);
+        let jobs: [(&[Row], [Expected; 3]); 11] = [
+            (&[], [WaitThenExchange, WaitThenFail, FailNow]),
+            (
+                &[(Canonical, "Pending", 0, 600)],
+                [WaitThenExchange, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Pending", 1, -1)],
+                [WaitThenExchange, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Queued", 1, 0)],
+                [WaitThenExchange, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Running", 1, 0)],
+                [WaitThenExchange, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Pending", 1, 600)],
+                [FailNow, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Killed", 5, 0), (Watchdog, "Pending", 1, 600)],
+                [FailNow, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Killed", 5, 0), (Bridge, "Pending", 1, 600)],
+                [FailNow, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Done", 1, 0), (Bridge, "Running", 1, 0)],
+                [WaitThenExchange, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Done", 1, 0)],
+                [ExchangeNow, WaitThenFail, FailNow],
+            ),
+            (
+                &[(Canonical, "Killed", 5, 0)],
+                [ExchangeNow, WaitThenFail, FailNow],
+            ),
+        ];
+        // Stored lease as (holder, seconds until expiry), and its column above.
+        let leases: [(Option<(&str, i64)>, usize); 6] = [
+            (None, 0),
+            (Some(("idle", 0)), 0),
+            (Some(("other", 0)), 0),
+            (Some(("retained-other", 0)), 0),
+            (Some(("other", 90)), 1),
+            (Some(("retained-other", 90)), 2),
+        ];
+
+        let mut wrong = Vec::new();
+        for (rows, by_lease) in jobs {
+            for (lease, column) in leases {
+                let expected = by_lease[column];
+                let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
+                let (upstream_id, generation, job, canonical_key) =
+                    fixture.create_upstream_with_refresh_job().await?;
+                let now = i64::try_from(cc_lb_clock::unix_secs(fixture.clock.now()))?;
+                let watchdog_key = format!("{canonical_key}:watchdog:1");
+                let bridge_key = format!("{canonical_key}:bridge:1");
+                for (key, status, attempts, due_in_secs) in rows {
+                    let key = match key {
+                        Canonical => &canonical_key,
+                        Watchdog => &watchdog_key,
+                        Bridge => &bridge_key,
+                    };
+                    fixture
+                        .store_refresh_job(&job, key, status, *attempts, *due_in_secs)
+                        .await?;
+                }
+                if let Some((holder, expires_in_secs)) = lease {
+                    let value = match holder {
+                        "idle" => format!("idle:{generation}"),
+                        holder => format!("held:{generation}:{holder}:{}", now + expires_in_secs),
+                    };
+                    assert!(
+                        fixture
+                            .storage
+                            .compare_and_put_meta_value(
+                                &super::oauth_refresh_lease_meta_key(upstream_id),
+                                None,
+                                &value,
+                            )
+                            .await?
+                    );
+                }
+                let parked_until = fixture.pending_run_at().await?;
+
+                // A request that must not wait gets a budget it could never use up here.
+                let waits = matches!(expected, WaitThenFail | WaitThenExchange);
+                let budget = if waits {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(60)
+                };
+                let refresher = fixture.lazy_refresher(
+                    Arc::new(super::ApalisLazyRefreshClaimGuard::new(
+                        fixture.scheduler_backend.clone(),
+                        fixture.storage.clone(),
+                    )),
+                    LazyRefreshContentionConfig::for_tests(budget, Duration::from_millis(5)),
+                );
+                let started = std::time::Instant::now();
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    refresher.refresh_one(upstream_id),
+                )
+                .await;
+                let waited = started.elapsed() >= budget;
+                let calls = fixture.refresh_call_count();
+                let actual = match (&outcome, waited, calls) {
+                    (Ok(Err(_)), false, 0) => Some(FailNow),
+                    (Ok(Err(_)), true, 0) => Some(WaitThenFail),
+                    (Ok(Ok(())), false, 1) => Some(ExchangeNow),
+                    (Ok(Ok(())), true, 1) => Some(WaitThenExchange),
+                    _ => None,
+                };
+                let states = rows
+                    .iter()
+                    .map(|(_, status, attempts, due)| format!("{status}/{attempts}/{due}"))
+                    .collect::<Vec<_>>();
+                if actual != Some(expected) {
+                    wrong.push(format!(
+                        "{states:?} with lease {lease:?}: expected {expected:?}, got {outcome:?} after {calls} exchanges"
+                    ));
+                }
+                // An attempted job keeps its schedule, whatever requests do.
+                if rows.iter().any(|(_, _, attempts, _)| *attempts > 0) && calls == 0 {
+                    assert_eq!(
+                        fixture.pending_run_at().await?,
+                        parked_until,
+                        "{states:?} with lease {lease:?}"
+                    );
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retained_lease_blocks_every_exchange_until_it_expires()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
+        let storage = fixture.storage.as_ref();
+        let upstream_id = Uuid::new_v4();
+        let key = super::oauth_refresh_lease_meta_key(upstream_id);
+        let now = cc_lb_clock::unix_secs(fixture.clock.now());
+        let lease = super::try_acquire_oauth_refresh_lease_with_holder(
+            storage,
+            upstream_id,
+            7,
+            "holder",
+            now,
+        )
+        .await?
+        .ok_or("lease is free")?;
+        assert_eq!(
+            super::read_oauth_refresh_lease_state(storage, upstream_id, now).await?,
+            super::OAuthRefreshLeaseState::Live
+        );
+
+        super::mark_oauth_refresh_lease_retained(storage, upstream_id, &lease.token).await?;
+
+        // Same number of fields, generation, and expiry: a build that does not know the
+        // marker reads an ordinary holder and stays away as well.
+        let retained = format!("held:7:retained-holder:{}", now + 90);
+        assert_eq!(
+            storage.get_meta_value(&key).await?.as_deref(),
+            Some(retained.as_str())
+        );
+        for at in [now, now + 89] {
+            assert_eq!(
+                super::read_oauth_refresh_lease_state(storage, upstream_id, at).await?,
+                super::OAuthRefreshLeaseState::Retained
+            );
+            assert_eq!(
+                super::try_acquire_oauth_refresh_lease(storage, upstream_id, 7, at).await?,
+                None
+            );
+        }
+
+        // The former holder can neither renew nor release it any more.
+        assert_eq!(
+            super::renew_oauth_refresh_lease(storage, upstream_id, &lease.token, now + 30).await?,
+            None
+        );
+        super::release_oauth_refresh_lease(storage, upstream_id, &lease.token, 7).await?;
+        assert_eq!(
+            storage.get_meta_value(&key).await?.as_deref(),
+            Some(retained.as_str())
+        );
+
+        assert_eq!(
+            super::read_oauth_refresh_lease_state(storage, upstream_id, now + 90).await?,
+            super::OAuthRefreshLeaseState::Free
+        );
+        assert!(
+            super::try_acquire_oauth_refresh_lease(storage, upstream_id, 7, now + 90)
+                .await?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_marked_retained_while_its_renewal_is_in_flight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        /// Never answers a renewal, after storing it or without storing it.
+        struct UnansweredRenewal {
+            inner: super::MetaStoreLeaseController,
+            stores_renewal: bool,
+            renewing: watch::Sender<bool>,
         }
 
         #[async_trait::async_trait]
-        impl super::LazyRefreshClaimGuard for ObservingRescheduleClaims {
-            async fn begin_refresh(
+        impl super::OAuthLeaseController for UnansweredRenewal {
+            async fn renew(
                 &self,
                 upstream_id: Uuid,
-                holder: &str,
-                expires_at_unix_secs: u64,
+                current_token: &str,
                 now_unix_secs: u64,
-            ) -> StorageResult<super::LazyRefreshClaim> {
-                self.inner
-                    .begin_refresh(upstream_id, holder, expires_at_unix_secs, now_unix_secs)
-                    .await
-            }
-
-            async fn begin_refresh_for_generation(
-                &self,
-                upstream_id: Uuid,
-                holder: &str,
-                expires_at_unix_secs: u64,
-                expected_generation: u64,
-                now_unix_secs: u64,
-            ) -> StorageResult<super::LazyRefreshClaim> {
-                self.inner
-                    .begin_refresh_for_generation(
-                        upstream_id,
-                        holder,
-                        expires_at_unix_secs,
-                        expected_generation,
-                        now_unix_secs,
-                    )
-                    .await
-            }
-
-            async fn complete_and_bump_generation(
-                &self,
-                upstream_id: Uuid,
-                holder: &str,
-                generation: u64,
-            ) -> StorageResult<bool> {
-                self.inner
-                    .complete_and_bump_generation(upstream_id, holder, generation)
-                    .await
-            }
-
-            async fn release_if_holder(
-                &self,
-                upstream_id: Uuid,
-                holder: &str,
-            ) -> StorageResult<bool> {
-                self.inner.release_if_holder(upstream_id, holder).await
-            }
-
-            async fn task_state(
-                &self,
-                idempotency_key: &str,
-            ) -> StorageResult<super::LazyRefreshTaskState> {
-                let state = self.inner.task_state(idempotency_key).await?;
-                if matches!(state, super::LazyRefreshTaskState::Active) {
-                    let _ = self.active_count.send_modify(|count| *count += 1);
+            ) -> StorageResult<Option<String>> {
+                if self.stores_renewal {
+                    self.inner
+                        .renew(upstream_id, current_token, now_unix_secs)
+                        .await?;
                 }
-                Ok(state)
+                self.renewing.send_replace(true);
+                std::future::pending().await
             }
 
-            async fn try_claim_fallback(
+            async fn release(
                 &self,
                 upstream_id: Uuid,
-                holder: &str,
-                idempotency_key: &str,
-                generation: u64,
-                now_unix_secs: u64,
-            ) -> StorageResult<Option<super::LazyRefreshFallbackLease>> {
-                self.inner
-                    .try_claim_fallback(
-                        upstream_id,
-                        holder,
-                        idempotency_key,
-                        generation,
-                        now_unix_secs,
-                    )
-                    .await
-            }
-
-            async fn renew_fallback_claim(
-                &self,
-                upstream_id: Uuid,
-                lease: &super::LazyRefreshFallbackLease,
-                now_unix_secs: u64,
-            ) -> StorageResult<Option<super::LazyRefreshFallbackLease>> {
-                self.inner
-                    .renew_fallback_claim(upstream_id, lease, now_unix_secs)
-                    .await
-            }
-
-            fn fallback_lease_meta_key(&self, upstream_id: Uuid) -> Option<String> {
-                self.inner.fallback_lease_meta_key(upstream_id)
-            }
-
-            async fn finish_fallback_claim(
-                &self,
-                upstream_id: Uuid,
-                lease: &super::LazyRefreshFallbackLease,
+                lease_token: &str,
                 final_generation: u64,
             ) -> StorageResult<()> {
                 self.inner
-                    .finish_fallback_claim(upstream_id, lease, final_generation)
+                    .release(upstream_id, lease_token, final_generation)
                     .await
+            }
+
+            async fn mark_retained(
+                &self,
+                upstream_id: Uuid,
+                lease_token: &str,
+            ) -> StorageResult<()> {
+                self.inner.mark_retained(upstream_id, lease_token).await
+            }
+
+            fn meta_key(&self, upstream_id: Uuid) -> Option<String> {
+                self.inner.meta_key(upstream_id)
             }
         }
 
+        for stores_renewal in [false, true] {
+            let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
+            let upstream_id = Uuid::new_v4();
+            let clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
+            let claimed_at = cc_lb_clock::unix_secs(clock.now());
+            let lease = super::try_acquire_oauth_refresh_lease_with_holder(
+                fixture.storage.as_ref(),
+                upstream_id,
+                1,
+                "holder",
+                claimed_at,
+            )
+            .await?
+            .ok_or("lease is free")?;
+            clock.advance(Duration::from_secs(20));
+            let (renewing, mut renewal_started) = watch::channel(false);
+            let mut active = super::ActiveOAuthRefreshLease::start_with_controller_for_tests(
+                Arc::new(UnansweredRenewal {
+                    inner: super::MetaStoreLeaseController(fixture.storage.clone()),
+                    stores_renewal,
+                    renewing,
+                }),
+                clock.clone(),
+                CancellationToken::new(),
+                upstream_id,
+                lease.token,
+                1,
+                Duration::from_millis(1),
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+            );
+            active.mark_provider_exchange_started();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                renewal_started.wait_for(|started| *started),
+            )
+            .await??;
+
+            active.retire_without_release().await;
+
+            let stored_expiry = claimed_at + 90 + if stores_renewal { 20 } else { 0 };
+            assert_eq!(
+                fixture
+                    .storage
+                    .get_meta_value(&super::oauth_refresh_lease_meta_key(upstream_id))
+                    .await?,
+                Some(format!("held:1:retained-holder:{stored_expiry}")),
+                "renewal stored: {stores_renewal}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_waiter_takes_a_live_peers_token_or_fails_once_the_peer_gives_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for peer_succeeds in [true, false] {
+            let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
+            let (upstream_id, generation, job, key) =
+                fixture.create_upstream_with_refresh_job().await?;
+            fixture
+                .store_refresh_job(&job, &key, "Pending", 1, 600)
+                .await?;
+            let now = cc_lb_clock::unix_secs(fixture.clock.now());
+            let lease = super::try_acquire_oauth_refresh_lease(
+                fixture.storage.as_ref(),
+                upstream_id,
+                generation,
+                now,
+            )
+            .await?
+            .ok_or("lease is free")?;
+            let mut peer = super::ActiveOAuthRefreshLease::start(
+                fixture.storage.clone(),
+                fixture.clock.clone(),
+                CancellationToken::new(),
+                lease,
+                generation,
+            );
+            peer.mark_provider_exchange_started();
+
+            let (polls, mut polled) = watch::channel(0usize);
+            let refresher = fixture.lazy_refresher(
+                Arc::new(ObservedClaims {
+                    inner: super::ApalisLazyRefreshClaimGuard::new(
+                        fixture.scheduler_backend.clone(),
+                        fixture.storage.clone(),
+                    ),
+                    polls,
+                }),
+                LazyRefreshContentionConfig::for_tests(
+                    Duration::from_secs(60),
+                    Duration::from_millis(5),
+                ),
+            );
+            let waiter = tokio::spawn(async move { refresher.refresh_one(upstream_id).await });
+            tokio::time::timeout(Duration::from_secs(5), polled.wait_for(|count| *count >= 2))
+                .await??;
+            assert!(!waiter.is_finished());
+
+            if peer_succeeds {
+                let tokens = EncryptedOAuthTokens::encrypt(
+                    fixture.aead.as_ref(),
+                    &OAuthTokenBundle {
+                        oauth_profile: Default::default(),
+                        access_token: "sk-ant-oat01-peer".to_owned(),
+                        refresh_token: "sk-ant-ort01-peer".to_owned(),
+                        expires_at_unix_secs: now + 3_600,
+                        refresh_token_expires_at_unix_secs: None,
+                        account_id: None,
+                        project_id: None,
+                        scopes: vec!["messages".to_owned()],
+                        never_refresh: false,
+                        muse: None,
+                    },
+                    upstream_id.as_bytes(),
+                )?;
+                let fence = peer
+                    .fence()
+                    .await
+                    .map_err(|()| "peer owns the lease")?
+                    .ok_or("lease is stored")?;
+                fixture
+                    .storage
+                    .complete_refresh_fenced(upstream_id, Uuid::new_v4(), tokens, &fence)
+                    .await?;
+                peer.mark_committed_and_released().await;
+            } else {
+                peer.retire_without_release().await;
+            }
+
+            let outcome = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
+            if peer_succeeds {
+                outcome?;
+            } else {
+                assert_eq!(
+                    outcome.expect_err("nobody refreshes any more").to_string(),
+                    super::refresh_not_due_error().to_string()
+                );
+            }
+            assert_eq!(fixture.refresh_call_count(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lazy_refresher_fails_without_exchange_when_recovery_job_is_rescheduled()
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
         let upstream_id = fixture.create_oauth_upstream().await;
         let record = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream_id)
@@ -4524,35 +5088,35 @@ mod tests {
         .await?
         .ok_or("worker_lease must succeed")?;
 
-        let (active_tx, mut active_rx) = watch::channel(0usize);
+        let (polls, mut polled) = watch::channel(0usize);
         let base_guard = super::ApalisLazyRefreshClaimGuard::new(
             fixture.scheduler_backend.clone(),
             fixture.storage.clone(),
         );
-        let observer = Arc::new(ObservingRescheduleClaims {
+        let observer = Arc::new(ObservedClaims {
             inner: base_guard.clone(),
-            active_count: active_tx,
+            polls,
         });
         let refresher = fixture.lazy_refresher(
             observer,
             LazyRefreshContentionConfig::for_tests(
-                Duration::from_secs(2),
+                Duration::from_secs(60),
                 Duration::from_millis(5),
             ),
         );
 
         let wait_task = tokio::spawn(async move { refresher.refresh_one(upstream_id).await });
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            active_rx.wait_for(|&count| count >= 1),
-        )
-        .await??;
+        // The second poll proves that the caller waits while the recovery job runs.
+        tokio::time::timeout(Duration::from_secs(5), polled.wait_for(|count| *count >= 2))
+            .await??;
 
         // Reschedule the recovery job from Running back to retryable Pending AND release the lease.
+        // The scheduler compares `run_at` with real time.
+        let retry_at = i64::try_from(cc_lb_clock::unix_secs(cc_lb_clock::SystemClock.now()) + 600)?;
         sqlx::query(
             "UPDATE Jobs SET status = 'Pending', attempts = 1, max_attempts = 5, lock_by = NULL, lock_at = NULL, run_at = ?1 WHERE idempotency_key = ?2",
         )
-        .bind(i64::try_from(now + 30)?)
+        .bind(retry_at)
         .bind(&recovery_key)
         .execute(&fixture.scheduler_pool)
         .await?;
@@ -4564,49 +5128,24 @@ mod tests {
         )
         .await?;
 
-        let after_reschedule = *active_rx.borrow();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            active_rx.wait_for(|&count| count > after_reschedule),
-        )
-        .await??;
-        assert!(!wait_task.is_finished());
-        assert_eq!(fixture.refresh_call_count(), 0);
         assert_eq!(
-            base_guard.task_state(&canonical_key).await?,
-            super::LazyRefreshTaskState::Active
+            tokio::time::timeout(Duration::from_secs(5), wait_task)
+                .await??
+                .expect_err("the retry is not due")
+                .to_string(),
+            super::refresh_not_due_error().to_string()
         );
-        assert_eq!(
-            base_guard.task_state(&recovery_key).await?,
-            super::LazyRefreshTaskState::Active
-        );
-
-        let tokens_gen2 = EncryptedOAuthTokens::encrypt(
-            fixture.aead.as_ref(),
-            &OAuthTokenBundle {
-                oauth_profile: Default::default(),
-                access_token: "sk-ant-oat01-resched-2".to_owned(),
-                refresh_token: "sk-ant-ort01-resched-2".to_owned(),
-                expires_at_unix_secs: now + 3_600,
-                refresh_token_expires_at_unix_secs: None,
-                account_id: None,
-                project_id: None,
-                scopes: vec!["messages".to_owned()],
-                never_refresh: false,
-                muse: None,
-            },
-            upstream_id.as_bytes(),
-        )?;
-        fixture
-            .storage
-            .complete_refresh(upstream_id, Uuid::new_v4(), tokens_gen2)
-            .await?;
-        sqlx::query("UPDATE Jobs SET status = 'Done', done_at = ?1 WHERE idempotency_key = ?2")
-            .bind(i64::try_from(now)?)
+        for key in [&canonical_key, &recovery_key] {
+            assert_eq!(
+                base_guard.task_state(key).await?,
+                super::LazyRefreshTaskState::RetryScheduled
+            );
+        }
+        let run_at: i64 = sqlx::query_scalar("SELECT run_at FROM Jobs WHERE idempotency_key = ?1")
             .bind(&recovery_key)
-            .execute(&fixture.scheduler_pool)
+            .fetch_one(&fixture.scheduler_pool)
             .await?;
-        wait_task.await??;
+        assert_eq!(run_at, retry_at);
         assert_eq!(fixture.refresh_call_count(), 0);
         Ok(())
     }
@@ -4652,6 +5191,24 @@ mod tests {
                         expected_generation,
                         now_unix_secs,
                     )
+                    .await
+            }
+
+            async fn lease_state(
+                &self,
+                upstream_id: Uuid,
+                now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                self.inner.lease_state(upstream_id, now_unix_secs).await
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                upstream_id: Uuid,
+                lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                self.inner
+                    .mark_fallback_claim_retained(upstream_id, lease)
                     .await
             }
 
@@ -4732,6 +5289,24 @@ mod tests {
                         expected_generation,
                         now_unix_secs,
                     )
+                    .await
+            }
+
+            async fn lease_state(
+                &self,
+                upstream_id: Uuid,
+                now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                self.inner.lease_state(upstream_id, now_unix_secs).await
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                upstream_id: Uuid,
+                lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                self.inner
+                    .mark_fallback_claim_retained(upstream_id, lease)
                     .await
             }
 
@@ -4939,6 +5514,24 @@ mod tests {
                         expected_generation,
                         now_unix_secs,
                     )
+                    .await
+            }
+
+            async fn lease_state(
+                &self,
+                upstream_id: Uuid,
+                now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                self.inner.lease_state(upstream_id, now_unix_secs).await
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                upstream_id: Uuid,
+                lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                self.inner
+                    .mark_fallback_claim_retained(upstream_id, lease)
                     .await
             }
 
@@ -5307,35 +5900,12 @@ mod tests {
     async fn setup_killed_oauth_job_fixture()
     -> Result<(LazyRefreshFixture, Uuid, u64), Box<dyn std::error::Error>> {
         let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
-        let upstream_id = fixture.create_oauth_upstream().await;
-        let record = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream_id)
-            .await?
-            .ok_or("missing upstream")?;
-        let bundle = super::oauth_token_bundle(&record, fixture.aead.as_ref())
-            .map_err(|e| format!("{e}"))?;
-        let now = cc_lb_clock::unix_secs(fixture.clock.now());
-        let job = cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob::for_credential(
-            upstream_id,
-            record.oauth_token_generation,
-            bundle.expires_at_unix_secs,
-        );
-        let key = job
-            .generation_idempotency_key(record.oauth_token_generation, bundle.expires_at_unix_secs);
+        let (upstream_id, generation, job, key) =
+            fixture.create_upstream_with_refresh_job().await?;
         fixture
-            .scheduler_backend
-            .push_adaptive_task(cc_lb_scheduler::worker::SchedulerPushTask {
-                args: cc_lb_scheduler::worker::AdaptiveJob::OAuthRefresh(job),
-                idempotency_key: Some(key.clone()),
-                run_at_unix_secs: Some(now),
-                max_attempts: None,
-            })
+            .store_refresh_job(&job, &key, "Killed", 5, 0)
             .await?;
-        sqlx::query("UPDATE Jobs SET status = 'Killed', done_at = ?1 WHERE idempotency_key = ?2")
-            .bind(i64::try_from(now)?)
-            .bind(&key)
-            .execute(&fixture.scheduler_pool)
-            .await?;
-        Ok((fixture, upstream_id, record.oauth_token_generation))
+        Ok((fixture, upstream_id, generation))
     }
 
     #[tokio::test]
@@ -5432,6 +6002,24 @@ mod tests {
                         expected_generation,
                         now_unix_secs,
                     )
+                    .await
+            }
+
+            async fn lease_state(
+                &self,
+                upstream_id: Uuid,
+                now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                self.inner.lease_state(upstream_id, now_unix_secs).await
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                upstream_id: Uuid,
+                lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                self.inner
+                    .mark_fallback_claim_retained(upstream_id, lease)
                     .await
             }
 
@@ -5728,6 +6316,24 @@ mod tests {
                     .await
             }
 
+            async fn lease_state(
+                &self,
+                upstream_id: Uuid,
+                now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                self.0.lease_state(upstream_id, now_unix_secs).await
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                upstream_id: Uuid,
+                lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                self.0
+                    .mark_fallback_claim_retained(upstream_id, lease)
+                    .await
+            }
+
             async fn complete_and_bump_generation(
                 &self,
                 _upstream_id: Uuid,
@@ -5975,6 +6581,24 @@ mod tests {
                         expected_generation,
                         now_unix_secs,
                     )
+                    .await
+            }
+
+            async fn lease_state(
+                &self,
+                upstream_id: Uuid,
+                now_unix_secs: u64,
+            ) -> StorageResult<super::OAuthRefreshLeaseState> {
+                self.inner.lease_state(upstream_id, now_unix_secs).await
+            }
+
+            async fn mark_fallback_claim_retained(
+                &self,
+                upstream_id: Uuid,
+                lease: &super::LazyRefreshFallbackLease,
+            ) -> StorageResult<()> {
+                self.inner
+                    .mark_fallback_claim_retained(upstream_id, lease)
                     .await
             }
 
@@ -7712,7 +8336,14 @@ mod tests {
             .get_meta_value(&lease_key)
             .await?
             .ok_or("expected held lease to remain after post-send shutdown cancellation")?;
-        assert_eq!(retained, held_before);
+        assert_eq!(
+            retained,
+            held_before.replacen(
+                &format!("held:{starting_generation}:"),
+                &format!("held:{starting_generation}:retained-"),
+                1
+            )
+        );
 
         // A second claimant on another replica observes the retained lease and never re-sends.
         let peer = build_refresher(CancellationToken::new(), Duration::from_millis(40));
@@ -7734,6 +8365,87 @@ mod tests {
         assert!(direct_claim.is_none());
 
         fixture.release_refresh_response();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lazy_refresher_releases_the_lease_only_when_no_connection_was_made()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::test_endpoint::{closes_after_reading, refuses_connections};
+
+        // Requests the endpoint answers before it closes the connection it reuses.
+        // `None` refuses the connection.
+        for answered in [None, Some(0), Some(1)] {
+            let (fixture, upstream_id, generation) = setup_killed_oauth_job_fixture().await?;
+            let (endpoint, received) = match answered {
+                None => (refuses_connections().await, Arc::new(AtomicUsize::new(0))),
+                Some(answered) => closes_after_reading(answered).await,
+            };
+            let mut oauth_cfg = (*fixture.oauth_cfg).clone();
+            oauth_cfg.token_url = endpoint;
+            let refresher = LazyRefresher::new_with_claim_guard_for_tests(
+                LazyRefresherDeps {
+                    google_config: Default::default(),
+                    stores: fixture.stores.clone(),
+                    aead: fixture.aead.clone(),
+                    oauth_cfg: Arc::new(oauth_cfg),
+                    clock: fixture.clock.clone(),
+                },
+                Uuid::new_v4(),
+                None,
+                CancellationToken::new(),
+                Arc::new(super::ApalisLazyRefreshClaimGuard::new(
+                    fixture.scheduler_backend.clone(),
+                    fixture.storage.clone(),
+                )),
+                LazyRefreshContentionConfig::for_tests(
+                    Duration::from_secs(60),
+                    Duration::from_millis(5),
+                ),
+                fixture.scheduler_backend.clone(),
+            );
+            let lease = || async {
+                super::read_oauth_refresh_lease_state(
+                    fixture.storage.as_ref(),
+                    upstream_id,
+                    cc_lb_clock::unix_secs(fixture.clock.now()),
+                )
+                .await
+            };
+
+            for _ in 0..answered.unwrap_or(0) {
+                refresher
+                    .refresh_one(upstream_id)
+                    .await
+                    .expect_err("the endpoint rejects the request");
+                assert_eq!(lease().await?, super::OAuthRefreshLeaseState::Free);
+            }
+            refresher
+                .refresh_one(upstream_id)
+                .await
+                .expect_err("the connection fails");
+
+            let expected = match answered {
+                None => super::OAuthRefreshLeaseState::Free,
+                Some(_) => super::OAuthRefreshLeaseState::Retained,
+            };
+            assert_eq!(lease().await?, expected, "{answered:?}");
+            let sent = answered.map_or(0, |answered| answered + 1);
+            assert_eq!(received.load(Ordering::SeqCst), sent, "{answered:?}");
+            // The next caller sends the token again only if it never left.
+            refresher
+                .refresh_one(upstream_id)
+                .await
+                .expect_err("no refresh is possible");
+            assert_eq!(received.load(Ordering::SeqCst), sent, "{answered:?}");
+            assert_eq!(
+                fixture
+                    .storage
+                    .read_oauth_token_generation(upstream_id)
+                    .await?,
+                Some(generation)
+            );
+        }
         Ok(())
     }
 
@@ -8033,6 +8745,22 @@ mod tests {
             })
         }
 
+        async fn lease_state(
+            &self,
+            _upstream_id: Uuid,
+            _now_unix_secs: u64,
+        ) -> StorageResult<super::OAuthRefreshLeaseState> {
+            Ok(super::OAuthRefreshLeaseState::Free)
+        }
+
+        async fn mark_fallback_claim_retained(
+            &self,
+            _upstream_id: Uuid,
+            _lease: &super::LazyRefreshFallbackLease,
+        ) -> StorageResult<()> {
+            Ok(())
+        }
+
         async fn complete_and_bump_generation(
             &self,
             _upstream_id: Uuid,
@@ -8174,6 +8902,8 @@ mod tests {
             fixture.storage.clone(),
             fixture.aead.clone(),
             upstream_id,
+            LazyRefreshTaskState::Done,
+            super::OAuthRefreshLeaseState::Free,
         ));
         let config = LazyRefreshContentionConfig::for_tests(
             Duration::from_secs(5),
@@ -8191,6 +8921,173 @@ mod tests {
             0,
             "no in-process HTTP fallback should fire when the worker advanced the generation",
         );
+    }
+
+    /// A new token can land between the first generation read and the read of a state
+    /// that would end the wait. The caller must use it instead of failing.
+    #[tokio::test]
+    async fn a_new_token_wins_over_a_parked_retry_and_a_retained_lease() {
+        for (task_state, lease_state) in [
+            (
+                LazyRefreshTaskState::RetryScheduled,
+                super::OAuthRefreshLeaseState::Free,
+            ),
+            (
+                LazyRefreshTaskState::Active,
+                super::OAuthRefreshLeaseState::Retained,
+            ),
+        ] {
+            let fixture = LazyRefreshFixture::new(Duration::ZERO).await;
+            let upstream_id = fixture.create_oauth_upstream().await;
+            let refresher = fixture.lazy_refresher(
+                Arc::new(RaceDoneClaims::new(
+                    fixture.storage.clone(),
+                    fixture.aead.clone(),
+                    upstream_id,
+                    task_state.clone(),
+                    lease_state,
+                )),
+                LazyRefreshContentionConfig::for_tests(
+                    Duration::from_secs(5),
+                    Duration::from_millis(10),
+                ),
+            );
+
+            let outcome = refresher.refresh_one(upstream_id).await;
+
+            assert!(
+                outcome.is_ok(),
+                "{task_state:?}/{lease_state:?}: {outcome:?}"
+            );
+            assert_eq!(fixture.refresh_call_count(), 0);
+        }
+    }
+
+    struct ObservedClaims {
+        inner: super::ApalisLazyRefreshClaimGuard,
+        /// Counts reads of the lease, the last read of each poll while a caller waits.
+        polls: watch::Sender<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::LazyRefreshClaimGuard for ObservedClaims {
+        async fn begin_refresh(
+            &self,
+            upstream_id: Uuid,
+            holder: &str,
+            expires_at_unix_secs: u64,
+            now_unix_secs: u64,
+        ) -> StorageResult<super::LazyRefreshClaim> {
+            self.inner
+                .begin_refresh(upstream_id, holder, expires_at_unix_secs, now_unix_secs)
+                .await
+        }
+
+        async fn begin_refresh_for_generation(
+            &self,
+            upstream_id: Uuid,
+            holder: &str,
+            expires_at_unix_secs: u64,
+            expected_generation: u64,
+            now_unix_secs: u64,
+        ) -> StorageResult<super::LazyRefreshClaim> {
+            self.inner
+                .begin_refresh_for_generation(
+                    upstream_id,
+                    holder,
+                    expires_at_unix_secs,
+                    expected_generation,
+                    now_unix_secs,
+                )
+                .await
+        }
+
+        async fn lease_state(
+            &self,
+            upstream_id: Uuid,
+            now_unix_secs: u64,
+        ) -> StorageResult<super::OAuthRefreshLeaseState> {
+            let state = self.inner.lease_state(upstream_id, now_unix_secs).await?;
+            self.polls.send_modify(|count| *count += 1);
+            Ok(state)
+        }
+
+        async fn mark_fallback_claim_retained(
+            &self,
+            upstream_id: Uuid,
+            lease: &super::LazyRefreshFallbackLease,
+        ) -> StorageResult<()> {
+            self.inner
+                .mark_fallback_claim_retained(upstream_id, lease)
+                .await
+        }
+
+        async fn complete_and_bump_generation(
+            &self,
+            upstream_id: Uuid,
+            holder: &str,
+            generation: u64,
+        ) -> StorageResult<bool> {
+            self.inner
+                .complete_and_bump_generation(upstream_id, holder, generation)
+                .await
+        }
+
+        async fn release_if_holder(&self, upstream_id: Uuid, holder: &str) -> StorageResult<bool> {
+            self.inner.release_if_holder(upstream_id, holder).await
+        }
+
+        async fn task_state(
+            &self,
+            idempotency_key: &str,
+        ) -> StorageResult<super::LazyRefreshTaskState> {
+            self.inner.task_state(idempotency_key).await
+        }
+
+        async fn try_claim_fallback(
+            &self,
+            upstream_id: Uuid,
+            holder: &str,
+            idempotency_key: &str,
+            generation: u64,
+            now_unix_secs: u64,
+        ) -> StorageResult<Option<super::LazyRefreshFallbackLease>> {
+            self.inner
+                .try_claim_fallback(
+                    upstream_id,
+                    holder,
+                    idempotency_key,
+                    generation,
+                    now_unix_secs,
+                )
+                .await
+        }
+
+        async fn renew_fallback_claim(
+            &self,
+            upstream_id: Uuid,
+            lease: &super::LazyRefreshFallbackLease,
+            now_unix_secs: u64,
+        ) -> StorageResult<Option<super::LazyRefreshFallbackLease>> {
+            self.inner
+                .renew_fallback_claim(upstream_id, lease, now_unix_secs)
+                .await
+        }
+
+        fn fallback_lease_meta_key(&self, upstream_id: Uuid) -> Option<String> {
+            self.inner.fallback_lease_meta_key(upstream_id)
+        }
+
+        async fn finish_fallback_claim(
+            &self,
+            upstream_id: Uuid,
+            lease: &super::LazyRefreshFallbackLease,
+            final_generation: u64,
+        ) -> StorageResult<()> {
+            self.inner
+                .finish_fallback_claim(upstream_id, lease, final_generation)
+                .await
+        }
     }
 
     struct LazyRefreshFixture {
@@ -8344,6 +9241,71 @@ mod tests {
                 .await
                 .expect("tokens stored");
             record.id
+        }
+
+        /// An upstream, its token generation, and the refresh job of that generation
+        /// with its key. The job is not stored.
+        async fn create_upstream_with_refresh_job(
+            &self,
+        ) -> Result<
+            (
+                Uuid,
+                u64,
+                cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob,
+                String,
+            ),
+            Box<dyn std::error::Error>,
+        > {
+            let upstream_id = self.create_oauth_upstream().await;
+            let record = UpstreamStore::get_by_id(self.storage.as_ref(), upstream_id)
+                .await?
+                .ok_or("missing upstream")?;
+            let generation = record.oauth_token_generation;
+            let expires_at = super::oauth_token_bundle(&record, self.aead.as_ref())
+                .map_err(|error| error.to_string())?
+                .expires_at_unix_secs;
+            let job = cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob::for_credential(
+                upstream_id,
+                generation,
+                expires_at,
+            );
+            let key = job.generation_idempotency_key(generation, expires_at);
+            Ok((upstream_id, generation, job, key))
+        }
+
+        /// The scheduler compares `run_at` with real time, not with the test clock.
+        async fn store_refresh_job(
+            &self,
+            job: &cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob,
+            key: &str,
+            status: &str,
+            attempts: i64,
+            due_in_secs: i64,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            self.scheduler_backend
+                .push_adaptive_task(cc_lb_scheduler::worker::SchedulerPushTask {
+                    args: cc_lb_scheduler::worker::AdaptiveJob::OAuthRefresh(job.clone()),
+                    idempotency_key: Some(key.to_owned()),
+                    run_at_unix_secs: None,
+                    max_attempts: Some(5),
+                })
+                .await?;
+            sqlx::query(
+                "UPDATE Jobs SET status = ?1, attempts = ?2, run_at = unixepoch() + ?3 WHERE idempotency_key = ?4",
+            )
+            .bind(status)
+            .bind(attempts)
+            .bind(due_in_secs)
+            .bind(key)
+            .execute(&self.scheduler_pool)
+            .await?;
+            Ok(())
+        }
+
+        async fn pending_run_at(&self) -> Result<Option<i64>, sqlx::Error> {
+            sqlx::query_scalar("SELECT run_at FROM Jobs WHERE status = 'Pending'")
+                .fetch_optional(&self.scheduler_pool)
+                .await
         }
 
         fn lazy_refresher(
@@ -8531,6 +9493,22 @@ mod tests {
             }
         }
 
+        async fn lease_state(
+            &self,
+            _upstream_id: Uuid,
+            _now_unix_secs: u64,
+        ) -> StorageResult<super::OAuthRefreshLeaseState> {
+            Ok(super::OAuthRefreshLeaseState::Free)
+        }
+
+        async fn mark_fallback_claim_retained(
+            &self,
+            _upstream_id: Uuid,
+            _lease: &super::LazyRefreshFallbackLease,
+        ) -> StorageResult<()> {
+            Ok(())
+        }
+
         async fn complete_and_bump_generation(
             &self,
             _upstream_id: Uuid,
@@ -8573,10 +9551,13 @@ mod tests {
         }
     }
 
+    /// Commits a new token while the caller reads the job, then reports the given states.
     struct RaceDoneClaims {
         storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
         aead: Arc<AeadService>,
         upstream_id: Uuid,
+        task_state: LazyRefreshTaskState,
+        lease_state: super::OAuthRefreshLeaseState,
         invoked: AtomicBool,
     }
 
@@ -8585,11 +9566,15 @@ mod tests {
             storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
             aead: Arc<AeadService>,
             upstream_id: Uuid,
+            task_state: LazyRefreshTaskState,
+            lease_state: super::OAuthRefreshLeaseState,
         ) -> Self {
             Self {
                 storage,
                 aead,
                 upstream_id,
+                task_state,
+                lease_state,
                 invoked: AtomicBool::new(false),
             }
         }
@@ -8607,6 +9592,22 @@ mod tests {
             Ok(LazyRefreshClaim::Enqueued {
                 idempotency_key: "race:done".to_owned(),
             })
+        }
+
+        async fn lease_state(
+            &self,
+            _upstream_id: Uuid,
+            _now_unix_secs: u64,
+        ) -> StorageResult<super::OAuthRefreshLeaseState> {
+            Ok(self.lease_state)
+        }
+
+        async fn mark_fallback_claim_retained(
+            &self,
+            _upstream_id: Uuid,
+            _lease: &super::LazyRefreshFallbackLease,
+        ) -> StorageResult<()> {
+            Ok(())
         }
 
         async fn complete_and_bump_generation(
@@ -8653,7 +9654,7 @@ mod tests {
                 )
                 .await?;
             }
-            Ok(LazyRefreshTaskState::Done)
+            Ok(self.task_state.clone())
         }
     }
 }

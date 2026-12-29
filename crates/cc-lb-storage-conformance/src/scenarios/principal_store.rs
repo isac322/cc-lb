@@ -598,7 +598,7 @@ where
                 description: format!("principal cascade plugin {seed}"),
                 usage: "test fixture".to_owned(),
                 hook_metadata: filter_hook_metadata(),
-                supported_slots: Vec::new(),
+                supported_slots: vec![PluginSlotKind::Router, PluginSlotKind::Shape],
             },
         )
         .await?;

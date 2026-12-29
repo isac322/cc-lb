@@ -54,7 +54,7 @@ Refusals are kept per operation, because a location can serve a model over HTTP 
 
 During a rolling upgrade, an older replica still sends every request of a `global` upstream to `global`. It cannot resume a Live session that a newer replica started in `us` or `eu`, or continue a model-list page from it. The client has to start again.
 
-Upgrade every replica before setting `fallback_locations`. An older replica ignores the list and sends every request to the primary. It can also move the primary to a location that the list already contains. Clear the lists before a downgrade. Handles that an older replica delivers have no binding.
+Upgrade every replica before setting `fallback_locations`. An older replica ignores the list and sends every request to the primary. It can also move the primary to a location that the list already contains. A downgrade means restoring the pre-upgrade backup. Handles that an older replica delivers have no binding.
 
 ## Rejected alternatives
 

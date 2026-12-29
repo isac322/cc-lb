@@ -278,7 +278,7 @@ Cache keepalive-specific operator notes:
 - Cleanup recovers stale active/running sessions through application storage, then purges stale pending and expired sessions. In scheduler storage, `ApalisHousekeepingJob` reaps `Running` locks older than `APALIS_STALE_LOCK_THRESHOLD_SECS` (120 s). It reaps `Queued` locks older than 120 s only when the owning worker has no fresh heartbeat within that threshold, preserving prefetched batches buffered on a live worker. It moves eligible non-keepalive rows back to `Pending` and increments `attempts` by one; it marks eligible cache keepalive rows `Killed`. Retention later removes older pending and terminal Apalis rows. Generation checks make stale rows no-op when they eventually run.
 - `cclb_scheduler_init_failure` (Gauge): Tracks scheduler initialization failure state (0 or 1).
   - Cardinality: 1
-- `cclb_scheduler_lazy_refresh_timeout_total` (Counter): Tracks timed-out lazy OAuth refresh waits.
+- `cclb_scheduler_lazy_refresh_timeout_total` (Counter): Tracks requests and jobs that waited 60 s for a running or due OAuth refresh. Failing at once because the next attempt is not due does not count.
   - Cardinality: 1
 - `cclb_scheduler_prune_rows_removed_total` (Counter): Tracks pruned rows.
   - Labels: `table` (request_events, audit_log, upstream_affinity, upstream_api_usage, api_key_usage_buckets, async_job_settlements)

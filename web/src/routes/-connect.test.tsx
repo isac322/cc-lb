@@ -442,7 +442,7 @@ test('a wrong proxy origin is marked at its field with the options open', () => 
   const error = screen.getByText(/^Federation requires https:\/\//);
   expect(origin.getAttribute('aria-describedby')).toBe(error.id);
   // The text stays in view, without the address that does not work.
-  expect(shownText()).toContain('https://proxy.example.com/anthropic');
+  expect(shownText()).toContain('https://<your-cc-lb-host>/anthropic');
   expect(shownText()).not.toContain('192.168.1.50');
   expect(button('Copy prompt').getAttribute('aria-describedby')).toBe(error.id);
   fireEvent.click(button('Copy prompt'));
@@ -1207,4 +1207,44 @@ test('a config path in the home folder is one that the quoted commands find', as
     `?tool=claude&auth=federation&issuer=fdis_1&config=${encodeURIComponent('~/.config/cc-lb-auth/config.toml')}`,
   );
   expect(shownText()).toBe(original);
+});
+
+test('without a configured address the page asks for it', () => {
+  mockOffer({ public_proxy_url: undefined });
+  openLink('?tool=claude&auth=static');
+  expect(shownText()).toContain('https://<your-cc-lb-host>/anthropic');
+  expect(shownText()).not.toContain(`${window.location.origin}/anthropic`);
+  expect(shownText()).not.toContain('proxy.example.com');
+  const origin = screen.getByLabelText<HTMLInputElement>('Proxy origin');
+  expect(origin.value).toBe('');
+  expect(origin.getAttribute('aria-invalid')).toBe('true');
+  expect(screen.getByText('The URL is required.')).toBeDefined();
+  fireEvent.click(button('Copy prompt'));
+  expect(writeText).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(origin);
+  fireEvent.change(origin, { target: { value: 'http://127.0.0.1:8080' } });
+  fireEvent.blur(origin);
+  expect(shownText()).toContain('http://127.0.0.1:8080/anthropic');
+});
+
+test('a link that brings the address is named, without a default to return to', () => {
+  mockOffer({ public_proxy_url: undefined });
+  openLink('?tool=claude&auth=static&origin=https%3A%2F%2Felsewhere.example');
+  expect(screen.getByText('This link sets values of its own')).toBeDefined();
+  expect(screen.queryByText(/does not use this server/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Use defaults' })).toBeNull();
+  expect(shownText()).toContain('https://elsewhere.example/anthropic');
+});
+
+test('the Access URL follows the typed proxy origin when no address is configured', () => {
+  mockFederation([ACCESS_ISSUER], [ACCESS_RULE]);
+  mockOffer({ public_proxy_url: undefined });
+  openLink('?tool=claude&auth=federation');
+  const origin = screen.getByLabelText<HTMLInputElement>('Proxy origin');
+  fireEvent.change(origin, { target: { value: 'https://llm.example.com' } });
+  fireEvent.blur(origin);
+  expect(shownText()).toContain('-app=https://llm.example.com');
+  expect(sharedLink()).not.toContain('access_url');
+  fireEvent.click(button('Copy prompt'));
+  expect(writeText).toHaveBeenCalled();
 });

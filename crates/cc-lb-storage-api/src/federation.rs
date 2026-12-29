@@ -236,7 +236,10 @@ pub struct FederationRuleCreate {
     pub seeded_by_config: bool,
 }
 
+/// Claim conditions as a request states them. A condition that is misspelled or
+/// `null` is an error: dropping it would widen the rule.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationMatchClaimsPatch {
     #[serde(
         default,
@@ -262,15 +265,35 @@ pub struct FederationMatchClaimsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub email_domain: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub groups_any: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub audiences_any: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub exact_claims: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allow_unverified_email: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allow_fallback_subject: Option<bool>,
 }
 
@@ -336,7 +359,10 @@ impl FederationMatchClaims {
     }
 }
 
+/// Settings of new principals as a request states them, with the same rule as
+/// [`FederationMatchClaimsPatch`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationJitTemplatePatch {
     #[serde(
         default,
@@ -344,13 +370,29 @@ pub struct FederationJitTemplatePatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub name_prefix: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub name_source: Option<FederationJitNameSource>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allowed_models: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allowed_upstreams: Option<Vec<Uuid>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_limits: Option<Vec<Limit>>,
 }
 
@@ -383,6 +425,21 @@ where
     D: serde::Deserializer<'de>,
 {
     Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Reads a field that is present. `null` is an error: taking it for an absent
+/// field would silently drop what the caller meant to restrict.
+fn deserialize_present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    match Option::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom(
+            "null is not allowed; leave the field out instead",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -949,6 +1006,19 @@ mod tests {
         assert_eq!(omitted.jwks_uri, None);
         assert_eq!(omitted.inline_jwks, None);
         assert_eq!(omitted.proxy_header, None);
+    }
+
+    /// A newer release may have stored a key this one does not know.
+    #[test]
+    fn stored_rules_with_unknown_keys_still_load() {
+        let claims: FederationMatchClaims =
+            serde_json::from_str(r#"{"sub_exact":"svc-1","future_claim":["x"]}"#)
+                .expect("stored claims load");
+        assert_eq!(claims.sub_exact.as_deref(), Some("svc-1"));
+        let template: FederationJitTemplate =
+            serde_json::from_str(r#"{"allowed_models":["claude-*"],"future_setting":1}"#)
+                .expect("stored template loads");
+        assert_eq!(template.allowed_models, ["claude-*"]);
     }
 
     #[test]

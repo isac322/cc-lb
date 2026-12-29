@@ -69,13 +69,6 @@
     .btn-icon:hover { border-color: var(--accent); }
 
     .layout { display: grid; grid-template-columns: 260px 1fr; max-width: 1280px; margin: 0 auto; }
-    @media (max-width: 900px) {
-      .layout { grid-template-columns: 1fr; }
-      .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
-      main { padding: 24px 20px 60px; }
-      .topbar input[type="search"] { width: 140px; }
-    }
-
     .sidebar {
       position: sticky; top: 53px; align-self: start;
       height: calc(100vh - 53px); overflow-y: auto;
@@ -238,6 +231,19 @@
     }
     details > summary { cursor: pointer; font-weight: 600; }
     details[open] > summary { margin-bottom: 8px; }
+
+    /* Last, so that these rules override the ones above. */
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: minmax(0, 1fr); }
+      .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+      main { padding: 24px 20px 60px; }
+      main p, main li, td code { overflow-wrap: anywhere; }
+      table { display: block; overflow-x: auto; }
+      th { white-space: nowrap; }
+      .topbar { padding: 10px 20px; gap: 10px; }
+      .topbar .tag { display: none; }
+      .topbar input[type="search"] { width: 140px; }
+    }
   </style>
 </head>
 <body data-theme="dark">
@@ -367,9 +373,19 @@ semaphore_per_upstream  = 100
 
       <li>
         <h3>환경변수 (마스터키 + admin provider 토큰)</h3>
-        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다.</p>
-        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code>export CC_LB_MASTER_KEY=$(openssl rand -hex 32)   # 64자 hex 필수
-export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)</code></pre><button class="copy">복사</button></div>
+        <p><code>[aead]</code>의 <code>key_env</code>와 <code>[[admin.auth.providers]]</code>의 <code>token_env</code>가 가리키는 secret을 설정합니다. Quick start는 <code>./data/cc-lb.sqlite</code>를 사용하고, upstream/principal/API key는 서버가 뜬 뒤 admin v1 API로 생성합니다. <code>.env</code>는 한 번만 만들고 데이터와 함께 백업하세요. 새 마스터키로는 저장된 자격증명을 읽을 수 없습니다. 이미 <code>.env</code>가 있으면 첫 명령은 덮어쓰지 않고 실패합니다. 다시 시작할 때는 두 번째 명령만 실행합니다.</p>
+        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># 처음 한 번만: 데이터 디렉터리와 secret 파일 생성
+mkdir -p ./data
+(
+  umask 077
+  set -C
+  printf &#39;CC_LB_MASTER_KEY=%s\nCC_LB_ADMIN_TOKEN=%s\n&#39; \
+    &quot;$(openssl rand -hex 32)&quot; &quot;$(openssl rand -hex 24)&quot; &gt; .env
+)</code></pre><button class="copy">복사</button></div>
+        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># 시작할 때마다: secret 불러오기
+set -a
+. ./.env
+set +a</code></pre><button class="copy">복사</button></div>
       </li>
 
       <li>
@@ -392,7 +408,7 @@ export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)</code></pre><button class="copy
 upstream=$(curl -fsS -X POST http://127.0.0.1:9090/admin/v1/upstreams \
   -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
   -H &quot;content-type: application/json&quot; \
-  -d &#39;{&quot;name&quot;:&quot;anthropic&quot;,&quot;kind&quot;:&quot;anthropic_api_key&quot;,&quot;base_url&quot;:&quot;https://api.anthropic.com&quot;}&#39;)
+  -d &#39;{&quot;name&quot;:&quot;anthropic&quot;,&quot;kind&quot;:&quot;anthropic_api_key&quot;}&#39;)
 upstream_id=$(jq -er .id &lt;&lt;&lt; &quot;$upstream&quot;)
 revision=$(jq -er .spec_revision &lt;&lt;&lt; &quot;$upstream&quot;)
 
@@ -418,7 +434,7 @@ CC_LB_PROXY_KEY=$(curl -s -X POST &quot;http://127.0.0.1:9090/admin/v1/principal
         <p><b>지원 키 종류.</b> 표준 Console API key만 사용할 수 있습니다: 워크스페이스 키(<code>sk-ant-api03-…</code>)와 계정에 연결된 개인·서비스 계정 키(<code>sk-ant-usr-…</code>). <code>sk-ant-usr-…</code> 키는 여러 워크스페이스에서 동작하므로 <code>workspace_id</code>를 함께 보내야 합니다. Admin key(<code>sk-ant-admin…</code>, <code>key_admin</code>), Enterprise 관리 키(<code>sk-ant-api01…</code>, <code>key_enterprise_scoped</code>), OAuth 토큰(<code>sk-ant-oat01…</code>, <code>key_oat</code> — 대신 <code>anthropic_oauth</code> upstream 사용)은 모델을 호출할 수 없으므로 저장 전에 거부됩니다. 키를 설치할 때 <code>base_url</code>로 먼저 확인합니다. 확인이 실패하면 키는 저장되지 않으며 이미 생성한 upstream은 유지됩니다. <code>"skip_preflight": true</code>를 보내면 공급자 확인 없이 저장합니다.</p>
         <p><b>워크스페이스.</b> <b>All workspaces</b>로 만든 org-scoped 키는 <code>workspace_required</code>로 실패하므로 <code>"workspace_id":"wrkspc_…"</code>를 함께 보내야 합니다. cc-lb는 이 값을 모든 proxy 요청에 <code>anthropic-workspace-id</code>로 보내고, 클라이언트가 보낸 같은 헤더는 항상 제거합니다. 한 워크스페이스에 묶인 키에는 <code>workspace_id</code>를 보낼 수 없습니다.</p>
         <p><b>사용량.</b> Anthropic이 보고한 사용량(<code>real</code>)은 org-scoped 키 + 사용량 보고서를 읽을 수 있는 org role + <code>base_url</code>이 정확히 <code>https://api.anthropic.com</code>일 때만 받을 수 있고, 그 외에는 cc-lb 요청 로그 기반 추정치(<code>estimated</code>)입니다. 비용은 항상 list price 추정치이며, 크레딧 잔액(Balance)은 Anthropic API로 제공되지 않으므로 표시하지 않습니다 — Console Billing 페이지에서 확인하세요. <code>anthropic_api_key</code> upstream의 warm-up 기본값은 그대로 비활성(Disabled)입니다.</p>
-        <p><b>보안 참고.</b> <code>base_url</code>은 <code>http</code>/<code>https</code>만 허용되고 자격증명(userinfo)을 포함할 수 없습니다. <code>base_url</code>을 바꿀 때 키를 다시 입력할 필요가 없으므로, upstream을 편집할 수 있는 admin은 저장된 키를 임의의 host로 보낼 수 있습니다. 변경은 이전·새 host와 함께 감사 로그에 남고(키는 남기지 않음), 새 host에서 키를 다시 확인합니다.</p>
+        <p><b>보안 참고.</b> <code>base_url</code>은 <code>http</code>/<code>https</code>만 허용되고 자격증명(userinfo)을 포함할 수 없습니다. <code>base_url</code>을 바꿀 때 키를 다시 입력할 필요가 없으므로, <code>upstream_credentials:update</code> 권한이 있는 관리자는 저장된 키를 임의의 host로 보낼 수 있습니다. 변경은 이전·새 host와 함께 감사 로그에 남고(키는 남기지 않음), 새 host에서 키를 다시 확인합니다.</p>
       </li>
 
       <li>
@@ -600,8 +616,12 @@ log_redaction = true</code></pre><button class="copy">복사</button></div>
     <h4>terminal strategy 설정 예시</h4>
     <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># POST /admin/v1/upstreams 로 여러 upstream 등록 (예: anthropic_pool_a, anthropic_pool_b)
 # PUT /admin/v1/principals/{principal_id}/router-terminal 로 최종 선택 전략 설정
-curl -X PUT http://127.0.0.1:9090/admin/v1/principals/api-key/router-terminal \
+principal_id=&#39;&lt;principal ID&gt;&#39;
+revision=$(curl -fsS &quot;http://127.0.0.1:9090/admin/v1/principals/$principal_id&quot; \
+  -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; | jq -er .revision)
+curl -fsS -X PUT &quot;http://127.0.0.1:9090/admin/v1/principals/$principal_id/router-terminal&quot; \
   -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
+  -H &quot;If-Match: $revision&quot; \
   -H &quot;Content-Type: application/json&quot; \
   -d '{&quot;strategy&quot;:&quot;random&quot;}'</code></pre><button class="copy">복사</button></div>
 
@@ -610,7 +630,7 @@ curl -X PUT http://127.0.0.1:9090/admin/v1/principals/api-key/router-terminal \
 
     <h4>확인</h4>
     <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># 1. principal의 terminal strategy 확인
-curl -s http://127.0.0.1:9090/admin/v1/principals/api-key/router-terminal \
+curl -s &quot;http://127.0.0.1:9090/admin/v1/principals/$principal_id/router-terminal&quot; \
   -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot;
 
 # 2. 서로 다른 요청을 여러 번 호출하여 upstream 선택이 바뀌는지 확인
@@ -632,8 +652,8 @@ curl -s http://127.0.0.1:9091/metrics | grep cc_lb_requests_completed_total</cod
 
     <h4>현실</h4>
     <ul>
-      <li><code>examples/plugin-internal-key-mapping/</code>가 정확히 이 use case 예제입니다. <span class="pill ok">동작 검증됨 (T35)</span></li>
-      <li>plugin이 들고 있는 매핑은 in-memory. 영속화하려면 plugin storage API (<code>cc_lb_storage_get/put</code>) 사용.</li>
+      <li>plugin은 직접 작성합니다. <code>docs/plugin-author-guide.md</code>의 예제에서 시작하세요.</li>
+      <li>plugin이 들고 있는 매핑은 in-memory. plugin이 값을 저장할 수 있는 host API는 없습니다.</li>
     </ul>
 
     <h4>최소 config 발췌</h4>
@@ -645,17 +665,18 @@ path = &quot;/var/lib/cc-lb/cc-lb.sqlite&quot;
 key_env = &quot;CC_LB_MASTER_KEY&quot;
 
 # Create the upstream with POST /admin/v1/upstreams.
-# Upload plugin_internal_key_mapping.wasm with POST /admin/v1/plugins/wasm,
+# Upload your plugin&#39;s .wasm file with POST /admin/v1/plugins/wasm,
 # then attach it with POST /admin/v1/principals/{principal_id}/plugin-chain.</code></pre><button class="copy">복사</button></div>
 
     <h4>빌드 + 실행</h4>
-    <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code>rustup target add wasm32-wasip1
-cargo build --target wasm32-wasip1 --release -p plugin-internal-key-mapping
-mkdir -p plugins
-cp target/wasm32-wasip1/release/plugin_internal_key_mapping.wasm plugins/
+    <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># plugin crate 디렉터리에서 빌드
+rustup target add wasm32-unknown-unknown
+cargo build --target wasm32-unknown-unknown --release
 
-export CC_LB_MASTER_KEY=$(openssl rand -hex 32)
-export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)
+# 빠른 시작에서 만든 .env를 재사용. 새 마스터키로는 저장된 자격증명을 읽을 수 없음
+set -a
+. ./.env
+set +a
 
 ./target/debug/cc-lb serve --config keymap.toml</code></pre><button class="copy">복사</button></div>
 
@@ -786,7 +807,7 @@ curl -s http://127.0.0.1:8080/v1/messages \
       <tr><td><code>cc_lb_request_completion_duration_seconds{source_kind,upstream,model,status,terminal_outcome}</code></td><td>요청 종료까지의 시간. histogram cardinality를 제한하기 위해 principal 라벨 없음</td></tr>
       <tr><td><code>cc_lb_stream_terminations_total{outcome,cause,upstream,model}</code></td><td>응답 stream 종료 결과를 라우팅된 upstream과 요청 model별로 집계</td></tr>
       <tr><td><code>cc_lb_response_body_chunks_total</code></td><td>trace layer가 관찰한 transport body chunk 수 (바이트 수나 SSE 이벤트 수 아님). trace layer는 provider를 알 수 없으므로 라벨 없음</td></tr>
-      <tr><td><code>cc_lb_breaker_state{upstream}</code></td><td>0=Closed / 1=HalfOpen / 2=Open</td></tr>
+      <tr><td><code>cc_lb_circuit_breaker_state{upstream}</code></td><td>0=Closed / 1=HalfOpen / 2=Open</td></tr>
       <tr><td><code>cc_lb_bulkhead_active{upstream}</code></td><td>현재 동시 처리 수</td></tr>
       <tr><td><code>cc_lb_drain_in_progress</code></td><td>SIGTERM 후 drain 진행 중</td></tr>
       <tr><td><code>cc_lb_tls_reload_total{outcome}</code></td><td>TLS 인증서 reload 성공/실패</td></tr>
@@ -802,7 +823,7 @@ curl -s http://127.0.0.1:8080/v1/messages \
       <tr><td><code>GET /admin/v1/principals/{id}/limits</code></td><td>principal의 DB 저장 기본 한도</td></tr>
       <tr><td><code>GET /admin/v1/audit?since=&amp;until=&amp;limit=&amp;principal_id=&amp;admin_only=&amp;category=&amp;before=</code></td><td>감사 로그를 최신순으로 반환합니다. 기간, 주체, 관리자 작업 여부와 유형(<code>category=write</code>, <code>read</code>, <code>auth</code>)을 먼저 적용한 뒤 <code>limit</code>개까지 반환합니다. 유형을 지정하면 해당 관리자 작업만 조회합니다. Audit 화면은 기본으로 Writes를 표시합니다. 같은 조건으로 이전 기록을 조회하려면 응답의 <code>next_cursor</code>를 <code>before</code>에 전달하세요. 마지막 페이지에서는 <code>next_cursor</code>가 <code>null</code>입니다. <code>after</code>는 지정한 초를 제외하는 시간 하한입니다.</td></tr>
       <tr><td><code>GET /admin/v1/upstreams</code></td><td>DB upstream 목록과 상태 — <code>base_url</code> 포함(미설정 시 <code>null</code>)</td></tr>
-      <tr><td><code>PUT/PATCH /admin/v1/upstreams/{id}</code></td><td><code>base_url</code> 생략·<code>null</code>은 기존 override 유지, URL 문자열은 설정. <code>clear_base_url: true</code>만 override를 제거하고 기본 endpoint를 사용하며, URL 설정과 초기화의 동시 요청은 거절. 구버전 폼의 무편집 저장이 override를 지우지 않도록 초기화 의도를 구분한다. <code>workspace_id</code>/<code>clear_workspace_id</code>도 같은 규칙. API-key upstream의 키·워크스페이스·<code>base_url</code> 변경은 저장 전에 preflight를 다시 실행. <code>If-Match</code> revision 보호와 API 키·OAuth 토큰의 null 처리는 유지</td></tr>
+      <tr><td><code>PUT/PATCH /admin/v1/upstreams/{id}</code></td><td>upstream 설정 변경. <code>If-Match</code>에 현재 revision이 필요합니다. <code>base_url</code>과 <code>clear_base_url</code>은 여기서 <code>400</code>을 반환합니다. 주소는 <code>PUT /admin/v1/upstreams/{id}/destination</code>이나 자격증명 저장 요청으로 바꿉니다. API 키와 OAuth 토큰도 자격증명 저장 요청으로만 보냅니다. <code>workspace_id</code>를 생략하면 기존 값을 유지하고, <code>clear_workspace_id: true</code>는 값을 지웁니다</td></tr>
       <tr><td><code>POST /admin/v1/upstreams/preflight</code></td><td>API key 후보 확인(저장 안 함). 항상 200 + <code>verdict</code>(<code>ok</code>/<code>needs_workspace</code>/<code>rejected</code>/<code>unreachable</code>), <code>key_hint</code>, <code>remediation[]</code></td></tr>
       <tr><td><code>POST /admin/v1/upstreams/{id}/preflight</code></td><td>저장된 키 재확인(Re-check) 후 <code>api_key_access</code> 갱신</td></tr>
       <tr><td><code>GET /admin/v1/upstreams/{id}/workspaces</code></td><td>org-scoped 키가 볼 수 있는 워크스페이스 목록. <code>api.anthropic.com</code>이 아니면 403 <code>non_anthropic_base_url</code>, role 부족 시 403 <code>workspace_list_denied</code></td></tr>
@@ -1067,9 +1088,9 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
     toml += 'drain_secs              = 60\n\n';
 
     var upstreamName = up === 'custom' ? 'custom_gw' : up;
-    var upstreamBaseUrl = up === 'custom' ? bCustomUrl.value : 'https://api.anthropic.com';
+    var keyFileBaseUrl = up === 'custom' ? ',"base_url":"' + bCustomUrl.value + '"' : '';
     toml += '[runtime]\n';
-    toml += 'data_dir = "/var/lib/cc-lb"\n\n';
+    toml += 'data_dir = "' + (bStorage.checked ? '/var/lib/cc-lb' : './data') + '"\n\n';
 
     toml += '[storage]\n';
     toml += 'kind = "sqlite"\n';
@@ -1100,9 +1121,19 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
 
     // 커맨드 부분
     var cmd = '';
-    cmd += '# 1) 환경변수\n';
-    cmd += 'export CC_LB_MASTER_KEY=$(openssl rand -hex 32)\n';
-    cmd += 'export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)\n';
+    if (bStorage.checked) {
+      cmd += '# 0) 데이터 디렉터리를 만들고 현재 사용자에게 권한 부여\n';
+      cmd += 'sudo install -d -o "$(id -un)" /var/lib/cc-lb\n\n';
+    }
+    cmd += '# 1) 환경변수: .env가 없을 때만 생성. 새 마스터키로는 저장된 자격증명을 읽을 수 없음\n';
+    cmd += '[ -e .env ] || (\n';
+    cmd += '  umask 077\n';
+    cmd += '  printf \'CC_LB_MASTER_KEY=%s\\nCC_LB_ADMIN_TOKEN=%s\\n\' \\\n';
+    cmd += '    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env\n';
+    cmd += ')\n';
+    cmd += 'set -a\n';
+    cmd += '. ./.env\n';
+    cmd += 'set +a\n';
     cmd += '\n# 2) 위 toml을 cc-lb.toml로 저장 후 validate\n';
     cmd += './target/debug/cc-lb config validate --config cc-lb.toml\n';
     cmd += '\n# 3) 실행\n';
@@ -1115,10 +1146,10 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
     cmd += 'upstream=$(curl -fsS -X POST http://127.0.0.1:9090/admin/v1/upstreams \\\n';
     cmd += '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\\n';
     cmd += '  -H "content-type: application/json" \\\n';
-    cmd += '  -d \'{"name":"' + upstreamName + '","kind":"anthropic_api_key","base_url":"' + upstreamBaseUrl + '"}\')\n';
+    cmd += '  -d \'{"name":"' + upstreamName + '","kind":"anthropic_api_key"}\')\n';
     cmd += 'upstream_id=$(jq -er .id <<< "$upstream")\n';
     cmd += 'revision=$(jq -er .spec_revision <<< "$upstream")\n';
-    cmd += '# Use a private provider-key.json containing {"api_key_value":"<PROVIDER_API_KEY>"}.\n';
+    cmd += '# Use a private provider-key.json containing {"api_key_value":"<PROVIDER_API_KEY>"' + keyFileBaseUrl + '}.\n';
     cmd += 'curl -fsS -X PUT "http://127.0.0.1:9090/admin/v1/upstreams/$upstream_id/api-key" \\\n';
     cmd += '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\\n';
     cmd += '  -H "If-Match: $revision" \\\n';
@@ -1136,7 +1167,10 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
     }
     cmd += '\n# 5) 호출 (model은 사용 중인 provider에 맞춰 조정)\n';
     var sampleModel = 'claude-sonnet-4-5-20250929';
-    cmd += 'curl -s -X POST http://127.0.0.1:8080/v1/messages \\\n';
+    if (bTls.checked) {
+      cmd += '# 127.0.0.1 대신 인증서에 있는 호스트 이름을 사용\n';
+    }
+    cmd += 'curl -s -X POST ' + (bTls.checked ? 'https' : 'http') + '://127.0.0.1:8080/v1/messages \\\n';
     cmd += '  -H "x-api-key: $CC_LB_PROXY_KEY" \\\n';
     cmd += '  -H "anthropic-version: 2023-06-01" \\\n';
     cmd += '  -H "content-type: application/json" \\\n';

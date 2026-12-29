@@ -88,6 +88,9 @@ config:
     proxyAddr: "0.0.0.0:8080"
     adminAddr: "0.0.0.0:9090"
     metricsAddr: "0.0.0.0:9091"
+    # -- Address clients use for the proxy, for example https://llm.example.com.
+    # The admin web puts it in client setups; when empty it asks for the address.
+    publicProxyUrl: ""
 
   # -- Writable runtime directory (replica id, wasm cache). Lives on the data volume.
   dataDir: /var/lib/cc-lb/data

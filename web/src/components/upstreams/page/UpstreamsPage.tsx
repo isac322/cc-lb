@@ -7,7 +7,6 @@ import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { reportFailure } from '../../../lib/errors';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
-import { useNumbers } from '../../../lib/numbers';
 import { PROVIDER_FAMILIES, providerOf } from '../../../lib/providers';
 import {
   type Upstream,
@@ -17,6 +16,7 @@ import {
 } from '../../../lib/queries';
 import type { UpstreamState } from '../../../lib/upstreamState';
 import { upstreamTypeWords } from '../../../lib/upstreamType';
+import { NO_USAGE, usageTotals } from '../../../lib/usageTotals';
 import {
   BillingNotice,
   billingGap,
@@ -64,7 +64,6 @@ import {
 import { upstreamRow } from './UpstreamRow';
 import { hasSortColumn, UpstreamsTable } from './UpstreamsTable';
 import { UpstreamToolbar } from './UpstreamToolbar';
-import { usage7dByUpstream } from './usage7d';
 import { useListCredits } from './useListCredits';
 import { useQuotaLatest } from './useQuotaLatest';
 import { useRetryUsage } from './useRetryUsage';
@@ -206,7 +205,6 @@ export function UpstreamsPage() {
   const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
   const search = upstreamsRoute.useSearch();
   const navigate = upstreamsRoute.useNavigate();
-  const { cost } = useNumbers();
   const measured = useSplitLayout();
   const comparing = search.compare === true;
 
@@ -217,7 +215,15 @@ export function UpstreamsPage() {
   const creditsOf = useListCredits();
   const usageQ = useUsage('7d', 'hour', 'upstream', undefined, 'totals');
   const usage = useMemo(
-    () => (usageQ.data ? usage7dByUpstream(usageQ.data.series) : undefined),
+    () =>
+      usageQ.data
+        ? new Map(
+            usageQ.data.series.map(({ key, buckets }) => [
+              key,
+              usageTotals(buckets),
+            ]),
+          )
+        : undefined,
     [usageQ.data],
   );
 
@@ -595,13 +601,12 @@ export function UpstreamsPage() {
           }
           getId={stateId}
           renderRow={(state) => {
-            const used = usage?.get(state.upstream.id);
             return upstreamRow(state, {
               type: upstreamTypeWords(state.upstream, mayReadAccount),
               credits: creditsOf(state),
               limitsPending: limitsPending && !limitsFailed,
               limitsFailed,
-              spend: usage && cost(used?.cost_usd_micros ?? 0),
+              used: usage && (usage.get(state.upstream.id) ?? NO_USAGE),
             });
           }}
           selectedId={selected?.upstream.id}

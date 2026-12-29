@@ -453,7 +453,8 @@ pub(super) async fn lifecycle_handler(
                 observer.set_request_body_timing(body_read_ms, None);
                 observer.terminate_body_too_large(cap as u64);
             }
-            let provider = body_too_large_provider(&parts.method, parts.uri.path(), provider_scope);
+            let provider =
+                cc_lb_engine::route_error_provider(&parts.method, parts.uri.path(), provider_scope);
             return body_too_large_response(provider, parts.uri.path());
         }
         Err(RequestBodyReadError::Read(source)) => {
@@ -610,22 +611,6 @@ async fn collect_limited_body(
     Ok(combined.map(Bytes::from).or(first).unwrap_or_default())
 }
 
-pub(super) fn body_too_large_provider(
-    method: &http::Method,
-    path: &str,
-    provider_scope: Option<cc_lb_domain::Provider>,
-) -> cc_lb_domain::Provider {
-    provider_scope.unwrap_or_else(|| {
-        if *method == http::Method::POST && path == "/v1/responses" {
-            cc_lb_domain::Provider::Openai
-        } else if cc_lb_engine::is_unscoped_gemini_http_route(method, path) {
-            cc_lb_domain::Provider::Gemini
-        } else {
-            cc_lb_domain::Provider::Anthropic
-        }
-    })
-}
-
 pub(super) fn body_too_large_response(
     provider: cc_lb_domain::Provider,
     path: &str,
@@ -659,13 +644,17 @@ pub(super) async fn oauth_usage_handler(
     let auth = match state.lifecycle.authenticate(request.headers()).await {
         Ok(auth) => auth,
         Err(error) => {
-            return cc_lb_engine::reject_unauthenticated_for_route(
-                &error,
-                request.method(),
-                request.uri().path(),
-                provider,
-                observer.as_ref(),
-            );
+            // Only the scoped spelling belongs to a provider's API.
+            return match provider {
+                Some(provider) => cc_lb_engine::reject_unauthenticated_for_route(
+                    &error,
+                    request.method(),
+                    request.uri().path(),
+                    Some(provider),
+                    observer.as_ref(),
+                ),
+                None => cc_lb_engine::reject_unauthenticated_usage_query(&error, observer.as_ref()),
+            };
         }
     };
     if let Some(ctx) = observer.as_ref() {
@@ -1018,7 +1007,6 @@ pub(super) async fn lifecycle_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::Method;
     use cc_lb_domain::Provider;
     use http_body_util::BodyExt;
     use serde_json::Value;
@@ -1097,35 +1085,5 @@ mod tests {
             assert_eq!(body.get("type").is_some(), anthropic, "{path}");
             assert_eq!(body["error"]["type"], "body_too_large", "{path}");
         }
-    }
-
-    #[test]
-    fn body_too_large_provider_respects_scope_and_unscoped_routes() {
-        for provider in [Provider::Anthropic, Provider::Openai, Provider::Gemini] {
-            assert_eq!(
-                body_too_large_provider(&Method::POST, "/v1/messages", Some(provider)),
-                provider
-            );
-        }
-
-        assert_eq!(
-            body_too_large_provider(&Method::POST, "/v1/responses", None),
-            Provider::Openai
-        );
-        for gemini_path in [
-            "/v1beta/models/gemini-2.5-pro:generateContent",
-            "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
-            "/v1beta/models/gemini-2.5-pro:countTokens",
-        ] {
-            assert_eq!(
-                body_too_large_provider(&Method::POST, gemini_path, None),
-                Provider::Gemini,
-                "{gemini_path}"
-            );
-        }
-        assert_eq!(
-            body_too_large_provider(&Method::POST, "/v1/messages", None),
-            Provider::Anthropic
-        );
     }
 }

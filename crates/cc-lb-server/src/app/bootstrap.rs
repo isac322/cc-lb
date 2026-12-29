@@ -855,12 +855,6 @@ pub(super) async fn build_runtime_with_storage_core(
                 .unwrap_or_else(|| "local".to_owned()),
         ),
     );
-    let upstream_health_sync_slot = Arc::new(tokio::sync::Mutex::new(Some(
-        crate::upstream_health_sync::spawn_upstream_health_sync(
-            Arc::clone(&upstream_availability),
-            Arc::clone(&storage),
-        ),
-    )));
 
     let prompt_cache_grace_margin_secs = config.prompt_cache_shadow.grace_margin_secs;
     let observation_store_kind = match &config.storage {
@@ -964,6 +958,16 @@ pub(super) async fn build_runtime_with_storage_core(
         Arc::clone(&http_bulkheads),
         Arc::clone(&websocket_bulkheads),
     ));
+    // After the first view, so that a row left behind by a deleted upstream is
+    // refused, and before the first request, so that none reaches an upstream
+    // whose stored state is still unread.
+    crate::upstream_health_sync::hydrate_from_store(&upstream_availability, &*storage).await;
+    let upstream_health_sync_slot = Arc::new(tokio::sync::Mutex::new(Some(
+        crate::upstream_health_sync::spawn_upstream_health_sync(
+            Arc::clone(&upstream_availability),
+            Arc::clone(&storage),
+        ),
+    )));
     let notify_cancel = CancellationToken::new();
     let notifier: Arc<dyn RuntimeChangeNotifier> = storage_for_dynamic.clone();
     let notify_listener = Arc::new(
@@ -2332,18 +2336,18 @@ pub async fn open_storage_for_role(
     ))
 }
 
+/// Limits per-upstream state to the upstreams of the current view. Runs for the
+/// view `holder` already has, then for every later one.
 pub(super) fn wire_dynamic_view_eviction(
     holder: DynamicViewHolder,
     upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
     http_bulkheads: Arc<BulkheadRegistry>,
     websocket_bulkheads: Arc<BulkheadRegistry>,
 ) -> DynamicViewHolder {
-    holder.with_on_store(Arc::new(move |view| {
+    let retain_live = move |view: &cc_lb_control::DynamicView| {
         let snapshot = view.upstreams_snapshot();
-        let live_uuids: std::collections::HashSet<uuid::Uuid> =
-            snapshot.iter().map(|u| u.id).collect();
         if let Some(ref availability) = upstream_availability {
-            availability.retain_upstreams(&live_uuids);
+            availability.retain_upstreams(snapshot.iter().map(|u| u.id).collect());
         }
         let live_http: std::collections::HashSet<String> =
             snapshot.iter().map(|u| u.id.to_string()).collect();
@@ -2353,7 +2357,9 @@ pub(super) fn wire_dynamic_view_eviction(
             .collect();
         http_bulkheads.retain_keys(|key| live_http.contains(key));
         websocket_bulkheads.retain_keys(|key| live_ws.contains(key));
-    }))
+    };
+    retain_live(&holder.load());
+    holder.with_on_store(Arc::new(retain_live))
 }
 
 pub(super) struct DispatcherParts {
@@ -2581,7 +2587,7 @@ mod tests {
                     description: String::new(),
                     usage: String::new(),
                     hook_metadata: Default::default(),
-                    supported_slots: vec![PluginSlotKind::Shape],
+                    supported_slots: vec![PluginSlotKind::Router],
                 },
             )
             .await
@@ -2595,7 +2601,14 @@ mod tests {
                 config: serde_json::json!({}),
             })
             .await
-            .expect("insert unsupported slot chain entry");
+            .expect("insert chain entry");
+        // Older servers could store a replacement without an attached slot.
+        sqlx::query("UPDATE wasm_registry_v2 SET supported_slots = ? WHERE id = ?")
+            .bind(r#"["shape"]"#)
+            .bind(entry.id.to_string())
+            .execute(storage_arc.pool())
+            .await
+            .expect("drift the supported slots");
 
         let mut config = Config {
             storage: cc_lb_config::StorageConfig::Sqlite { path: sqlite_path },

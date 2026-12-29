@@ -4,6 +4,7 @@ import type { UsageBucket } from '../../../lib/api';
 import { useNumbers } from '../../../lib/numbers';
 import {
   isIndeterminatePricing,
+  pricingQualifier,
   sumBucketPricing,
 } from '../../../lib/pricingCompleteness';
 import { type PrincipalDefaultLimit, useUsage } from '../../../lib/queries';
@@ -95,7 +96,7 @@ function useRecordedUse(
   cap: TimedCap,
   range: (typeof TIME_PRESETS)[number],
   principalId: string,
-): number | null | undefined {
+): { used: number; partly?: string } | null | undefined {
   const step = rangeStep(range);
   const whole = TIME_PRESET_SECONDS[range] === cap.window_secs;
   const usage = useUsage(
@@ -121,13 +122,17 @@ function useRecordedUse(
         ({ bucket_start_unix_secs: start }) =>
           start >= end - cap.window_secs && start < end,
       );
-  if (
-    cap.kind === 'cost_usd' &&
-    isIndeterminatePricing(sumBucketPricing(inPeriod).pricing_completeness)
-  ) {
-    return undefined;
-  }
-  return counted(cap.kind, inPeriod);
+  const used = counted(cap.kind, inPeriod);
+  if (cap.kind !== 'cost_usd') return { used };
+  const pricing = sumBucketPricing(inPeriod);
+  if (isIndeterminatePricing(pricing.pricing_completeness)) return undefined;
+  return {
+    used,
+    partly:
+      pricing.pricing_completeness === 'partial'
+        ? pricingQualifier(pricing)?.toLowerCase()
+        : undefined,
+  };
 }
 
 /** Under a cap being edited: what it would already count. */
@@ -166,9 +171,10 @@ function CurrentFigure({
   usedBy: string | undefined;
 }) {
   const numbers = useNumbers();
-  const used = useRecordedUse(cap, range, principalId);
-  if (used === undefined) return null;
-  if (used === null) return <Skeleton className="h-4 w-40" />;
+  const recorded = useRecordedUse(cap, range, principalId);
+  if (recorded === undefined) return null;
+  if (recorded === null) return <Skeleton className="h-4 w-40" />;
+  const { used, partly } = recorded;
   // A cap of 0 has its own warning.
   const reached =
     cap.cap_micros !== null && cap.cap_micros > 0 && cap.cap_micros <= used;
@@ -190,6 +196,7 @@ function CurrentFigure({
       <span>
         {cap.kind === 'cost_usd' ? numbers.cost(used) : numbers.compact(used)}
         {` used in the last ${windowWords(cap.window_secs)}`}
+        {partly ? `, ${partly}` : null}
         {usedBy ? `, ${usedBy}` : null}
       </span>
     </p>
@@ -206,7 +213,7 @@ function RecordedUse({
   principalId: string;
 }) {
   const numbers = useNumbers();
-  const used = useRecordedUse(cap, range, principalId);
+  const recorded = useRecordedUse(cap, range, principalId);
   const period = windowWords(cap.window_secs);
   const head = (figure: ReactNode) => (
     <span className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4">
@@ -217,11 +224,11 @@ function RecordedUse({
       </span>
     </span>
   );
-  if (used == null) {
+  if (recorded == null) {
     return (
       <>
         {head(
-          used === null ? (
+          recorded === null ? (
             <Skeleton as="span" className="inline-block h-3 w-24" />
           ) : (
             'Use unavailable'
@@ -236,6 +243,7 @@ function RecordedUse({
       </>
     );
   }
+  const { used, partly } = recorded;
   const fraction = cap.cap_micros > 0 ? used / cap.cap_micros : null;
   return (
     <>
@@ -248,6 +256,7 @@ function RecordedUse({
           </span>
           {fraction === null ? null : ` (${numbers.share(fraction)})`}
           {` in the last ${period}`}
+          {partly ? `, ${partly}` : null}
         </>,
       )}
       {fraction === null ? null : <ShareBar fraction={fraction} />}

@@ -331,10 +331,9 @@ pub struct ListenerConfig {
     pub admin_addr: SocketAddr,
     #[serde(default = "default_metrics_addr")]
     pub metrics_addr: SocketAddr,
-    /// Optional public base URL for the proxy listener (for example
-    /// `https://proxy.example.com`). Surfaced to the Admin UI as the
-    /// default Proxy origin for `/connect` and `/federation` when Admin and
-    /// Proxy use separate hostnames. Can be set via
+    /// Public base URL clients use to reach the proxy listener (for example
+    /// `https://proxy.example.com`). The admin web puts it in client setups
+    /// and asks for the address when this is unset. Can be set via
     /// `CC_LB_LISTENER__PUBLIC_PROXY_URL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_proxy_url: Option<String>,

@@ -365,21 +365,6 @@ impl Lifecycle {
                     RequestKind::MuseTranscribe
                 }
             };
-            let mut candidates = build_candidates(
-                &view,
-                auth.principal_id(),
-                routing_request_kind,
-                &[],
-                &HashMap::new(),
-                &*self.clock,
-            );
-            let eligibility = model_support::Eligibility::filter(
-                &view,
-                &ctx,
-                None,
-                &mut candidates,
-                unix_secs(self.clock.now()),
-            );
             // The operator decides whether public transcriptions may send audio
             // to a subscription account.
             let api_key_only = public_transcription
@@ -420,7 +405,26 @@ impl Lifecycle {
                         && kind_eligible(candidate)
                 });
             };
-            retain_eligible(&mut candidates);
+            let eligible_candidates = || {
+                let mut candidates = build_candidates(
+                    &view,
+                    auth.principal_id(),
+                    routing_request_kind,
+                    &[],
+                    &HashMap::new(),
+                    &*self.clock,
+                );
+                let eligibility = model_support::Eligibility::filter(
+                    &view,
+                    &ctx,
+                    None,
+                    &mut candidates,
+                    unix_secs(self.clock.now()),
+                );
+                retain_eligible(&mut candidates);
+                (candidates, eligibility)
+            };
+            let (mut candidates, eligibility) = eligible_candidates();
             if live_target.is_some() && pinned_upstream_id.is_none() && candidates.is_empty() {
                 return Err(WebSocketError::new(
                     404,
@@ -533,27 +537,65 @@ impl Lifecycle {
                 json_parse_ms: 0.0,
                 body_len: 0,
             };
-            let mut attempted_id = None;
-            let mut last_signing_error = None;
-            let (routed, location, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
-                let id = match attempted_id {
-                    None => first_id,
-                    Some(failed_id) => filtered
-                        .candidates
+            // Filters may have left only the preferred upstream, so the others come
+            // from the full pool, as for a Responses WebSocket.
+            let fallback_candidates = || {
+                let (mut pool, eligibility) = eligible_candidates();
+                if matches!(
+                    kind,
+                    RealtimeWebSocketKind::MuseAsr | RealtimeWebSocketKind::MuseVoice
+                ) {
+                    crate::muse::retain_client_eligible(&mut pool, &sanitized_headers);
+                    crate::muse::retain_quota_available(
+                        &mut pool,
+                        &ctx.canonical_model_id,
+                        now_unix_millis,
+                    );
+                }
+                self.collect_ordered_ws_fallback_candidates(
+                    &view,
+                    filters,
+                    pipeline.terminal.clone(),
+                    &ctx,
+                    &principal,
+                    &pool,
+                    &eligibility,
+                    &[first_id],
+                    filters
                         .iter()
-                        .find(|candidate| candidate.upstream_id != failed_id)
-                        .map(|candidate| candidate.upstream_id)
-                        .ok_or_else(|| {
-                            last_signing_error.unwrap_or_else(|| {
-                                WebSocketError::new(
-                                    502,
-                                    "upstream_signing_failed",
-                                    "could not sign provider WebSocket request",
-                                )
-                            })
-                        })?,
+                        .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID),
+                    now_unix_millis,
+                    codex_backend,
+                    true,
+                )
+            };
+            let mut fallbacks = None;
+            let mut attempts = 1;
+            // The upstream to try after one that could not sign, or its error when the
+            // session must stay there or no other upstream is left.
+            let mut next_upstream = |error: WebSocketError| {
+                if pinned_upstream_id.is_some() || attempts >= self::routing::MAX_UPSTREAM_ATTEMPTS
+                {
+                    return Err(error);
+                }
+                let fallbacks = fallbacks.get_or_insert_with(|| {
+                    fallback_candidates()
+                        .unwrap_or_else(|failure| {
+                            if let Some(observer) = observer.as_ref() {
+                                observer.record_internal_error(failure.internal_error());
+                            }
+                            Vec::new()
+                        })
+                        .into_iter()
+                });
+                let Some(next) = fallbacks.next() else {
+                    return Err(error);
                 };
-                attempted_id = Some(id);
+                attempts += 1;
+                Ok(next.upstream_id)
+            };
+            let mut id = first_id;
+            let (routed, location, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
                 let record = view
                     .upstreams_snapshot()
                     .iter()
@@ -625,21 +667,12 @@ impl Lifecycle {
                 let signer = match vertex_location::build_signer(&view, record, &upstream).await {
                     Ok(signer) => signer,
                     Err(_) => {
-                        let error = WebSocketError::new(
+                        id = next_upstream(WebSocketError::new(
                             502,
                             "upstream_signing_failed",
                             "could not load provider credentials",
-                        );
-                        if attempted_id == Some(first_id)
-                            && filtered
-                                .candidates
-                                .iter()
-                                .any(|candidate| candidate.upstream_id != id)
-                        {
-                            last_signing_error = Some(error);
-                            continue;
-                        }
-                        return Err(error);
+                        ))?;
+                        continue;
                     }
                 };
                 let prepare_signer_ms = signer_started.elapsed().as_secs_f64() * 1_000.0;
@@ -647,21 +680,12 @@ impl Lifecycle {
                 let signed = match sign_request(signer.as_ref(), shaped.clone()).await {
                     Ok(signed) => signed,
                     Err(_) => {
-                        let error = WebSocketError::new(
+                        id = next_upstream(WebSocketError::new(
                             502,
                             "upstream_signing_failed",
                             "could not sign provider WebSocket request",
-                        );
-                        if attempted_id == Some(first_id)
-                            && filtered
-                                .candidates
-                                .iter()
-                                .any(|candidate| candidate.upstream_id != id)
-                        {
-                            last_signing_error = Some(error);
-                            continue;
-                        }
-                        return Err(error);
+                        ))?;
+                        continue;
                     }
                 };
                 let sign_ms = duration_to_ms(sign_started.elapsed());

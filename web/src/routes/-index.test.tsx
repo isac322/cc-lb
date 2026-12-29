@@ -1076,6 +1076,24 @@ describe('Provider page', () => {
       expect(spend.getAttribute('href')).toContain('upstream_id=id-claude-key');
     });
 
+    it('names what is missing from a spend that is only partly priced', async () => {
+      overviewServer({
+        upstreams: [claude, claudeKey],
+        spend: {
+          'claude-key': {
+            request_count: 13,
+            priced_request_count: 1,
+            unpriced_request_count: 12,
+            virtual_cost_micros: 1_500_000,
+          },
+        },
+      });
+      await openPage();
+      expect(
+        await screen.findByText('$1.50 in the last 7 days, 12 unpriced'),
+      ).toBeDefined();
+    });
+
     it('keeps the old range beside the old spend while a new one loads', async () => {
       const user = userEvent.setup();
       const server = overviewServer({

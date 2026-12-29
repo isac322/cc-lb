@@ -756,6 +756,7 @@ dependencies = [
  "hyper-util",
  "rustls",
  "serde_json",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.21",
  "tikv-jemallocator",

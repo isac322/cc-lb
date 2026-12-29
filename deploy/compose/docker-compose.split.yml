@@ -1,10 +1,13 @@
 services:
   postgres:
+    restart: unless-stopped
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: cc_lb
       POSTGRES_PASSWORD: cc_lb
       POSTGRES_DB: cc_lb
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
     ports:
       - "${CC_LB_PG_PORT:-5432}:5432"
     healthcheck:
@@ -14,6 +17,9 @@ services:
       retries: 30
 
   proxy-a:
+    restart: unless-stopped
+    # Longer than drain_secs in cc-lb.split.toml plus the shutdown steps after it.
+    stop_grace_period: 90s
     build:
       context: ../..
       dockerfile: Dockerfile
@@ -39,6 +45,9 @@ services:
         condition: service_healthy
 
   proxy-b:
+    restart: unless-stopped
+    # Longer than drain_secs in cc-lb.split.toml plus the shutdown steps after it.
+    stop_grace_period: 90s
     build:
       context: ../..
       dockerfile: Dockerfile
@@ -64,6 +73,7 @@ services:
         condition: service_healthy
 
   admin:
+    restart: unless-stopped
     build:
       context: ../..
       dockerfile: Dockerfile
@@ -77,6 +87,7 @@ services:
     environment:
       CC_LB_MASTER_KEY: "${CC_LB_MASTER_KEY:?CC_LB_MASTER_KEY must be set}"
       CC_LB_ADMIN_TOKEN: "${CC_LB_ADMIN_TOKEN:?CC_LB_ADMIN_TOKEN must be set}"
+      # CC_LB_LISTENER__PUBLIC_PROXY_URL: "http://<host clients use>:8080"
     ports:
       - "9090:9090"
       - "9093:9091"
@@ -88,6 +99,7 @@ services:
         condition: service_healthy
 
 volumes:
+  postgres_data:
   proxy_a_data:
   proxy_b_data:
   admin_data:

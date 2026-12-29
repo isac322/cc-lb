@@ -116,9 +116,10 @@ async fn postgres_oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_sa
                     run_oauth_refresh_watchdog(&backend, &[target], TICK_UNIX_SECS + 60).await?;
                 assert_eq!(second.seeded, 0);
 
-                // Rescheduling recovery row from Running back to retryable Pending stays Active.
+                // A recovery row that waits for its retry is reported as such, and still covers
+                // the credential: the watchdog must not seed a second job beside it.
                 sqlx::query(
-                    "UPDATE apalis.jobs SET status = 'Pending', attempts = 1, max_attempts = 5 WHERE job_type = $1 AND idempotency_key = $2",
+                    "UPDATE apalis.jobs SET status = 'Pending', attempts = 1, max_attempts = 5, run_at = now() + interval '10 minutes' WHERE job_type = $1 AND idempotency_key = $2",
                 )
                 .bind(ADAPTIVE_QUEUE)
                 .bind(&recovery_key_1)
@@ -126,8 +127,11 @@ async fn postgres_oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_sa
                 .await?;
                 assert_eq!(
                     backend.adaptive_task_key_family_state(&recovery_key_1).await?,
-                    cc_lb_scheduler::worker::AdaptiveTaskKeyState::Active
+                    cc_lb_scheduler::worker::AdaptiveTaskKeyState::RetryScheduled
                 );
+                let parked =
+                    run_oauth_refresh_watchdog(&backend, &[target], TICK_UNIX_SECS + 90).await?;
+                assert_eq!(parked.seeded, 0);
 
                 // If the recovery row also exhausts, family becomes TerminalFailure and a later
                 // tick seeds a new recovery row.
@@ -172,6 +176,89 @@ async fn postgres_oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_sa
                     backend.adaptive_task_key_family_state(&canonical_key).await?,
                     cc_lb_scheduler::worker::AdaptiveTaskKeyState::Done
                 );
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_task_state_tells_a_scheduled_retry_from_active_work() -> TestResult<()> {
+    use cc_lb_scheduler::worker::AdaptiveTaskKeyState::{
+        self, Active, Done, Missing, RetryScheduled, TerminalFailure,
+    };
+
+    // (status, attempts, seconds until due), canonical row first, recovery rows after it.
+    type Row = (&'static str, i32, i32);
+    let families: [(&[Row], AdaptiveTaskKeyState); 15] = [
+        (&[], Missing),
+        (&[("Pending", 0, 600)], Active),
+        (&[("Pending", 1, 600)], RetryScheduled),
+        (&[("Pending", 1, -600)], Active),
+        (&[("Queued", 1, 600)], Active),
+        (&[("Running", 1, 600)], Active),
+        (&[("Failed", 1, 600)], Active),
+        (&[("Failed", 5, 600)], TerminalFailure),
+        (&[("Killed", 1, 600)], TerminalFailure),
+        (&[("Done", 1, 600)], Done),
+        (&[("Pending", 1, 600), ("Running", 1, 0)], Active),
+        (&[("Killed", 5, 0), ("Pending", 1, 600)], RetryScheduled),
+        (&[("Done", 1, 0), ("Pending", 1, 600)], RetryScheduled),
+        (&[("Killed", 5, 0), ("Done", 1, 0)], Done),
+        (&[("Killed", 5, 0), ("Pending", 1, -600)], Active),
+    ];
+    with_isolated_postgres(move |pool, backend| {
+        Box::pin(async move {
+            for (recovery, (rows, expected)) in ["watchdog", "bridge"]
+                .into_iter()
+                .flat_map(|recovery| families.map(|family| (recovery, family)))
+            {
+                let base = format!("adaptive:oauth_refresh:{}:gen:1:exp:1", Uuid::new_v4());
+                let mut last_key = base.clone();
+                for (index, (status, attempts, due_in_secs)) in rows.iter().enumerate() {
+                    let key = match index {
+                        0 => base.clone(),
+                        tick => format!("{base}:{recovery}:{tick}"),
+                    };
+                    last_key.clone_from(&key);
+                    sqlx::query(
+                        "INSERT INTO apalis.jobs (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+                         VALUES ('null'::bytea, $1, $2, $3, $4, 5, now() + make_interval(secs => $5), $6)",
+                    )
+                    .bind(ulid::Ulid::generate().to_string())
+                    .bind(ADAPTIVE_QUEUE)
+                    .bind(status)
+                    .bind(attempts)
+                    .bind(f64::from(*due_in_secs))
+                    .bind(&key)
+                    .execute(&pool)
+                    .await?;
+                    assert_eq!(
+                        backend.get_adaptive_task_statuses_by_key(&key).await?[0].retry_scheduled,
+                        *status == "Pending" && *attempts > 0 && *due_in_secs > 0,
+                        "{status} {attempts} {due_in_secs}"
+                    );
+                }
+                for key in [&base, &last_key] {
+                    assert_eq!(
+                        backend.adaptive_task_key_family_state(key).await?,
+                        expected,
+                        "{recovery} {rows:?}"
+                    );
+                    assert_eq!(
+                        backend.find_active_adaptive_key_in_family(key).await?,
+                        matches!(expected, Active | RetryScheduled).then(|| last_key.clone()),
+                        "{recovery} {rows:?}"
+                    );
+                }
+                if rows.len() <= 1 {
+                    assert_eq!(
+                        backend.adaptive_task_key_state(&base).await?,
+                        expected,
+                        "{rows:?}"
+                    );
+                }
             }
             Ok(())
         })

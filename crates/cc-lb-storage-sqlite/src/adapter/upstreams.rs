@@ -204,6 +204,11 @@ impl UpstreamStore for SqliteStorage {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlite_error)?;
+        sqlx::query("DELETE FROM upstream_health_state_v1 WHERE upstream_id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlite_error)?;
         tx.commit().await.map_err(map_sqlx_error)
     }
 

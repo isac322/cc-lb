@@ -130,6 +130,7 @@ class FakeServer {
     { id: UPSTREAM, name: 'anthropic-main', kind: 'claude_api_key' },
   ];
   status: Record<string, unknown> = { uptime_secs: 120 };
+  offer: Record<string, unknown> = {};
   writes: Write[] = [];
   /** Consulted first; undefined falls through to the records. */
   answer: (method: string, path: string) => Answer | undefined = () =>
@@ -182,6 +183,7 @@ class FakeServer {
         principals: { principals: this.principals },
         upstreams: { upstreams: this.upstreams },
         status: this.status,
+        connect: this.offer,
         'plugins/registry': { entries: [] },
         'plugins/default-chains': { slot: 'router', entries: [], revision: 1 },
       };
@@ -398,8 +400,37 @@ describe('automated setup', () => {
     return navigator.clipboard.readText();
   }
 
+  test('without a configured proxy address, asks for it and never names its own', async () => {
+    const { user } = await open('/federation?tab=setup');
+    const field =
+      await screen.findByLabelText<HTMLInputElement>('Public proxy URL');
+    expect(field.value).toBe('');
+    const text = await prompt(user);
+    expect(text).toContain('https://<your-cc-lb-host>');
+    expect(text).not.toContain(
+      `Proxy base URL (for exchange verification and client handoff): \`${window.location.origin}`,
+    );
+  });
+
+  test('a proxy address that cannot be read is said, and Retry brings it', async () => {
+    let down = true;
+    server.offer = { public_proxy_url: 'https://proxy.example.com' };
+    server.answer = (_method, path) =>
+      down && path === 'connect'
+        ? { status: 400, body: { error: 'nope' } }
+        : undefined;
+    const { user } = await open('/federation?tab=setup');
+    await screen.findByText('Could not load the proxy address.');
+    expect(screen.getByLabelText('Public proxy URL')).toBeDefined();
+    down = false;
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(async () =>
+      expect(await prompt(user)).toContain('https://proxy.example.com'),
+    );
+  });
+
   test('copies a prompt with the server addresses and the answers', async () => {
-    server.status = { public_proxy_url: 'https://proxy.example.com' };
+    server.offer = { public_proxy_url: 'https://proxy.example.com' };
     const { user } = await open('/federation?tab=setup');
     await fill(
       user,
@@ -437,7 +468,7 @@ describe('automated setup', () => {
   ] as const)(
     '%s: untouched, the page adds nothing to the preset',
     async (name, idpPreset) => {
-      server.status = { public_proxy_url: 'https://proxy.example.com' };
+      server.offer = { public_proxy_url: 'https://proxy.example.com' };
       const { user } = await open('/federation?tab=setup');
       await user.click(await screen.findByRole('radio', { name }));
       const input = {

@@ -9,9 +9,9 @@ import type { FederationIssuer } from '../../../lib/api';
 import { normalizeAuthorityUrl } from '../../../lib/federationRuleSummary';
 import { resolveDefaultProxyOrigin } from '../../../lib/proxyOrigin';
 import {
+  useConnectOffer,
   useCreateFederationIssuer,
   useCreateFederationRule,
-  useStatus,
 } from '../../../lib/queries';
 import { useCopyButton } from '../../../lib/useCopyButton';
 import { CodeBlock } from '../../kit/CopyField';
@@ -21,6 +21,7 @@ import { filledCaps } from '../../principals/LimitsEditor';
 import { useZeroCapConfirm } from '../../principals/ZeroCapConfirm';
 import { CopyLabel } from '../../ui/CopyLabel';
 import { DetailRow, DetailRows } from '../../ui/DetailPane';
+import { LoadFailureLine } from '../../ui/LoadFailure';
 import { DocumentFrame } from '../../ui/PageFrame';
 import {
   Button,
@@ -327,7 +328,7 @@ export function AddProvider({
 }) {
   const createIssuer = useCreateFederationIssuer();
   const createRule = useCreateFederationRule();
-  const statusQuery = useStatus();
+  const offer = useConnectOffer();
   const pending = createIssuer.isPending || createRule.isPending;
   const zeroCaps = useZeroCapConfirm();
 
@@ -361,7 +362,7 @@ export function AddProvider({
   const [adminUrl, setAdminUrl] = useState(() => window.location.origin);
   const [typedProxyUrl, setProxyUrl] = useState<string | null>(null);
   const defaultProxyUrl = resolveDefaultProxyOrigin(
-    statusQuery.data?.public_proxy_url,
+    offer.data?.public_proxy_url,
   );
   const proxyUrl = typedProxyUrl ?? defaultProxyUrl;
 
@@ -717,15 +718,24 @@ export function AddProvider({
     </Field>
   );
   const proxyField = (
-    <Field label="Public proxy URL" error={urlErrors.proxy ?? undefined}>
-      <Input
-        type="url"
-        className={cx(INPUT_CLASS, 'font-mono text-data')}
-        placeholder="https://proxy.example.com"
-        value={proxyUrl}
-        onChange={(event) => setProxyUrl(event.target.value)}
-      />
-    </Field>
+    <div className="flex min-w-0 flex-col gap-2">
+      <Field label="Public proxy URL" error={urlErrors.proxy ?? undefined}>
+        <Input
+          type="url"
+          className={cx(INPUT_CLASS, 'font-mono text-data')}
+          placeholder="https://proxy.example.com"
+          value={proxyUrl}
+          onChange={(event) => setProxyUrl(event.target.value)}
+        />
+      </Field>
+      {offer.isFetched && !offer.data ? (
+        <LoadFailureLine
+          what="the proxy address"
+          retrying={offer.isFetching}
+          onRetry={() => void offer.refetch()}
+        />
+      ) : null}
+    </div>
   );
   const addressGrid = (fields: ReactNode) => (
     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">{fields}</div>
@@ -734,7 +744,7 @@ export function AddProvider({
   // on the starting value only, so a field does not move while it is edited.
   const askAdmin = validateEndpointInput(window.location.origin, '') !== null;
   const askProxy =
-    !statusQuery.isPending &&
+    offer.isFetched &&
     validateEndpointInput(defaultProxyUrl, '', { allowClusterHttp: true }) !==
       null;
   /** The first problem inside "More options", shown on its closed line. */

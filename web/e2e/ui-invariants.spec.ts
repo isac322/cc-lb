@@ -1176,6 +1176,61 @@ for (const vp of VIEWPORTS) {
   });
 }
 
+for (const width of [390, 1440]) {
+  test(`D2: a long unbroken name wraps inside its dialogs at ${width}px`, async ({ page }) => {
+    const name = 'release.engineering.automation.account@subsidiary.example.com-x';
+    await page.setViewportSize({ width, height: 844 });
+    await installMockAdminApi(page);
+    await page.route('**/admin/v1/principals', (route) =>
+      route.fulfill({
+        json: {
+          principals: [
+            {
+              id: 'p-long',
+              name,
+              kind: 'machine',
+              enabled: true,
+              revision: 1,
+              allowed_models: [],
+              allowed_upstreams: [],
+              default_limits: [],
+              cache_keepalive: null,
+            },
+          ],
+        },
+      }),
+    );
+    /** The title and controls that reach past the dialog's edge. */
+    const cutOff = async (role: 'dialog' | 'alertdialog') => {
+      const dialog = page.getByRole(role);
+      await expect(dialog).toContainText(name);
+      await expect(dialog).not.toHaveAttribute('data-starting-style');
+      return dialog.evaluate((el) => {
+        for (const animation of el.getAnimations()) animation.finish();
+        const edge = el.getBoundingClientRect();
+        return [...el.querySelectorAll('h2, input, button')]
+          .filter((part) => {
+            const range = document.createRange();
+            range.selectNodeContents(part);
+            return [part.getBoundingClientRect(), range.getBoundingClientRect()].some(
+              (box) => box.width > 0 && (box.left < edge.left || box.right > edge.right),
+            );
+          })
+          .map((part) => part.getAttribute('aria-label') ?? part.textContent);
+      });
+    };
+
+    await page.goto('/principals?selectedId=p-long&view=keys', { waitUntil: 'domcontentloaded' });
+    await page.getByRole('button', { name: 'Issue key' }).first().click({ timeout: 15_000 });
+    expect(await cutOff('dialog'), 'issue a key').toEqual([]);
+    await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+
+    await page.getByRole('button', { name: /^More actions/ }).first().click();
+    await page.getByRole('menuitem', { name: 'Delete' }).click();
+    expect(await cutOff('alertdialog'), 'delete').toEqual([]);
+  });
+}
+
 test('Settings Workload identities handoff and 3-step WIF connect flow work end-to-end at 1440px', async ({
   page,
 }) => {

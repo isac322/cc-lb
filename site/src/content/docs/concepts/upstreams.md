@@ -98,7 +98,7 @@ If the issuer rejects the configured grant or scope, cc-lb stops automatic reque
 
 ### Endpoint and security
 
-`base_url` must use `http` or `https` and cannot contain credentials. Workspace lists and reported usage need the default endpoint, `https://api.anthropic.com`. Changing `base_url` does not require re-entering the key. Grant upstream edit access only to operators trusted to redirect credentialed traffic. The audit entry records the old and new hosts, not the key.
+`base_url` must use `http` or `https` and cannot contain credentials. Workspace lists and reported usage need the default endpoint, `https://api.anthropic.com`. Changing `base_url` does not require re-entering the key. Grant the `upstream_credentials:update` permission only to operators trusted to redirect credentialed traffic. The audit entry records the old and new hosts, not the key.
 
 API-key preflight and usage state do not affect `/readyz`.
 

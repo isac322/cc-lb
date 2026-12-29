@@ -2,13 +2,20 @@ import type { LinkProps } from '@tanstack/react-router';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { type ReactNode, useEffect, useRef } from 'react';
 import { useNumbers } from '../../../lib/numbers';
+import { pricingQualifier } from '../../../lib/pricingCompleteness';
 import {
   isOAuthUpstreamKind,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
 } from '../../../lib/providers';
 import { compareNames, type UpstreamState } from '../../../lib/upstreamState';
+import {
+  knownCost,
+  NO_USAGE,
+  type UsageTotals,
+} from '../../../lib/usageTotals';
 import { useElementWidth } from '../../kit/useElementWidth';
+import { CostValue } from '../../ui/CostValue';
 import { LaneKey } from '../../ui/Lane';
 import { ProviderLogo } from '../../ui/ProviderLogo';
 import { cx, Section, Skeleton } from '../../ui/primitives';
@@ -27,7 +34,6 @@ import { WindowSwatch } from '../../ui/WindowSwatch';
 import { LimitCell } from './LimitCell';
 import { useLimitExtras } from './LimitExtras';
 import { FaultMark, faultSentences, shortName } from './UpstreamRow';
-import type { Usage7d } from './usage7d';
 
 const NAME_WIDTH = 200;
 const COLUMN_WIDTH = 150;
@@ -478,6 +484,21 @@ function SubscriptionTable({
   );
 }
 
+/** "$1.00 at list price", with what is missing, or only the reason. */
+function stackedCost(
+  used: UsageTotals,
+  cost: (micros: number) => string,
+): string | undefined {
+  const known = knownCost(used);
+  const qualifier = pricingQualifier(used.pricing);
+  if (known === null) return qualifier;
+  const partly =
+    used.pricing.pricing_completeness === 'partial'
+      ? ` (${qualifier?.toLowerCase()})`
+      : '';
+  return `${cost(known)} at list price${partly}`;
+}
+
 function KeyTable({
   states,
   width,
@@ -488,22 +509,20 @@ function KeyTable({
   onOpen,
 }: TableContext & {
   states: readonly UpstreamState[];
-  usage: ReadonlyMap<string, Usage7d> | undefined;
+  usage: ReadonlyMap<string, UsageTotals> | undefined;
 }) {
   const { cost, compact, exact } = useNumbers();
   const hasPayers = states.some((state) => payers(state).length > 0);
   const spent = (id: string) =>
-    usage === undefined
-      ? null
-      : (usage.get(id) ?? { cost_usd_micros: 0, tokens: 0 });
+    usage === undefined ? null : (usage.get(id) ?? NO_USAGE);
   const sorted = sortStates(states, sorting, ({ upstream }, column) => {
     const used = spent(upstream.id);
     if (!used) return null;
     // A column of another table leaves these rows in the order of the page.
     return column === 'cost'
-      ? used.cost_usd_micros
+      ? knownCost(used)
       : column === 'tokens'
-        ? used.tokens
+        ? used.input + used.output
         : null;
   });
   return (
@@ -573,12 +592,16 @@ function KeyTable({
                   <TableCell
                     numeric
                     className="py-3 align-top"
-                    title={used ? exact(used.tokens) : undefined}
+                    title={used ? exact(used.input + used.output) : undefined}
                   >
-                    {used ? compact(used.tokens) : <EmptyValue />}
+                    {used ? compact(used.input + used.output) : <EmptyValue />}
                   </TableCell>
                   <TableCell numeric className="py-3 align-top">
-                    {used ? cost(used.cost_usd_micros) : <EmptyValue />}
+                    {used ? (
+                      <CostValue micros={used.cost} pricing={used.pricing} />
+                    ) : (
+                      <EmptyValue />
+                    )}
                   </TableCell>
                 </TableRow>
               );
@@ -611,8 +634,8 @@ function KeyTable({
                   <span className="flex flex-col gap-0.5 pl-6.5 text-text-muted tabular-nums">
                     {used ? (
                       <span>
-                        {cost(used.cost_usd_micros)} at list price,{' '}
-                        {compact(used.tokens)} tokens in 7 days
+                        {stackedCost(used, cost)},{' '}
+                        {compact(used.input + used.output)} tokens in 7 days
                       </span>
                     ) : null}
                     {payers(state).map((link) => (
@@ -654,7 +677,7 @@ export function UpstreamsTable({
   /** In the order the page sorts them. */
   states: readonly UpstreamState[];
   pending: boolean;
-  usage: ReadonlyMap<string, Usage7d> | undefined;
+  usage: ReadonlyMap<string, UsageTotals> | undefined;
   /** The row a detail was opened from; it takes focus back. */
   returnTo: string | null;
   /** The column sort of the address. */

@@ -366,13 +366,4 @@ impl UpstreamHealthStateStore for SqliteStorage {
     ) -> StorageResult<bool> {
         super::upstream_api_key_stop::clear_invalid(self, upstream_id, revision, generation).await
     }
-
-    async fn delete_upstream_health(&self, upstream_id: Uuid) -> StorageResult<()> {
-        sqlx::query("DELETE FROM upstream_health_state_v1 WHERE upstream_id = ?")
-            .bind(upstream_id.to_string())
-            .execute(self.pool())
-            .await
-            .map_err(map_sqlx_error)?;
-        Ok(())
-    }
 }

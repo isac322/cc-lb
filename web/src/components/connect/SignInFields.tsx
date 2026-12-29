@@ -287,7 +287,7 @@ export function SignInFields({ setup }: { setup: ConnectSetup }) {
         >
           <TextField
             label="Proxy origin"
-            labelHelp="Defaults to listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when set, or this browser origin."
+            labelHelp="Defaults to listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL)."
             type="url"
             field="origin"
             value={setup.origin}

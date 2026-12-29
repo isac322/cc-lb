@@ -1156,8 +1156,6 @@ async fn m_off_head_edge_modes_do_not_weaken_control_plane_or_route_map() {
                 },
             ),
             ("GET", ROLES, StatusCode::FORBIDDEN),
-            ("OPTIONS", "/admin/v1/status", StatusCode::FORBIDDEN),
-            ("GET", "/admin/v1/not-a-route", StatusCode::FORBIDDEN),
         ] {
             assert_eq!(
                 fixture
@@ -1168,20 +1166,53 @@ async fn m_off_head_edge_modes_do_not_weaken_control_plane_or_route_map() {
                 "{mode} {method} {path}"
             );
         }
-        assert_eq!(
-            fixture
-                .request(None, "OPTIONS", "/admin/v1/status", None, None)
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            fixture
-                .request(None, "GET", "/admin/v1/not-a-route", None, None)
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
+        let unenrolled = fixture.human("never-seen");
+        for caller in [None, Some(&viewer), Some(&unenrolled)] {
+            for (method, path) in [
+                ("GET", "/admin/v1"),
+                ("GET", "/admin/v1/"),
+                ("GET", "/admin/v1/not-a-route"),
+                ("POST", "/admin/v1/not-a-route/nested"),
+                ("OPTIONS", "/admin/v1/not-a-route"),
+            ] {
+                let (status, _, body) = fixture
+                    .request(caller.map(String::as_str), method, path, None, None)
+                    .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{mode} {method} {path}");
+                assert_eq!(body, Value::Null, "{mode} {method} {path}");
+            }
+            for method in ["OPTIONS", "DELETE"] {
+                let (status, headers, body) = fixture
+                    .request(
+                        caller.map(String::as_str),
+                        method,
+                        "/admin/v1/status",
+                        None,
+                        None,
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{mode} {method}");
+                assert_eq!(headers[header::ALLOW], "GET,HEAD", "{mode} {method}");
+                assert_eq!(body, Value::Null, "{mode} {method}");
+            }
+        }
+        for (method, path) in [
+            ("GET", "/admin/v1/not-a-route"),
+            ("OPTIONS", "/admin/v1/status"),
+        ] {
+            for headers in [&[][..], &[(ACCESS_HEADER, "not-a-token")][..]] {
+                assert_eq!(
+                    fixture
+                        .server
+                        .client
+                        .json_without_bearer(method, path, None, headers)
+                        .await
+                        .0,
+                    StatusCode::UNAUTHORIZED,
+                    "{mode} {method} {path}"
+                );
+            }
+        }
         assert_eq!(
             fixture
                 .request(

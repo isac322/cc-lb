@@ -1,6 +1,6 @@
 use crate::common;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Row as _, sqlite::SqlitePoolOptions};
 use std::time::Duration;
 
@@ -27,15 +27,33 @@ async fn api_oauth_usage_returns_anthropic_usage_shape() {
 
 #[tokio::test]
 async fn api_oauth_usage_unauthenticated_persists_classified_failure_row() {
+    let error = assert_rejection_persists_one_failure_row("/api/oauth/usage").await;
+    assert_eq!(
+        error,
+        json!({"error": "authentication_error", "message": "invalid api key format"})
+    );
+}
+
+#[tokio::test]
+async fn anthropic_api_oauth_usage_unauthenticated_uses_the_provider_envelope() {
+    let error = assert_rejection_persists_one_failure_row("/anthropic/api/oauth/usage").await;
+    assert_eq!(
+        error,
+        json!({
+            "type": "error",
+            "error": {"type": "authentication_error", "message": "invalid api key format"},
+        })
+    );
+}
+
+async fn assert_rejection_persists_one_failure_row(path: &str) -> Value {
     let server = common::spawn_inprocess_server().await;
 
-    let response = common::proxy_get(server.proxy_addr, "/api/oauth/usage", "invalid-key")
+    let response = common::proxy_get(server.proxy_addr, path, "invalid-key")
         .await
         .expect("unauthenticated usage route");
 
     assert_eq!(response.status, 401);
-    let json: Value = serde_json::from_str(&response.body).expect("error json");
-    assert_eq!(json["error"], "authentication_error");
 
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
@@ -63,8 +81,9 @@ async fn api_oauth_usage_unauthenticated_persists_classified_failure_row() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for authentication_failed row on /api/oauth/usage"
+            "timed out waiting for authentication_failed row on {path}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    serde_json::from_str(&response.body).expect("error json")
 }

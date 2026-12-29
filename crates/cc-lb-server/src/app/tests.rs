@@ -6990,6 +6990,63 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
     );
 }
 
+/// An upstream has a breaker series as soon as the first view is built. A view
+/// without changes stores nothing, so waiting for a store could take forever.
+#[test]
+fn wiring_the_first_view_publishes_every_breaker_state() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let mut config = Config::default();
+        config.circuit_breaker.failures_to_open = 1;
+        let availability = Arc::new(cc_lb_engine::UpstreamAvailability::new(
+            cc_lb_engine::UpstreamHealthConfig::from(config.circuit_breaker),
+            Arc::new(cc_lb_clock::SystemClock),
+        ));
+        let url = Url::parse("http://127.0.0.1:1/").expect("url parses");
+        let healthy = websocket_upstream(1, "healthy", url.clone());
+        let mut disabled = websocket_upstream(2, "disabled", url.clone());
+        disabled.enabled = false;
+        let demoted = websocket_upstream(3, "demoted", url);
+        // Wiring publishes the state an upstream already has, not a constant 0.
+        availability.record_overload(
+            demoted.id,
+            None,
+            cc_lb_engine::HealthDegradationReason::Overload,
+        );
+
+        let initial = cc_lb_control::DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(WebSocketTestSignerFactory))
+            .principal_view(Arc::new(PrincipalView::for_tests(
+                TEST_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                HashMap::new(),
+            )))
+            .upstream_records(vec![healthy.clone(), disabled.clone(), demoted.clone()])
+            .build();
+        let _holder = wire_dynamic_view_eviction(
+            DynamicViewHolder::new(initial),
+            Some(availability),
+            Arc::new(BulkheadRegistry::new()),
+            Arc::new(BulkheadRegistry::new()),
+        );
+
+        let rendered = handle.render();
+        for (upstream, state) in [(healthy, 0), (disabled, 0), (demoted, 2)] {
+            let series = format!(
+                "cc_lb_circuit_breaker_state{{upstream=\"{}\"}} {state}",
+                upstream.id
+            );
+            assert!(
+                rendered.lines().any(|line| line == series),
+                "{series} is missing from:\n{rendered}"
+            );
+        }
+    });
+}
+
 #[tokio::test]
 async fn responses_websocket_stalled_connect_on_one_lane_does_not_block_other_lane() {
     let fast_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fast");

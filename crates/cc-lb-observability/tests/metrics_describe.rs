@@ -307,6 +307,33 @@ fn registry_holds_every_definition_group_without_duplicates() {
     }
 }
 
+/// The engine emits these; its own tests compare the labels it emits with this
+/// registry.
+#[test]
+fn upstream_health_metrics_are_declared() {
+    let exposition = render(|| {
+        register_metrics();
+        metrics::gauge!("cc_lb_circuit_breaker_state", "upstream" => "upstream-a").set(2.0);
+        metrics::counter!(
+            "cc_lb_upstream_health_transitions_total",
+            "upstream" => "upstream-a",
+            "from" => "healthy",
+            "to" => "demoted",
+            "reason" => "overload",
+        )
+        .increment(1);
+        metrics::counter!("cc_lb_routing_health_panic_total").increment(1);
+    });
+    for family in [
+        "cc_lb_circuit_breaker_state",
+        "cc_lb_upstream_health_transitions_total",
+        "cc_lb_routing_health_panic_total",
+    ] {
+        assert!(exposition.families().contains(family), "{family}");
+    }
+    assert_matches_declared_contract(&exposition);
+}
+
 const CACHE_PREDICTION_METRIC: &str = "cc_lb_cache_prediction_total";
 
 #[test]

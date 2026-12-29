@@ -274,8 +274,6 @@ pub trait UpstreamHealthStateStore: Send + Sync {
         lease_ttl_ms: u64,
     ) -> StorageResult<ProbeLeaseResult>;
 
-    async fn delete_upstream_health(&self, upstream_id: Uuid) -> StorageResult<()>;
-
     /// Active stops for enabled, non-deleted upstreams, each carrying the current spec revision.
     async fn list_api_key_stops(&self) -> StorageResult<Vec<ApiKeyStop>>;
 

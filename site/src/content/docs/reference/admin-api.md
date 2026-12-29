@@ -39,7 +39,7 @@ JSON body containing `api_key_value`. The writer accepts `skip_preflight` and,
 for Anthropic, `workspace_id` or `clear_workspace_id`. It returns the updated
 upstream with a new `ETag`, not the key.
 
-All three credential writers accept optional `base_url` or `clear_base_url: true`
+All four credential writers accept optional `base_url` or `clear_base_url: true`
 to change the destination in the same write. Without a replacement credential,
 use `PUT /admin/v1/upstreams/{id}/destination` with the current `ETag` in
 `If-Match`. Send `{"base_url":"https://gateway.example.com"}` or

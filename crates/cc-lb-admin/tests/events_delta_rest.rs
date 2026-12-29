@@ -492,12 +492,8 @@ async fn event_detail_query_transport_preserves_empty_extra_and_fallback_boundar
         "/admin/v1/unknown-event-detail",
     ] {
         let (status, _, bytes) = authed_bytes(admin.clone(), "GET", uri, None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
-            "forbidden",
-            "{uri}"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert!(bytes.is_empty(), "{uri}: {bytes:?}");
     }
     let mut entries = storage
         .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 100, false)

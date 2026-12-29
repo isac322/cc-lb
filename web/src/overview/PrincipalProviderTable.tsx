@@ -11,6 +11,7 @@ import {
   useState,
 } from 'react';
 import { useElementWidth } from '../components/kit/useElementWidth';
+import { CostValue } from '../components/ui/CostValue';
 import { NoMatches } from '../components/ui/NoMatches';
 import { cx, Skeleton } from '../components/ui/primitives';
 import {
@@ -22,11 +23,9 @@ import {
   TableRow,
   TableRowLink,
 } from '../components/ui/Table';
-import { share, useNumbers } from '../lib/numbers';
+import { share } from '../lib/numbers';
 import {
   isIndeterminatePricing,
-  type PricingCounts,
-  pricingQualifier,
   sumPricingCounts,
 } from '../lib/pricingCompleteness';
 import {
@@ -43,31 +42,6 @@ import type {
 // paint the same surface at every point in the hover transition.
 const PRINCIPAL_BODY_CELL_CLASS = 'bg-inherit';
 
-function CostValue({
-  micros,
-  pricing,
-}: {
-  micros: number;
-  pricing: PricingCounts;
-}) {
-  const numbers = useNumbers();
-  const indeterminate = isIndeterminatePricing(pricing.pricing_completeness);
-  const qualifier = pricingQualifier(pricing);
-  const text = indeterminate ? '—' : numbers.cost(micros);
-
-  return (
-    <span
-      className={
-        indeterminate ? 'tabular-nums text-text-faint' : 'tabular-nums'
-      }
-      title={qualifier}
-      aria-label={qualifier ? `${text} (${qualifier})` : undefined}
-    >
-      {text}
-      {qualifier ? <span className="sr-only">{` (${qualifier})`}</span> : null}
-    </span>
-  );
-}
 function fmtCache(value: number | null): string {
   return value == null ? '—' : share(value);
 }

@@ -66,7 +66,7 @@ function urlError(
     : error;
 }
 
-function originError(raw: string, auth: ConnectAuthKind): string | null {
+export function originError(raw: string, auth: ConnectAuthKind): string | null {
   return urlError(
     raw,
     auth === 'static'
@@ -315,7 +315,9 @@ export function useConnectSetup(
   const own: ConnectSearch = issuerGone ? {} : choices;
   const oidcClientId = own.client_id ?? '';
   const assertionFile = own.token_file ?? DEFAULT_ASSERTION_FILE;
-  const cfAppUrl = own.access_url ?? defaultOrigin;
+  // Cloudflare Access protects the proxy itself unless the reader says otherwise.
+  const defaultAccessUrl = defaultOrigin || origin;
+  const cfAppUrl = own.access_url ?? defaultAccessUrl;
   const issuer = named ?? workingIssuer ?? issuers[0] ?? null;
   const issuerRules = useMemo(
     () => (issuer ? rules.filter((rule) => rule.issuer_id === issuer.id) : []),
@@ -460,7 +462,7 @@ export function useConnectSetup(
     { fallback: string; error: string | null; optional?: boolean }
   > = {
     origin: { fallback: defaultOrigin, error: errors.origin, optional: true },
-    access_url: { fallback: defaultOrigin, error: errors.cfAppUrl },
+    access_url: { fallback: defaultAccessUrl, error: errors.cfAppUrl },
     client_id: { fallback: '', error: errors.clientId },
     token_file: { fallback: DEFAULT_ASSERTION_FILE, error: errors.tokenFile },
     profile: { fallback: DEFAULT_PROFILE, error: errors.profile },
@@ -476,7 +478,7 @@ export function useConnectSetup(
   };
   const isDefault = (field: TypedChoice, value: string) =>
     field === 'origin' || field === 'access_url'
-      ? sameAddress(value, defaultOrigin)
+      ? sameAddress(value, typed[field].fallback)
       : (field === 'config' ? fromHome(value) : value) ===
         typed[field].fallback;
   /** The value works here, but no link may hold it. */
@@ -565,8 +567,8 @@ export function useConnectSetup(
       name: CHOICE_NAMES[field],
       value: values[field],
     })),
-    linkAddress: offer !== undefined && linksAddress,
-    canDropLinkValues: offer !== undefined || !linksAddress,
+    linkAddress: defaultOrigin !== '' && linksAddress,
+    canDropLinkValues: defaultOrigin !== '' || !linksAddress,
     dropLinkValues() {
       choose(Object.fromEntries(fromLink.map((field) => [field, undefined])));
     },

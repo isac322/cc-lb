@@ -27,7 +27,7 @@ const sources = [
     target: 'src/content/docs/reference/source/runtime-management.md',
     title: 'Runtime management source notes',
     description: 'Curated sections from the database-backed runtime management reference.',
-    sections: ['Overview', 'Architecture', 'Admin v1 REST API', 'Status and Export API', 'Editing startup configuration'],
+    sections: ['Overview', 'Architecture', 'Admin v1 REST API', 'Status and Export API', 'Upgrading', 'Editing startup configuration'],
   },
   {
     source: 'docs/upstream-warmup.md',

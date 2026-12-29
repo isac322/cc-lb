@@ -14,6 +14,28 @@ use super::{
 
 const DEFAULT_MAX_ATTEMPTS: i32 = 5;
 
+/// `status`, `attempts`, `max_attempts`, and whether an attempt already ended
+/// and the next one is not due yet. The database clock decides, as it does for
+/// dequeueing.
+type TaskStateColumns = (String, i32, i32, bool);
+
+#[cfg(feature = "sqlite")]
+macro_rules! sqlite_task_state_columns {
+    () => {
+        "status, attempts, max_attempts, \
+         status = 'Pending' AND attempts > 0 \
+         AND run_at > CAST(strftime('%s', 'now') AS INTEGER)"
+    };
+}
+
+#[cfg(feature = "postgres")]
+macro_rules! postgres_task_state_columns {
+    () => {
+        "status, attempts, max_attempts, \
+         status = 'Pending' AND attempts > 0 AND run_at > now()"
+    };
+}
+
 #[cfg(feature = "sqlite")]
 fn from_sqlite_apalis_error(error: apalis_sqlite::Error) -> SchedulerError {
     match error {
@@ -44,6 +66,8 @@ pub struct SchedulerTaskRow<Args> {
 pub enum AdaptiveTaskKeyState {
     Missing,
     Active,
+    /// An attempt finished without success and the next one is not due yet.
+    RetryScheduled,
     Done,
     TerminalFailure,
 }
@@ -53,6 +77,8 @@ pub struct SchedulerTaskStatusRow {
     pub status: TaskStatus,
     pub attempts: i32,
     pub max_attempts: i32,
+    /// An attempt finished without success and the next one is not due yet.
+    pub retry_scheduled: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -303,13 +329,15 @@ impl SchedulerBackend {
         &self,
         idempotency_key: &str,
     ) -> Result<Vec<SchedulerTaskStatusRow>, SchedulerError> {
-        let rows: Vec<(String, i32, i32)> = match self {
+        let rows: Vec<TaskStateColumns> = match self {
             #[cfg(feature = "sqlite")]
             Self::Sqlite(sqlite) => {
-                sqlx::query_as(
-                    "SELECT status, attempts, max_attempts FROM Jobs \
-                     WHERE job_type = ?1 AND idempotency_key = ?2",
-                )
+                sqlx::query_as(concat!(
+                    "SELECT ",
+                    sqlite_task_state_columns!(),
+                    " FROM Jobs \
+                     WHERE job_type = ?1 AND idempotency_key = ?2"
+                ))
                 .bind(ADAPTIVE_QUEUE)
                 .bind(idempotency_key)
                 .fetch_all(sqlite.pool())
@@ -317,10 +345,12 @@ impl SchedulerBackend {
             }
             #[cfg(feature = "postgres")]
             Self::Postgres(postgres) => {
-                sqlx::query_as(
-                    "SELECT status, attempts, max_attempts FROM apalis.jobs \
-                     WHERE job_type = $1 AND idempotency_key = $2",
-                )
+                sqlx::query_as(concat!(
+                    "SELECT ",
+                    postgres_task_state_columns!(),
+                    " FROM apalis.jobs \
+                     WHERE job_type = $1 AND idempotency_key = $2"
+                ))
                 .bind(ADAPTIVE_QUEUE)
                 .bind(idempotency_key)
                 .fetch_all(postgres.pool())
@@ -337,16 +367,16 @@ impl SchedulerBackend {
         idempotency_key: &str,
     ) -> Result<Vec<SchedulerTaskStatusRow>, SchedulerError> {
         let subkey_prefix = format!("{idempotency_key}:");
-        let rows: Vec<(String, i32, i32)> = match self {
+        let rows: Vec<TaskStateColumns> = match self {
             #[cfg(feature = "sqlite")]
             Self::Sqlite(sqlite) => {
                 // Keep a binary-collated range predicate so SQLite uses `(job_type, idempotency_key)`
                 // for both the exact lookup and the `:` subkey seek instead of scanning via `substr`.
                 if let Some(subkey_upper) = prefix_upper_bound(&subkey_prefix) {
                     sqlx::query_as(
-                        "SELECT status, attempts, max_attempts FROM Jobs \
+                        concat!("SELECT ", sqlite_task_state_columns!(), " FROM Jobs \
                          WHERE job_type = ?1 \
-                           AND (idempotency_key = ?2 OR (idempotency_key >= ?3 AND idempotency_key < ?4))",
+                           AND (idempotency_key = ?2 OR (idempotency_key >= ?3 AND idempotency_key < ?4))"),
                     )
                     .bind(ADAPTIVE_QUEUE)
                     .bind(idempotency_key)
@@ -355,11 +385,13 @@ impl SchedulerBackend {
                     .fetch_all(sqlite.pool())
                     .await?
                 } else {
-                    sqlx::query_as(
-                        "SELECT status, attempts, max_attempts FROM Jobs \
+                    sqlx::query_as(concat!(
+                        "SELECT ",
+                        sqlite_task_state_columns!(),
+                        " FROM Jobs \
                          WHERE job_type = ?1 \
-                           AND (idempotency_key = ?2 OR idempotency_key >= ?3)",
-                    )
+                           AND (idempotency_key = ?2 OR idempotency_key >= ?3)"
+                    ))
                     .bind(ADAPTIVE_QUEUE)
                     .bind(idempotency_key)
                     .bind(&subkey_prefix)
@@ -371,11 +403,13 @@ impl SchedulerBackend {
             Self::Postgres(postgres) => {
                 // Postgres `starts_with` is collation-independent (unlike `>= ':' AND < ';'`,
                 // which misorders punctuation under ICU/libc locale collations such as `und`).
-                sqlx::query_as(
-                    "SELECT status, attempts, max_attempts FROM apalis.jobs \
+                sqlx::query_as(concat!(
+                    "SELECT ",
+                    postgres_task_state_columns!(),
+                    " FROM apalis.jobs \
                      WHERE job_type = $1 \
-                       AND (idempotency_key = $2 OR starts_with(idempotency_key, $3))",
-                )
+                       AND (idempotency_key = $2 OR starts_with(idempotency_key, $3))"
+                ))
                 .bind(ADAPTIVE_QUEUE)
                 .bind(idempotency_key)
                 .bind(&subkey_prefix)
@@ -631,11 +665,12 @@ impl SchedulerBackend {
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-fn classify_task_key_state(row: Option<(String, i32, i32)>) -> AdaptiveTaskKeyState {
-    let Some((status, attempts, max_attempts)) = row else {
+fn classify_task_key_state(row: Option<TaskStateColumns>) -> AdaptiveTaskKeyState {
+    let Some((status, attempts, max_attempts, retry_scheduled)) = row else {
         return AdaptiveTaskKeyState::Missing;
     };
     match status.as_str() {
+        "Pending" if retry_scheduled => AdaptiveTaskKeyState::RetryScheduled,
         "Pending" | "Queued" | "Running" => AdaptiveTaskKeyState::Active,
         "Failed" if attempts < max_attempts => AdaptiveTaskKeyState::Active,
         "Done" => AdaptiveTaskKeyState::Done,
@@ -648,12 +683,14 @@ async fn sqlite_adaptive_task_key_state(
     pool: &sqlx::SqlitePool,
     idempotency_key: &str,
 ) -> Result<AdaptiveTaskKeyState, SchedulerError> {
-    let row: Option<(String, i32, i32)> = sqlx::query_as(
-        "SELECT status, attempts, max_attempts \
+    let row: Option<TaskStateColumns> = sqlx::query_as(concat!(
+        "SELECT ",
+        sqlite_task_state_columns!(),
+        " \
          FROM Jobs \
          WHERE job_type = ?1 AND idempotency_key = ?2 \
-         LIMIT 1",
-    )
+         LIMIT 1"
+    ))
     .bind(ADAPTIVE_QUEUE)
     .bind(idempotency_key)
     .fetch_optional(pool)
@@ -661,28 +698,34 @@ async fn sqlite_adaptive_task_key_state(
     Ok(classify_task_key_state(row))
 }
 
+/// The key of the job itself, then the prefixes of the rows that the watchdog and a
+/// split admin add once that job has finished.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-fn task_key_family_parts(idempotency_key: &str) -> (&str, String) {
-    let base = idempotency_key
-        .split_once(":watchdog:")
-        .map_or(idempotency_key, |(prefix, _)| prefix);
-    let watchdog_prefix = format!("{base}:watchdog:");
-    (base, watchdog_prefix)
+fn task_key_family_parts(idempotency_key: &str) -> (&str, String, String) {
+    let base = [":watchdog:", ":bridge:"]
+        .into_iter()
+        .find_map(|marker| idempotency_key.split_once(marker))
+        .map_or(idempotency_key, |(base, _)| base);
+    (base, format!("{base}:watchdog:"), format!("{base}:bridge:"))
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-fn fold_task_key_family_state(rows: &[(String, i32, i32)]) -> AdaptiveTaskKeyState {
+fn fold_task_key_family_state(rows: &[TaskStateColumns]) -> AdaptiveTaskKeyState {
+    let mut saw_retry_scheduled = false;
     let mut saw_done = false;
     let mut saw_terminal_failure = false;
-    for (status, attempts, max_attempts) in rows {
-        match classify_task_key_state(Some((status.clone(), *attempts, *max_attempts))) {
+    for row in rows {
+        match classify_task_key_state(Some(row.clone())) {
             AdaptiveTaskKeyState::Active => return AdaptiveTaskKeyState::Active,
+            AdaptiveTaskKeyState::RetryScheduled => saw_retry_scheduled = true,
             AdaptiveTaskKeyState::Done => saw_done = true,
             AdaptiveTaskKeyState::TerminalFailure => saw_terminal_failure = true,
             AdaptiveTaskKeyState::Missing => {}
         }
     }
-    if saw_done {
+    if saw_retry_scheduled {
+        AdaptiveTaskKeyState::RetryScheduled
+    } else if saw_done {
         AdaptiveTaskKeyState::Done
     } else if saw_terminal_failure {
         AdaptiveTaskKeyState::TerminalFailure
@@ -696,12 +739,14 @@ async fn postgres_adaptive_task_key_state(
     pool: &sqlx::PgPool,
     idempotency_key: &str,
 ) -> Result<AdaptiveTaskKeyState, SchedulerError> {
-    let row: Option<(String, i32, i32)> = sqlx::query_as(
-        "SELECT status, attempts, max_attempts \
+    let row: Option<TaskStateColumns> = sqlx::query_as(concat!(
+        "SELECT ",
+        postgres_task_state_columns!(),
+        " \
          FROM apalis.jobs \
          WHERE job_type = $1 AND idempotency_key = $2 \
-         LIMIT 1",
-    )
+         LIMIT 1"
+    ))
     .bind(ADAPTIVE_QUEUE)
     .bind(idempotency_key)
     .fetch_optional(pool)
@@ -714,16 +759,19 @@ async fn sqlite_adaptive_task_key_family_state(
     pool: &sqlx::SqlitePool,
     idempotency_key: &str,
 ) -> Result<AdaptiveTaskKeyState, SchedulerError> {
-    let (base, watchdog_prefix) = task_key_family_parts(idempotency_key);
-    let rows: Vec<(String, i32, i32)> = sqlx::query_as(
-        "SELECT status, attempts, max_attempts \
+    let (base, watchdog_prefix, bridge_prefix) = task_key_family_parts(idempotency_key);
+    let rows: Vec<TaskStateColumns> = sqlx::query_as(concat!(
+        "SELECT ",
+        sqlite_task_state_columns!(),
+        " \
          FROM Jobs \
          WHERE job_type = ?1 \
-           AND (idempotency_key = ?2 OR substr(idempotency_key, 1, length(?3)) = ?3)",
-    )
+           AND (idempotency_key = ?2 OR substr(idempotency_key, 1, length(?3)) = ?3 OR substr(idempotency_key, 1, length(?4)) = ?4)"
+    ))
     .bind(ADAPTIVE_QUEUE)
     .bind(base)
     .bind(watchdog_prefix)
+    .bind(bridge_prefix)
     .fetch_all(pool)
     .await?;
     Ok(fold_task_key_family_state(&rows))
@@ -734,16 +782,19 @@ async fn postgres_adaptive_task_key_family_state(
     pool: &sqlx::PgPool,
     idempotency_key: &str,
 ) -> Result<AdaptiveTaskKeyState, SchedulerError> {
-    let (base, watchdog_prefix) = task_key_family_parts(idempotency_key);
-    let rows: Vec<(String, i32, i32)> = sqlx::query_as(
-        "SELECT status, attempts, max_attempts \
+    let (base, watchdog_prefix, bridge_prefix) = task_key_family_parts(idempotency_key);
+    let rows: Vec<TaskStateColumns> = sqlx::query_as(concat!(
+        "SELECT ",
+        postgres_task_state_columns!(),
+        " \
          FROM apalis.jobs \
          WHERE job_type = $1 \
-           AND (idempotency_key = $2 OR starts_with(idempotency_key, $3))",
-    )
+           AND (idempotency_key = $2 OR starts_with(idempotency_key, $3) OR starts_with(idempotency_key, $4))"
+    ))
     .bind(ADAPTIVE_QUEUE)
     .bind(base)
     .bind(watchdog_prefix)
+    .bind(bridge_prefix)
     .fetch_all(pool)
     .await?;
     Ok(fold_task_key_family_state(&rows))
@@ -754,13 +805,13 @@ async fn sqlite_find_active_adaptive_key_in_family(
     pool: &sqlx::SqlitePool,
     idempotency_key: &str,
 ) -> Result<Option<String>, SchedulerError> {
-    let (base, watchdog_prefix) = task_key_family_parts(idempotency_key);
+    let (base, watchdog_prefix, bridge_prefix) = task_key_family_parts(idempotency_key);
     let key: Option<String> = sqlx::query_scalar(
         "SELECT idempotency_key \
          FROM Jobs \
          WHERE job_type = ?1 \
            AND idempotency_key IS NOT NULL \
-           AND (idempotency_key = ?2 OR substr(idempotency_key, 1, length(?3)) = ?3) \
+           AND (idempotency_key = ?2 OR substr(idempotency_key, 1, length(?3)) = ?3 OR substr(idempotency_key, 1, length(?4)) = ?4) \
            AND (status IN ('Pending', 'Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
          ORDER BY CASE status WHEN 'Running' THEN 1 WHEN 'Queued' THEN 2 WHEN 'Pending' THEN 3 ELSE 4 END, run_at ASC \
          LIMIT 1",
@@ -768,6 +819,7 @@ async fn sqlite_find_active_adaptive_key_in_family(
     .bind(ADAPTIVE_QUEUE)
     .bind(base)
     .bind(watchdog_prefix)
+    .bind(bridge_prefix)
     .fetch_optional(pool)
     .await?;
     Ok(key)
@@ -778,13 +830,13 @@ async fn postgres_find_active_adaptive_key_in_family(
     pool: &sqlx::PgPool,
     idempotency_key: &str,
 ) -> Result<Option<String>, SchedulerError> {
-    let (base, watchdog_prefix) = task_key_family_parts(idempotency_key);
+    let (base, watchdog_prefix, bridge_prefix) = task_key_family_parts(idempotency_key);
     let key: Option<String> = sqlx::query_scalar(
         "SELECT idempotency_key \
          FROM apalis.jobs \
          WHERE job_type = $1 \
            AND idempotency_key IS NOT NULL \
-           AND (idempotency_key = $2 OR starts_with(idempotency_key, $3)) \
+           AND (idempotency_key = $2 OR starts_with(idempotency_key, $3) OR starts_with(idempotency_key, $4)) \
            AND (status IN ('Pending', 'Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
          ORDER BY CASE status WHEN 'Running' THEN 1 WHEN 'Queued' THEN 2 WHEN 'Pending' THEN 3 ELSE 4 END, run_at ASC \
          LIMIT 1",
@@ -792,6 +844,7 @@ async fn postgres_find_active_adaptive_key_in_family(
     .bind(ADAPTIVE_QUEUE)
     .bind(base)
     .bind(watchdog_prefix)
+    .bind(bridge_prefix)
     .fetch_optional(pool)
     .await?;
     Ok(key)
@@ -977,15 +1030,20 @@ async fn sqlite_reconcile_pending_adaptive_task_for_prefix(
             active_key = Some(candidate_key.to_owned());
             break;
         }
-        let existing: Option<(String, i32, i32)> = sqlx::query_as(
-            "SELECT status, attempts, max_attempts FROM Jobs \
-             WHERE job_type = ?1 AND idempotency_key = ?2 LIMIT 1",
-        )
+        let existing: Option<TaskStateColumns> = sqlx::query_as(concat!(
+            "SELECT ",
+            sqlite_task_state_columns!(),
+            " FROM Jobs \
+             WHERE job_type = ?1 AND idempotency_key = ?2 LIMIT 1"
+        ))
         .bind(ADAPTIVE_QUEUE)
         .bind(candidate_key)
         .fetch_optional(&mut *tx)
         .await?;
-        if classify_task_key_state(existing) == AdaptiveTaskKeyState::Active {
+        if matches!(
+            classify_task_key_state(existing),
+            AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::RetryScheduled
+        ) {
             active_key = Some(candidate_key.to_owned());
             break;
         }
@@ -1124,15 +1182,20 @@ async fn postgres_reconcile_pending_adaptive_task_for_prefix(
             active_key = Some(candidate_key.to_owned());
             break;
         }
-        let existing: Option<(String, i32, i32)> = sqlx::query_as(
-            "SELECT status, attempts, max_attempts FROM apalis.jobs \
-             WHERE job_type = $1 AND idempotency_key = $2 LIMIT 1",
-        )
+        let existing: Option<TaskStateColumns> = sqlx::query_as(concat!(
+            "SELECT ",
+            postgres_task_state_columns!(),
+            " FROM apalis.jobs \
+             WHERE job_type = $1 AND idempotency_key = $2 LIMIT 1"
+        ))
         .bind(ADAPTIVE_QUEUE)
         .bind(candidate_key)
         .fetch_optional(&mut *tx)
         .await?;
-        if classify_task_key_state(existing) == AdaptiveTaskKeyState::Active {
+        if matches!(
+            classify_task_key_state(existing),
+            AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::RetryScheduled
+        ) {
             active_key = Some(candidate_key.to_owned());
             break;
         }
@@ -1331,14 +1394,15 @@ fn parse_task_status(raw: &str) -> Result<TaskStatus, SchedulerError> {
 }
 
 fn parse_status_rows(
-    rows: Vec<(String, i32, i32)>,
+    rows: Vec<TaskStateColumns>,
 ) -> Result<Vec<SchedulerTaskStatusRow>, SchedulerError> {
     rows.into_iter()
-        .map(|(status, attempts, max_attempts)| {
+        .map(|(status, attempts, max_attempts, retry_scheduled)| {
             Ok(SchedulerTaskStatusRow {
                 status: parse_task_status(&status)?,
                 attempts,
                 max_attempts,
+                retry_scheduled,
             })
         })
         .collect()
@@ -1569,6 +1633,7 @@ mod tests {
                 status: TaskStatus::Pending,
                 attempts: 0,
                 max_attempts: 5,
+                retry_scheduled: false,
             }]
         );
 
@@ -1577,6 +1642,115 @@ mod tests {
             .await
             .expect("indexed prefix query ignores corrupt job payload");
         assert_eq!(active_keys, vec![active_key]);
+    }
+
+    #[tokio::test]
+    async fn task_state_tells_a_scheduled_retry_from_active_work() {
+        use std::sync::Arc;
+
+        use cc_lb_clock::SystemClock;
+
+        use crate::worker::AdaptiveTaskKeyState::{
+            self, Active, Done, Missing, RetryScheduled, TerminalFailure,
+        };
+        use crate::worker::{SchedulerBackend, SqliteSchedulerBackend};
+
+        let pool = SqlitePool::connect(":memory:").await.expect("sqlite pool");
+        apalis_sqlite::SqliteStorage::setup(&pool)
+            .await
+            .expect("apalis setup");
+        crate::migrations::apply_post_setup_migrations(&pool)
+            .await
+            .expect("post setup migrations");
+        let backend = SchedulerBackend::Sqlite(SqliteSchedulerBackend::new(
+            pool.clone(),
+            Arc::new(SystemClock),
+        ));
+
+        // (status, attempts, seconds until due), canonical row first, recovery rows after it.
+        type Row = (&'static str, i32, i64);
+        let families: [(&[Row], AdaptiveTaskKeyState); 15] = [
+            (&[], Missing),
+            (&[("Pending", 0, 600)], Active),
+            (&[("Pending", 1, 600)], RetryScheduled),
+            (&[("Pending", 1, -600)], Active),
+            (&[("Queued", 1, 600)], Active),
+            (&[("Running", 1, 600)], Active),
+            (&[("Failed", 1, 600)], Active),
+            (&[("Failed", 5, 600)], TerminalFailure),
+            (&[("Killed", 1, 600)], TerminalFailure),
+            (&[("Done", 1, 600)], Done),
+            (&[("Pending", 1, 600), ("Running", 1, 0)], Active),
+            (&[("Killed", 5, 0), ("Pending", 1, 600)], RetryScheduled),
+            (&[("Done", 1, 0), ("Pending", 1, 600)], RetryScheduled),
+            (&[("Killed", 5, 0), ("Done", 1, 0)], Done),
+            (&[("Killed", 5, 0), ("Pending", 1, -600)], Active),
+        ];
+        for (recovery, (rows, expected)) in ["watchdog", "bridge"]
+            .into_iter()
+            .flat_map(|recovery| families.map(|family| (recovery, family)))
+        {
+            let base = format!("adaptive:oauth_refresh:{}:gen:1:exp:1", Uuid::new_v4());
+            let mut last_key = base.clone();
+            for (index, (status, attempts, due_in_secs)) in rows.iter().enumerate() {
+                let key = match index {
+                    0 => base.clone(),
+                    tick => format!("{base}:{recovery}:{tick}"),
+                };
+                last_key.clone_from(&key);
+                sqlx::query(
+                    "INSERT INTO Jobs (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 5, unixepoch() + ?6, ?7)",
+                )
+                .bind(b"null".to_vec())
+                .bind(ulid::Ulid::generate().to_string())
+                .bind(ADAPTIVE_QUEUE)
+                .bind(status)
+                .bind(attempts)
+                .bind(due_in_secs)
+                .bind(&key)
+                .execute(&pool)
+                .await
+                .expect("insert job row");
+                assert_eq!(
+                    backend
+                        .get_adaptive_task_statuses_by_key(&key)
+                        .await
+                        .expect("task statuses")[0]
+                        .retry_scheduled,
+                    *status == "Pending" && *attempts > 0 && *due_in_secs > 0,
+                    "{status} {attempts} {due_in_secs}"
+                );
+            }
+            for key in [&base, &last_key] {
+                assert_eq!(
+                    backend
+                        .adaptive_task_key_family_state(key)
+                        .await
+                        .expect("family state"),
+                    expected,
+                    "{recovery} {rows:?}"
+                );
+                assert_eq!(
+                    backend
+                        .find_active_adaptive_key_in_family(key)
+                        .await
+                        .expect("active key"),
+                    matches!(expected, Active | RetryScheduled).then(|| last_key.clone()),
+                    "{recovery} {rows:?}"
+                );
+            }
+            if rows.len() <= 1 {
+                assert_eq!(
+                    backend
+                        .adaptive_task_key_state(&base)
+                        .await
+                        .expect("key state"),
+                    expected,
+                    "{rows:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1624,12 +1798,13 @@ mod tests {
         let subkey_prefix = format!("{base_key}:");
         let subkey_upper =
             super::prefix_upper_bound(&subkey_prefix).expect("colon subkey prefix has upper bound");
-        let plan_rows: Vec<(i32, i32, i32, String)> = sqlx::query_as(
-            "EXPLAIN QUERY PLAN \
-             SELECT status, attempts, max_attempts FROM Jobs \
+        let plan_rows: Vec<(i32, i32, i32, String)> = sqlx::query_as(concat!(
+            "EXPLAIN QUERY PLAN SELECT ",
+            sqlite_task_state_columns!(),
+            " FROM Jobs \
              WHERE job_type = ?1 \
-               AND (idempotency_key = ?2 OR (idempotency_key >= ?3 AND idempotency_key < ?4))",
-        )
+               AND (idempotency_key = ?2 OR (idempotency_key >= ?3 AND idempotency_key < ?4))"
+        ))
         .bind(ADAPTIVE_QUEUE)
         .bind(&base_key)
         .bind(&subkey_prefix)
@@ -1665,16 +1840,19 @@ mod tests {
                     status: TaskStatus::Done,
                     attempts: 1,
                     max_attempts: 2,
+                    retry_scheduled: false,
                 },
                 super::SchedulerTaskStatusRow {
                     status: TaskStatus::Pending,
                     attempts: 0,
                     max_attempts: 5,
+                    retry_scheduled: false,
                 },
                 super::SchedulerTaskStatusRow {
                     status: TaskStatus::Running,
                     attempts: 1,
                     max_attempts: 3,
+                    retry_scheduled: false,
                 },
             ]
         );

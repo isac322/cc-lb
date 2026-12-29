@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -30,25 +30,6 @@ const CUSUM_EPSILON: f64 = 1e-9;
 const METRIC_CB_STATE: &str = "cc_lb_circuit_breaker_state";
 const METRIC_HEALTH_TRANSITIONS: &str = "cc_lb_upstream_health_transitions_total";
 const METRIC_ROUTING_PANIC: &str = "cc_lb_routing_health_panic_total";
-
-static HEALTH_METRICS_INIT: Once = Once::new();
-
-fn register_health_metrics() {
-    HEALTH_METRICS_INIT.call_once(|| {
-        metrics::describe_gauge!(
-            METRIC_CB_STATE,
-            "Current circuit breaker / availability state per upstream (0 = healthy/closed, 1 = demoted/open, 2 = half_open)"
-        );
-        metrics::describe_counter!(
-            METRIC_HEALTH_TRANSITIONS,
-            "Total upstream health state transitions by upstream, previous/next state, and reason"
-        );
-        metrics::describe_counter!(
-            METRIC_ROUTING_PANIC,
-            "Total routing selections that fell back to panic mode because all candidates were degraded"
-        );
-    });
-}
 
 /// Configuration for [`UpstreamAvailability`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,11 +124,13 @@ impl LaneAState {
         }
     }
 
+    /// Exported breaker state. Unlike the enum values, which are stored and
+    /// sent to peers, this is the metric's contract: 0 closed, 1 half-open, 2 open.
     fn gauge_value(self) -> f64 {
         match self {
             Self::Healthy => 0.0,
-            Self::Demoted => 1.0,
-            Self::HalfOpen => 2.0,
+            Self::HalfOpen => 1.0,
+            Self::Demoted => 2.0,
         }
     }
 }
@@ -249,6 +232,10 @@ pub trait HealthTransitionSink: Send + Sync {
 
     /// A local 429 started or lengthened a cooldown that covers a single model.
     fn on_model_cooldown(&self, _key: ModelCooldownKey) {}
+
+    /// The view gained upstreams. What peers reported about them earlier was
+    /// refused, so their stored state has to be read.
+    fn on_upstreams_admitted(&self) {}
 }
 
 #[derive(Clone)]
@@ -373,7 +360,10 @@ pub struct UpstreamAvailability {
     model_cooldowns: model_cooldown::ModelCooldowns,
     next_transition_seq: AtomicU64,
     slots: ArcSwap<HealthSlotTable>,
-    slots_write: Mutex<()>,
+    /// Serializes changes to `slots` and holds the upstreams that may have one:
+    /// those of the current view, or any before the first view. Taken before a
+    /// slot's `detail` lock.
+    slots_write: Mutex<Option<HashSet<Uuid>>>,
     rng: Mutex<StdRng>,
     sink: ArcSwap<Option<SinkBox>>,
 }
@@ -438,7 +428,6 @@ impl Drop for ProbeGuard {
 
 impl UpstreamAvailability {
     pub fn new(config: UpstreamHealthConfig, clock: ClockHandle) -> Self {
-        register_health_metrics();
         Self {
             config: sanitize_config(config),
             clock,
@@ -451,7 +440,7 @@ impl UpstreamAvailability {
             model_cooldowns: model_cooldown::ModelCooldowns::default(),
             next_transition_seq: AtomicU64::new(0),
             slots: ArcSwap::from_pointee(Box::new([])),
-            slots_write: Mutex::new(()),
+            slots_write: Mutex::new(None),
             rng: Mutex::new(rand::make_rng()),
             sink: ArcSwap::from_pointee(None),
         }
@@ -581,14 +570,23 @@ impl UpstreamAvailability {
             .map(|idx| Arc::clone(&table[idx].1))
     }
 
-    fn get_or_create_slot(&self, upstream_id: Uuid) -> Arc<UpstreamHealthSlot> {
+    /// Returns `None` for an upstream that is not in the current view. A deleted
+    /// upstream has no health state, whatever a late failure, a peer notice, or a
+    /// stored row says about it.
+    fn get_or_create_slot(&self, upstream_id: Uuid) -> Option<Arc<UpstreamHealthSlot>> {
         if let Some(existing) = self.lookup_slot(upstream_id) {
-            return existing;
+            return Some(existing);
         }
-        let _write_guard = self.slots_write.lock().unwrap_or_else(|e| e.into_inner());
+        let live_ids = self.slots_write.lock().unwrap_or_else(|e| e.into_inner());
+        if live_ids
+            .as_ref()
+            .is_some_and(|live_ids| !live_ids.contains(&upstream_id))
+        {
+            return None;
+        }
         let current = self.slots.load();
         if let Ok(idx) = current.binary_search_by_key(&upstream_id, |(id, _)| *id) {
-            return Arc::clone(&current[idx].1);
+            return Some(Arc::clone(&current[idx].1));
         }
         let slot = Arc::new(UpstreamHealthSlot::new(upstream_id));
         let mut next: Vec<(Uuid, Arc<UpstreamHealthSlot>)> = Vec::with_capacity(current.len() + 1);
@@ -596,7 +594,7 @@ impl UpstreamAvailability {
         next.push((upstream_id, Arc::clone(&slot)));
         next.sort_unstable_by_key(|(id, _)| *id);
         self.slots.store(Arc::new(next.into_boxed_slice()));
-        slot
+        Some(slot)
     }
 
     /// Lock-free classification of one upstream across both Lane A and Lane B using atomic shadows.
@@ -1009,7 +1007,9 @@ impl UpstreamAvailability {
         if !self.config.enabled {
             return;
         }
-        let slot = self.get_or_create_slot(upstream_id);
+        let Some(slot) = self.get_or_create_slot(upstream_id) else {
+            return;
+        };
         let now_ms = self.now_ms();
         let threshold = self.threshold();
         let mut transition_event: Option<UpstreamHealthTransition> = None;
@@ -1263,7 +1263,9 @@ impl UpstreamAvailability {
         let now_ms = self.now_ms();
         let capped_ms = (cooldown.min(MAX_RETRY_AFTER_DURATION).as_millis() as u64).max(1_000);
         let until_ms = now_ms.saturating_add(capped_ms);
-        let slot = self.get_or_create_slot(upstream_id);
+        let Some(slot) = self.get_or_create_slot(upstream_id) else {
+            return;
+        };
         let mut transition_event: Option<UpstreamHealthTransition> = None;
 
         {
@@ -1423,7 +1425,9 @@ impl UpstreamAvailability {
     /// via `remaining_ms` (completely immune to cross-replica wall-clock skew).
     pub fn apply_peer_snapshot(&self, snapshot: PeerHealthSnapshot) {
         let now_ms = self.now_ms();
-        let slot = self.get_or_create_slot(snapshot.upstream_id);
+        let Some(slot) = self.get_or_create_slot(snapshot.upstream_id) else {
+            return;
+        };
         let threshold = self.threshold();
         let mut metric_change: Option<(LaneAState, LaneAState, HealthDegradationReason)> = None;
         let incoming_lane_a = match snapshot.lane_a_state {
@@ -1588,26 +1592,34 @@ impl UpstreamAvailability {
         }
     }
 
-    /// Remove slots whose `upstream_id` is no longer present in `live_ids`.
-    pub fn retain_upstreams(&self, live_ids: &std::collections::HashSet<Uuid>) {
-        let _write_guard = self.slots_write.lock().unwrap_or_else(|e| e.into_inner());
+    /// Limit health state to the upstreams of the current view: drop the slots of
+    /// all others, refuse new ones for them, and publish the state of every live
+    /// upstream, so that one without traffic has a series too.
+    pub fn retain_upstreams(&self, live_ids: HashSet<Uuid>) {
+        let mut current_live_ids = self.slots_write.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.slots.load();
-        if current.iter().all(|(id, _)| live_ids.contains(id)) {
-            return;
-        }
-        let mut kept = Vec::with_capacity(current.len());
-        let mut removed_slots = Vec::new();
-        for (id, slot) in current.iter() {
-            if live_ids.contains(id) {
-                kept.push((*id, Arc::clone(slot)));
-            } else {
-                removed_slots.push(Arc::clone(slot));
+        let (kept, removed): (Vec<_>, Vec<_>) = current
+            .iter()
+            .cloned()
+            .partition(|(id, _)| live_ids.contains(id));
+
+        for id in &live_ids {
+            match kept.binary_search_by_key(id, |(id, _)| *id) {
+                Ok(idx) => {
+                    let detail = kept[idx].1.detail.lock().unwrap_or_else(|e| e.into_inner());
+                    publish_state(*id, detail.lane_a);
+                }
+                Err(_) => publish_state(*id, LaneAState::Healthy),
             }
         }
-        kept.sort_unstable_by_key(|(id, _)| *id);
-        self.slots.store(Arc::new(kept.into_boxed_slice()));
-
-        for slot in removed_slots {
+        let admitted = current_live_ids
+            .as_ref()
+            .is_none_or(|previous| !live_ids.is_subset(previous));
+        *current_live_ids = Some(live_ids);
+        if !removed.is_empty() {
+            self.slots.store(Arc::new(kept.into_boxed_slice()));
+        }
+        for (id, slot) in removed {
             let mut detail = slot.detail.lock().unwrap_or_else(|e| e.into_inner());
             detail.removed = true;
             if detail.is_suspect {
@@ -1618,35 +1630,12 @@ impl UpstreamAvailability {
                 detail.is_degraded = false;
                 self.degraded_count.fetch_sub(1, Ordering::AcqRel);
             }
+            publish_state(id, LaneAState::Healthy);
         }
-    }
+        drop(current_live_ids);
 
-    pub fn remove_upstream(&self, upstream_id: Uuid) {
-        let _write_guard = self.slots_write.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.slots.load();
-        let Ok(remove_idx) = current.binary_search_by_key(&upstream_id, |(id, _)| *id) else {
-            return;
-        };
-        let removed_slot = Arc::clone(&current[remove_idx].1);
-        let mut kept: Vec<(Uuid, Arc<UpstreamHealthSlot>)> = Vec::with_capacity(current.len() - 1);
-        for (idx, (id, slot)) in current.iter().enumerate() {
-            if idx != remove_idx {
-                kept.push((*id, Arc::clone(slot)));
-            }
-        }
-        self.slots.store(Arc::new(kept.into_boxed_slice()));
-        let mut detail = removed_slot
-            .detail
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        detail.removed = true;
-        if detail.is_suspect {
-            detail.is_suspect = false;
-            self.suspect_count.fetch_sub(1, Ordering::AcqRel);
-        }
-        if detail.is_degraded {
-            detail.is_degraded = false;
-            self.degraded_count.fetch_sub(1, Ordering::AcqRel);
+        if admitted && let Some(sink) = self.sink.load().as_ref() {
+            sink.0.on_upstreams_admitted();
         }
     }
 
@@ -1698,7 +1687,9 @@ impl UpstreamAvailability {
         if lease_remaining_ms == 0 || holder.as_deref() == Some(&self.replica_id) {
             return;
         }
-        let slot = self.get_or_create_slot(upstream_id);
+        let Some(slot) = self.get_or_create_slot(upstream_id) else {
+            return;
+        };
         let now_ms = self.now_ms();
         let mut detail = slot.detail.lock().unwrap_or_else(|e| e.into_inner());
         if detail.removed {
@@ -1758,8 +1749,12 @@ impl UpstreamAvailability {
     }
 
     fn sync_slot_locked(&self, slot: &UpstreamHealthSlot, detail: &mut SlotDetail, _now_ms: u64) {
-        slot.lane_a_atomic
-            .store(detail.lane_a as u8, Ordering::Release);
+        let lane_a = detail.lane_a as u8;
+        if slot.lane_a_atomic.swap(lane_a, Ordering::AcqRel) != lane_a {
+            // Under the `detail` lock, so a finishing transition cannot overwrite
+            // what `retain_upstreams` publishes for a removed slot.
+            publish_state(slot.upstream_id, detail.lane_a);
+        }
         slot.demoted_until_ms_atomic
             .store(detail.demoted_until_ms, Ordering::Release);
         slot.rate_limited_until_ms_atomic
@@ -1935,17 +1930,20 @@ fn classify_lane_a_atomic(
     }
 }
 
+fn publish_state(upstream_id: Uuid, state: LaneAState) {
+    metrics::gauge!(METRIC_CB_STATE, "upstream" => upstream_id.to_string())
+        .set(state.gauge_value());
+}
+
 fn record_transition_metrics(
     upstream_id: Uuid,
     from: LaneAState,
     to: LaneAState,
     reason: HealthDegradationReason,
 ) {
-    let upstream_label = upstream_id.to_string();
-    metrics::gauge!(METRIC_CB_STATE, "upstream" => upstream_label.clone()).set(to.gauge_value());
     metrics::counter!(
         METRIC_HEALTH_TRANSITIONS,
-        "upstream" => upstream_label,
+        "upstream" => upstream_id.to_string(),
         "from" => from.as_str(),
         "to" => to.as_str(),
         "reason" => reason.as_str(),
@@ -2273,7 +2271,12 @@ mod tests {
         avail.record_overload(id, None, HealthDegradationReason::Overload);
         let first_seq = events.lock().unwrap().last().unwrap().local_seq;
 
-        avail.remove_upstream(id);
+        avail.retain_upstreams(HashSet::new());
+        avail.retain_upstreams(HashSet::from([id]));
+        assert!(
+            avail.slot_snapshot(id).is_none(),
+            "a returning upstream starts closed"
+        );
         avail.record_overload(id, None, HealthDegradationReason::Overload);
         let recreated_seq = events.lock().unwrap().last().unwrap().local_seq;
 
@@ -2281,5 +2284,205 @@ mod tests {
             recreated_seq > first_seq,
             "recreated slot local_seq ({recreated_seq}) must stay strictly above prior watermark ({first_seq})"
         );
+    }
+
+    /// The rendered breaker gauge of `id`, `None` without a series.
+    fn breaker_gauge(
+        handle: &metrics_exporter_prometheus::PrometheusHandle,
+        id: Uuid,
+    ) -> Option<String> {
+        let series = format!("cc_lb_circuit_breaker_state{{upstream=\"{id}\"}} ");
+        handle
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&series).map(str::to_owned))
+    }
+
+    #[test]
+    fn breaker_gauge_reports_closed_half_open_and_open() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let clock = Arc::new(TestClock::new());
+            let avail = Arc::new(
+                UpstreamAvailability::new(UpstreamHealthConfig::default(), clock.clone())
+                    .with_rng_seed(7),
+            );
+            let id = Uuid::from_u128(1);
+            for _ in 0..3 {
+                avail.record_overload(id, None, HealthDegradationReason::Overload);
+            }
+            assert_eq!(breaker_gauge(&handle, id).as_deref(), Some("2"), "demoted");
+
+            clock.advance(Duration::from_secs(31));
+            let probe = avail.try_begin_probe(id).expect("probe starts");
+            assert_eq!(breaker_gauge(&handle, id).as_deref(), Some("1"), "probing");
+            probe.record_overload(None, HealthDegradationReason::Overload);
+            assert_eq!(
+                breaker_gauge(&handle, id).as_deref(),
+                Some("2"),
+                "failed probe"
+            );
+
+            clock.advance(Duration::from_secs(61));
+            let probe = avail.try_begin_probe(id).expect("probe starts again");
+            probe.record_success();
+            assert_eq!(
+                breaker_gauge(&handle, id).as_deref(),
+                Some("0"),
+                "recovered"
+            );
+        });
+    }
+
+    #[test]
+    fn deleted_upstream_has_no_health_state_whatever_arrives_late() {
+        struct CountSink(std::sync::atomic::AtomicUsize);
+        impl HealthTransitionSink for CountSink {
+            fn on_transition(&self, _event: UpstreamHealthTransition) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let clock = Arc::new(TestClock::new());
+            let avail = Arc::new(UpstreamAvailability::new(
+                UpstreamHealthConfig {
+                    failures_to_open: 1,
+                    ..Default::default()
+                },
+                clock,
+            ));
+            let sink = Arc::new(CountSink(Default::default()));
+            avail.set_transition_sink(Some(sink.clone()));
+            let [deleted, live, idle] = [1, 2, 3].map(Uuid::from_u128);
+            avail.retain_upstreams(HashSet::from([deleted, live, idle]));
+            assert_eq!(breaker_gauge(&handle, idle).as_deref(), Some("0"));
+
+            avail.record_overload(deleted, None, HealthDegradationReason::Overload);
+            avail.record_overload(live, None, HealthDegradationReason::Overload);
+            avail.retain_upstreams(HashSet::from([live, idle]));
+            assert_eq!(breaker_gauge(&handle, deleted).as_deref(), Some("0"));
+            assert_eq!(breaker_gauge(&handle, live).as_deref(), Some("2"));
+
+            let transitions = sink.0.load(Ordering::Relaxed);
+            let late = PeerHealthSnapshot {
+                upstream_id: deleted,
+                version: 9,
+                lane_a_state: LaneAState::Demoted,
+                demoted_remaining_ms: 0,
+                rate_limited_remaining_ms: 0,
+                failure_streak: 1,
+                reason: HealthDegradationReason::Overload,
+                probe_lease_owner: None,
+                probe_lease_remaining_ms: 0,
+            };
+            avail.hydrate_from_peers(std::slice::from_ref(&late));
+            avail.apply_peer_snapshot(late);
+            avail.record_overload(deleted, None, HealthDegradationReason::Overload);
+            avail.record_rate_limit(deleted, Duration::from_secs(30));
+            avail.set_remote_probe_lease(deleted, 10, Some("peer".to_owned()), 5_000);
+
+            assert!(avail.slot_snapshot(deleted).is_none());
+            assert!(
+                avail
+                    .list_probe_lease_candidates()
+                    .iter()
+                    .all(|(id, _)| *id != deleted)
+            );
+            assert_eq!(sink.0.load(Ordering::Relaxed), transitions);
+            assert_eq!(breaker_gauge(&handle, deleted).as_deref(), Some("0"));
+
+            avail.retain_upstreams(HashSet::from([deleted, live, idle]));
+            assert_eq!(breaker_gauge(&handle, deleted).as_deref(), Some("0"));
+            avail.record_overload(deleted, None, HealthDegradationReason::Overload);
+            assert_eq!(
+                avail.slot_snapshot(deleted).expect("accepted again").lane_a,
+                LaneAState::Demoted
+            );
+        });
+    }
+
+    /// Reading the store is only worth it for upstreams that are new to the view.
+    #[test]
+    fn only_a_view_with_new_upstreams_asks_for_their_stored_state() {
+        struct CountSink(AtomicUsize);
+        impl HealthTransitionSink for CountSink {
+            fn on_transition(&self, _event: UpstreamHealthTransition) {}
+
+            fn on_upstreams_admitted(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let avail =
+            UpstreamAvailability::new(UpstreamHealthConfig::default(), Arc::new(TestClock::new()));
+        let sink = Arc::new(CountSink(Default::default()));
+        avail.set_transition_sink(Some(sink.clone()));
+        let [a, b] = [1, 2].map(Uuid::from_u128);
+        for (view, expected) in [
+            (vec![a], 1),
+            (vec![a], 1),
+            (vec![a, b], 2),
+            (vec![b], 2),
+            (vec![a], 3),
+            (vec![], 3),
+        ] {
+            avail.retain_upstreams(view.iter().copied().collect());
+            assert_eq!(sink.0.load(Ordering::Relaxed), expected, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn health_metrics_carry_their_declared_labels() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let avail = UpstreamAvailability::new(
+                UpstreamHealthConfig {
+                    failures_to_open: 1,
+                    ..Default::default()
+                },
+                Arc::new(TestClock::new()),
+            );
+            let id = Uuid::from_u128(1);
+            avail.record_overload(id, None, HealthDegradationReason::Overload);
+            assert!(avail.partition_candidates(vec![id], |id| *id).panic_mode);
+        });
+
+        let mut emitted: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, ..)| {
+                let labels: Vec<_> = key
+                    .key()
+                    .labels()
+                    .map(|label| label.key().to_owned())
+                    .collect();
+                (key.key().name().to_owned(), labels)
+            })
+            .collect();
+        emitted.sort();
+        let names: Vec<_> = emitted.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                METRIC_CB_STATE,
+                METRIC_ROUTING_PANIC,
+                METRIC_HEALTH_TRANSITIONS
+            ]
+        );
+        for (name, labels) in emitted {
+            let definition = cc_lb_observability::metric_definitions()
+                .iter()
+                .find(|definition| definition.name == name)
+                .unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(labels, definition.labels, "{name}");
+        }
     }
 }

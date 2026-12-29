@@ -132,7 +132,7 @@ pub async fn run_oauth_refresh_watchdog(
             Ok(()) => true,
             Err(SchedulerError::Conflict(_)) => {
                 match backend.adaptive_task_key_state(&primary_key).await? {
-                    AdaptiveTaskKeyState::Active => false,
+                    AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::RetryScheduled => false,
                     AdaptiveTaskKeyState::Missing
                     | AdaptiveTaskKeyState::Done
                     | AdaptiveTaskKeyState::TerminalFailure => {

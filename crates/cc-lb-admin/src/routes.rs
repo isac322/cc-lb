@@ -25,7 +25,7 @@ use crate::static_assets::{serve_asset, serve_index};
 use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
-    auth::{AdminIdentity, AuthLayerState, require_admin_auth},
+    auth::{AdminIdentity, AuthLayerState, require_admin_auth, require_admin_authentication},
     rbac::routes::ProtectedRouter,
     v1::post_commit::{PostCommitAborted, complete_after_commit},
 };
@@ -97,30 +97,40 @@ pub(crate) fn protected_routes() -> ProtectedRouter {
 }
 
 pub fn build_router(state: AdminState) -> Router {
-    let auth =
-        middleware::from_fn_with_state(AuthLayerState::new(state.clone()), require_admin_auth);
-    let reject_unmapped = any(|| async { StatusCode::NOT_FOUND }).layer(auth.clone());
-    let protected_routes = protected_routes()
-        .into_router()
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            admin_mutation_shutdown_gate,
-        ))
-        .route_layer(auth.clone())
-        .method_not_allowed_fallback((|| async { StatusCode::METHOD_NOT_ALLOWED }).layer(auth))
-        .route("/admin/v1", reject_unmapped.clone())
-        .route("/admin/v1/", reject_unmapped.clone())
-        .route("/admin/v1/{*unmapped}", reject_unmapped)
-        .layer(middleware::map_response(json_extractor_rejection));
-
     let router = Router::new()
-        .merge(protected_routes)
+        .merge(protect_routes(protected_routes().into_router(), &state))
         .route("/admin/health", get(health));
     #[cfg(feature = "embed-spa")]
     let router = router
         .route("/", get(serve_index))
         .route("/{*file}", get(serve_asset));
     router.with_state(state)
+}
+
+/// Puts `routes` behind authentication and authorization.
+///
+/// A path or method that matches no route has nothing to authorize, so those
+/// fallbacks only authenticate. A registered route without a permission
+/// mapping still goes through authorization, which refuses it.
+fn protect_routes(routes: Router<AdminState>, state: &AdminState) -> Router<AdminState> {
+    let authenticate = middleware::from_fn_with_state(state.clone(), require_admin_authentication);
+    let not_found = any(|| async { StatusCode::NOT_FOUND }).layer(authenticate.clone());
+    routes
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_mutation_shutdown_gate,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            AuthLayerState::new(state.clone()),
+            require_admin_auth,
+        ))
+        .method_not_allowed_fallback(
+            (|| async { StatusCode::METHOD_NOT_ALLOWED }).layer(authenticate),
+        )
+        .route("/admin/v1", not_found.clone())
+        .route("/admin/v1/", not_found.clone())
+        .route("/admin/v1/{*unmapped}", not_found)
+        .layer(middleware::map_response(json_extractor_rejection))
 }
 
 async fn admin_mutation_shutdown_gate(
@@ -1102,5 +1112,59 @@ pub(crate) mod tests {
             .await
             .expect("authenticated status response");
         assert_ne!(authed_response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn registered_route_without_a_permission_mapping_stays_forbidden() {
+        let state = test_state_without_storage();
+        let routes = protected_routes()
+            .into_router()
+            .route("/admin/v1/forgotten-get", get(|| async { "reached" }))
+            .route("/admin/v1/forgotten-any", any(|| async { "reached" }));
+        let router = protect_routes(routes, &state).with_state(state);
+
+        for (method, path, authenticated, expected) in [
+            (
+                "GET",
+                "/admin/v1/forgotten-get",
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "GET",
+                "/admin/v1/forgotten-any",
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "PATCH",
+                "/admin/v1/forgotten-any",
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "GET",
+                "/admin/v1/forgotten-get",
+                false,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "GET",
+                "/admin/v1/forgotten-any",
+                false,
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let mut request = Request::builder().method(method).uri(path);
+            if authenticated {
+                request = request.header(header::AUTHORIZATION, "Bearer test-admin-token");
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).expect("request"))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
     }
 }

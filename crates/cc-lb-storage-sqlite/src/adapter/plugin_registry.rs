@@ -240,6 +240,29 @@ impl PluginRegistryStore for SqliteStorage {
             });
         }
 
+        let attached_slots: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT slot FROM plugin_chains_v2 WHERE wasm_registry_id = ?",
+        )
+        .bind(current.id.to_string())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        // Only a slot this replacement takes away: an entry that already lacked
+        // it is blocked at runtime and must stay replaceable.
+        if let Some(slot) = current.supported_slots.iter().find(|slot| {
+            !input.supported_slots.contains(slot)
+                && attached_slots
+                    .iter()
+                    .any(|attached| attached == slot.as_str())
+        }) {
+            return Err(StorageError::Conflict {
+                message: format!(
+                    "cannot remove slot `{}`: principals still use this plugin there; upload a build that keeps it, or detach the plugin first",
+                    slot.as_str()
+                ),
+            });
+        }
+
         let default_slots: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT slot FROM default_principal_plugin_chains_v1 WHERE wasm_registry_id = ?",
         )
@@ -254,7 +277,7 @@ impl PluginRegistryStore for SqliteStorage {
             if !input.supported_slots.contains(&parsed_slot) {
                 return Err(StorageError::Conflict {
                     message: format!(
-                        "cannot remove slot `{}` referenced by default principal plugin chain",
+                        "cannot remove slot `{}`: the default plugin chain still uses this plugin there; upload a build that keeps it, or detach the plugin first",
                         parsed_slot.as_str()
                     ),
                 });
@@ -442,14 +465,7 @@ impl PluginRegistryStore for SqliteStorage {
     ) -> StorageResult<PluginChainEntry> {
         cc_lb_storage_api::validate_plugin_chain_config(&input.config)?;
         let mut tx = self.begin_immediate().await?;
-        if sha_for_registry_id_in_tx(&mut tx, input.wasm_registry_id)
-            .await?
-            .is_none()
-        {
-            return Err(StorageError::PluginRegistryConflict {
-                message: "unknown plugin registry entry".to_owned(),
-            });
-        }
+        verify_registry_entry_and_slot_in_tx(&mut tx, input.wasm_registry_id, input.slot).await?;
         let principal_exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM principals_v1 WHERE id = ? AND deleted_at IS NULL")
                 .bind(input.principal_id.to_string())
@@ -696,12 +712,8 @@ impl PluginRegistryStore for SqliteStorage {
         let expected = input.validated_expected()?;
         let mut tx = self.begin_immediate().await?;
         if let Some(wasm_registry_id) = input.wasm_registry_id {
-            verify_default_registry_entry_and_slot_in_tx(
-                &mut tx,
-                wasm_registry_id,
-                PluginSlotKind::Shape,
-            )
-            .await?;
+            verify_registry_entry_and_slot_in_tx(&mut tx, wasm_registry_id, PluginSlotKind::Shape)
+                .await?;
         }
         let existing_rows = sqlx::query(
             "SELECT * FROM default_principal_plugin_chains_v1 WHERE slot = ? ORDER BY id ASC",
@@ -1274,7 +1286,7 @@ enum DefaultOrderSpec {
     Position(Option<ChainInsertPosition>),
 }
 
-async fn verify_default_registry_entry_and_slot_in_tx(
+async fn verify_registry_entry_and_slot_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     wasm_registry_id: Uuid,
     slot: PluginSlotKind,
@@ -1315,7 +1327,7 @@ async fn insert_default_principal_chain_entry_impl(
 ) -> StorageResult<DefaultPrincipalPluginChainEntry> {
     cc_lb_storage_api::validate_plugin_chain_config(&config)?;
     let mut tx = storage.begin_immediate().await?;
-    verify_default_registry_entry_and_slot_in_tx(&mut tx, wasm_registry_id, slot).await?;
+    verify_registry_entry_and_slot_in_tx(&mut tx, wasm_registry_id, slot).await?;
     if is_singleton_slot(slot)
         && let Some(existing_entry_id) = sqlx::query_scalar::<_, String>(
             "SELECT id FROM default_principal_plugin_chains_v1 WHERE slot = ? ORDER BY id ASC LIMIT 1",

@@ -5,6 +5,8 @@ use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
 use cc_lb_scheduler::retry::JobOutcome;
 use http::StatusCode;
 
+use crate::refresh::test_endpoint::{closes_after_reading, refuses_connections};
+
 async fn token_server(
     status: StatusCode,
     body: &'static str,
@@ -548,9 +550,10 @@ async fn stale_terminal_provider_response_cannot_poison_reconnected_credential()
 }
 
 #[tokio::test]
-async fn network_refresh_failure_keeps_existing_retry_policy() {
+async fn refused_token_connection_releases_the_lease_and_retries_soon() {
     let mut fixture = DispatchFixture::new().await;
     fixture.dispatch.replica_id = Some(Uuid::new_v4());
+    set_token_endpoint(&mut fixture, refuses_connections().await);
     let upstream = fixture.oauth_upstream(false).await;
     assert_eq!(
         fixture
@@ -559,16 +562,78 @@ async fn network_refresh_failure_keeps_existing_retry_policy() {
             .await
             .expect("network failure is retryable"),
         JobOutcome::Retry {
-            delay: Some(std::time::Duration::from_secs(
-                crate::refresh::OAUTH_REFRESH_LEASE_TTL_SECS + 1,
-            )),
+            delay: Some(std::time::Duration::from_secs(30)),
         }
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .get_meta_value(&crate::refresh::oauth_refresh_lease_meta_key(upstream.id))
+            .await
+            .expect("read lease"),
+        Some(format!("idle:{}", upstream.oauth_token_generation)),
+        "a refused connection never sent the refresh token"
     );
     let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
         .await
         .expect("load network failure state")
         .expect("upstream exists");
     assert_eq!(stored.last_apply_error, None);
+}
+
+/// The provider may have replaced the refresh token in both cases. The second one
+/// also refuses the reconnect, which must not look like a request that never left.
+#[tokio::test]
+async fn token_connection_closed_after_the_request_keeps_the_lease() {
+    for answered in [0, 1] {
+        let mut fixture = DispatchFixture::new().await;
+        fixture.dispatch.replica_id = Some(Uuid::new_v4());
+        let (endpoint, received) = closes_after_reading(answered).await;
+        set_token_endpoint(&mut fixture, endpoint);
+        let upstream = fixture.oauth_upstream(false).await;
+        for _ in 0..answered {
+            assert_eq!(
+                fixture
+                    .dispatch
+                    .dispatch_oauth_refresh(OAuthRefreshJob::new(upstream.id))
+                    .await
+                    .expect("rejection is retryable"),
+                JobOutcome::Retry {
+                    delay: Some(std::time::Duration::from_secs(30)),
+                }
+            );
+        }
+
+        let outcome = fixture
+            .dispatch
+            .dispatch_oauth_refresh(OAuthRefreshJob::new(upstream.id))
+            .await
+            .expect("network failure is retryable");
+
+        assert_eq!(
+            outcome,
+            JobOutcome::Retry {
+                delay: Some(std::time::Duration::from_secs(
+                    crate::refresh::OAUTH_REFRESH_LEASE_TTL_SECS + 1,
+                )),
+            },
+            "answered {answered}"
+        );
+        let lease = fixture
+            .storage
+            .get_meta_value(&crate::refresh::oauth_refresh_lease_meta_key(upstream.id))
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert!(
+            lease.starts_with(&format!(
+                "held:{}:retained-",
+                upstream.oauth_token_generation
+            )),
+            "answered {answered}: {lease}"
+        );
+        assert_eq!(received.load(Ordering::SeqCst), answered + 1);
+    }
 }
 
 #[tokio::test]
@@ -760,6 +825,22 @@ impl LazyRefreshClaimGuard for CompleteRefreshClaimGuard {
         })
     }
 
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<crate::refresh::OAuthRefreshLeaseState> {
+        Ok(crate::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &crate::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
+
     async fn complete_and_bump_generation(
         &self,
         _upstream_id: Uuid,
@@ -789,6 +870,22 @@ impl LazyRefreshClaimGuard for AcquiredClaimGuard {
     ) -> StorageResult<LazyRefreshClaim> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(LazyRefreshClaim::Acquired)
+    }
+
+    async fn lease_state(
+        &self,
+        _upstream_id: Uuid,
+        _now_unix_secs: u64,
+    ) -> StorageResult<crate::refresh::OAuthRefreshLeaseState> {
+        Ok(crate::refresh::OAuthRefreshLeaseState::Free)
+    }
+
+    async fn mark_fallback_claim_retained(
+        &self,
+        _upstream_id: Uuid,
+        _lease: &crate::refresh::LazyRefreshFallbackLease,
+    ) -> StorageResult<()> {
+        Ok(())
     }
 
     async fn complete_and_bump_generation(
@@ -2279,9 +2376,12 @@ async fn scheduled_oauth_refresh_retains_lease_when_shutdown_cancels_after_provi
             .storage
             .get_meta_value(&lease_key1)
             .await
-            .expect("read retained meta")
-            .as_deref(),
-        Some(held_before1.as_str())
+            .expect("read retained meta"),
+        Some(held_before1.replacen(
+            &format!("held:{starting_gen1}:"),
+            &format!("held:{starting_gen1}:retained-"),
+            1
+        ))
     );
 
     let second_claim = crate::refresh::try_acquire_oauth_refresh_lease_cancellation_safe(
@@ -2553,9 +2653,12 @@ async fn scheduled_oauth_refresh_uses_persisted_lease_expiry_after_lost_renewal_
             .storage
             .get_meta_value(&lease_key)
             .await
-            .expect("read retained renewed meta")
-            .as_deref(),
-        Some(renewed_held.as_str())
+            .expect("read retained renewed meta"),
+        Some(format!(
+            "held:{}:retained-{}:{renewed_expiry}",
+            parts[1], parts[2]
+        )),
+        "the marker keeps the expiry that storage holds"
     );
     server.abort();
 }

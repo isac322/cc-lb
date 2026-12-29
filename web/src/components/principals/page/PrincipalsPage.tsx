@@ -5,11 +5,13 @@ import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { useShownRange } from '../../../lib/hooks/useShownRange';
 import { useNumbers } from '../../../lib/numbers';
-import { isIndeterminatePricing } from '../../../lib/pricingCompleteness';
+import { pricingQualifier } from '../../../lib/pricingCompleteness';
 import { type Principal, usePrincipals, useUsage } from '../../../lib/queries';
+import { knownCost, NO_USAGE, usageTotals } from '../../../lib/usageTotals';
 import { OpenSearchContext } from '../../layout/RouteStates';
 import { useShellTitle } from '../../layout/shellTitle';
 import { PrincipalsListEmpty } from '../../onboarding/ListEmptyStates';
+import { CostValue } from '../../ui/CostValue';
 import { focusDetailTitle } from '../../ui/DetailPane';
 import {
   applyEntityListView,
@@ -42,7 +44,6 @@ import {
   type PrincipalListFilters,
   PrincipalToolbar,
 } from './PrincipalToolbar';
-import { usageTotals } from './usageTotals';
 import { useUsageRange } from './useUsageRange';
 
 const route = getRouteApi('/principals');
@@ -152,7 +153,8 @@ export function PrincipalsPage() {
       sorts: {
         name: compareNames,
         cost: (a, b) =>
-          (totals.get(b.id)?.cost ?? 0) - (totals.get(a.id)?.cost ?? 0) ||
+          (knownCost(totals.get(b.id) ?? NO_USAGE) ?? -1) -
+            (knownCost(totals.get(a.id) ?? NO_USAGE) ?? -1) ||
           compareNames(a, b),
         active: (a, b) =>
           (totals.get(b.id)?.requests ?? 0) -
@@ -320,7 +322,13 @@ export function PrincipalsPage() {
         getId={principalId}
         renderRow={(p) => {
           const used = totals.get(p.id);
-          const facts = [KIND_LABEL[p.kind], ...exceptions(p)].join(', ');
+          const facts = [
+            KIND_LABEL[p.kind],
+            ...exceptions(p),
+            ...(used?.pricing.pricing_completeness === 'partial'
+              ? [pricingQualifier(used.pricing)?.toLowerCase()]
+              : []),
+          ].join(', ');
           const tags = p.enabled ? facts : `Off, ${facts.toLowerCase()}`;
           const period = RANGE_LABEL[shownRange];
           return {
@@ -332,12 +340,10 @@ export function PrincipalsPage() {
               <EmptyValue label="Cost unavailable" />
             ) : !used?.requests ? (
               <EmptyValue label={`No requests in the ${period}`} />
-            ) : isIndeterminatePricing(used.pricing.pricing_completeness) ? (
-              <EmptyValue label="Price unknown" />
             ) : (
               <span>
                 <span className="sr-only">Cost </span>
-                {numbers.cost(used.cost)}
+                <CostValue micros={used.cost} pricing={used.pricing} />
               </span>
             ),
             caption: (

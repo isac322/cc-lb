@@ -90,17 +90,18 @@ CC_LB_VERSION="$(
 CC_LB_IMAGE="ghcr.io/isac322/cc-lb:${CC_LB_VERSION}"
 ```
 
-Generate the master key and admin token into a local `.env` file without printing them:
+Create the secrets file once. The command does not print the values and refuses to overwrite an existing file:
 
 ```bash
-umask 077
-{
-  printf 'CC_LB_MASTER_KEY=%s\n' "$(openssl rand -hex 32)"
-  printf 'CC_LB_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 24)"
-} > .env
+(
+  umask 077
+  set -C
+  printf 'CC_LB_MASTER_KEY=%s\nCC_LB_ADMIN_TOKEN=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env
+)
 ```
 
-Keep the file out of source control. The Anthropic upstream credential is supplied separately when you create an `anthropic_api_key` upstream — see the [install guide](https://cc-lb.bhyoo.com/docs/getting-started/install/).
+Keep the file out of source control and back it up together with the data directory. The master key encrypts the stored credentials, and a new key cannot read them. The Anthropic upstream credential is supplied separately when you create an `anthropic_api_key` upstream — see the [install guide](https://cc-lb.bhyoo.com/docs/getting-started/install/).
 
 Create the container configuration `cc-lb.container.toml`:
 
@@ -148,12 +149,13 @@ docker run --rm --name cc-lb \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9090:9090 \
   -p 127.0.0.1:9091:9091 \
+  -e CC_LB_LISTENER__PUBLIC_PROXY_URL=http://127.0.0.1:8080 \
   -v "$PWD/cc-lb.container.toml:/etc/cc-lb/cc-lb.toml:ro" \
   -v "$PWD/data:/var/lib/cc-lb" \
   "$CC_LB_IMAGE"
 ```
 
-The image's default command is `serve --config /etc/cc-lb/cc-lb.toml`, matching the read-only mount above.
+The image's default command is `serve --config /etc/cc-lb/cc-lb.toml`, matching the read-only mount above. `CC_LB_LISTENER__PUBLIC_PROXY_URL` is the address Connect puts in client setups. Change it together with the published port.
 
 Create a database-backed upstream with `POST /admin/v1/upstreams`, then install its API key with `PUT /admin/v1/upstreams/{id}/api-key` and the create response's `ETag` in `If-Match`. Create a principal with `POST /admin/v1/principals` and issue its proxy key with `POST /admin/v1/principals/{id}/keys`. The quick start uses the `CC_LB_ADMIN_TOKEN` static bearer; see [admin access control](./docs/runtime-management.md#admin-access-control-rbac) before granting access to other operators. With this container's loopback-only port publishing, the admin API and dashboard are at `http://127.0.0.1:9090/`; a native source build with default listeners uses `http://[::1]:9090/` instead.
 

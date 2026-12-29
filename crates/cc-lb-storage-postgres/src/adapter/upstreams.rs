@@ -1725,6 +1725,11 @@ async fn soft_delete_split(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
+    sqlx::query("DELETE FROM upstream_health_state_v1 WHERE upstream_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
     notify(&mut tx, id).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(())

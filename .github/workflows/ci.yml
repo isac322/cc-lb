@@ -4,10 +4,11 @@ name: ci
 # every pull request and the master ruleset can require it. A workflow-level
 # `paths-ignore` on pull_request would skip the whole workflow for docs-only
 # changes, leaving required checks pending forever. The `changes` job applies
-# the same docs-only ignore list instead, and the code jobs skip when every
-# changed file matches it. `CI gate` passes when each needed job succeeded, or
-# was skipped for a reason its own `if:` gives (docs-only change, not a pull
-# request, release-plz branch, non-release title), and fails otherwise.
+# the same docs-only ignore list instead, except for the documents that tests
+# read, and the code jobs skip when every changed file matches it. `CI gate`
+# passes when each needed job succeeded, or was skipped for a reason its own
+# `if:` gives (docs-only change, not a pull request, release-plz branch,
+# non-release title), and fails otherwise.
 #
 # Pushes to master and manual dispatch behave as before: push keeps its
 # `paths-ignore`, `changes` is skipped, and every code job runs.
@@ -64,6 +65,11 @@ jobs:
           while IFS= read -r path; do
             [ -n "$path" ] || continue
             case "$path" in
+              # Tests read these documents, so they count as code.
+              site/src/content/docs/getting-started/install.md|docs/runtime-management.md|docs/cc-lb-guide.html)
+                code=true
+                break
+                ;;
               *.md|docs/*|LICENSE|.gitignore|.editorconfig) ;;
               *)
                 code=true
@@ -154,14 +160,15 @@ jobs:
       - promtool
     # release-plz owns literal crate versions. A dedicated release PR may bump
     # the shared workspace version for cc-lb-server after strict validation.
-    # release-plz's own PRs remain exempt.
+    # release-plz's own PRs remain exempt; a server release title never is.
     if: >-
       always() &&
       !cancelled() &&
       (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') &&
       needs.promtool.result != 'skipped' &&
       github.event_name == 'pull_request' &&
-      !startsWith(github.head_ref, 'release-plz-')
+      (!startsWith(github.head_ref, 'release-plz-') ||
+      startsWith(github.event.pull_request.title, 'chore: release cc-lb v'))
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
@@ -198,6 +205,8 @@ jobs:
         run: python3 scripts/test_check_crate_versions.py -v
       - name: Test chart metadata helper
         run: python3 scripts/test_chart_metadata.py -v
+      - name: Test release notes builder
+        run: python3 scripts/test_release_notes.py -v
       - name: Test Docker release alias selection
         run: node --test scripts/test_release_aliases.mjs
       - name: Test client capture and coverage harness
@@ -313,6 +322,25 @@ jobs:
           fi
           git diff --exit-code -- crates/cc-lb-server/Cargo.toml
 
+      # Same script, CHANGELOG and Artifacts template as release-server.yml.
+      - name: Build release notes
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -I - > "$RUNNER_TEMP/draft-body.md" <<'PY'
+          import os, tomllib
+
+          with open("release-plz-server.toml", "rb") as handle:
+              package, = tomllib.load(handle)["package"]
+          print(package["git_release_body"].replace("{{ version }}", os.environ["VERSION"]))
+          PY
+          python3 scripts/release_notes.py \
+            --changelog CHANGELOG.md \
+            --version "$VERSION" \
+            --draft-body "$RUNNER_TEMP/draft-body.md" \
+            --url "https://github.com/$GITHUB_REPOSITORY/blob/cc-lb-v$VERSION/CHANGELOG.md" \
+            --output "$RUNNER_TEMP/release-notes.md"
 
       - name: Setup Admin SPA dist
         uses: ./.github/actions/setup-admin-spa
@@ -396,6 +424,18 @@ jobs:
           .github/workflows/publish-chart.yml
           .github/workflows/release-server.yml
           .github/workflows/release-plz.yml
+
+  # The only job that compiles from the `.dockerignore`-filtered context.
+  release-docker-build:
+    name: release docker build
+    needs: guard-crate-versions
+    if: >-
+      github.event_name == 'pull_request' &&
+      startsWith(github.event.pull_request.title, 'chore: release cc-lb v')
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/docker-build.yml
 
   clippy:
     needs: changes
@@ -609,6 +649,11 @@ jobs:
             while IFS= read -r path; do
               [ -n "$path" ] || continue
               case "$path" in
+                # Tests read these documents, so they count as code.
+                site/src/content/docs/getting-started/install.md|docs/runtime-management.md|docs/cc-lb-guide.html)
+                  code=true
+                  break 2
+                  ;;
                 *.md|docs/*|LICENSE|.gitignore|.editorconfig) ;;
                 *)
                   code=true
@@ -970,6 +1015,7 @@ jobs:
       - fmt
       - guard-crate-versions
       - release-pr-artifacts
+      - release-docker-build
       - clippy
       - seed-cov-cache
       - cargo-deny
@@ -1001,7 +1047,7 @@ jobs:
         # case-insensitive, so its two mirrors compare lowercased values.
         run: |
           set -euo pipefail
-          JOBS=(changes fmt guard-crate-versions release-pr-artifacts clippy
+          JOBS=(changes fmt guard-crate-versions release-pr-artifacts release-docker-build clippy
             seed-cov-cache cargo-deny promtool nextest-cov-part typestate-contracts nextest-cov e2e)
           if ! jq -e --args 'type == "object" and (keys == ($ARGS.positional | sort))' \
             "${JOBS[@]}" <<<"$RESULTS" >/dev/null; then
@@ -1020,8 +1066,10 @@ jobs:
           # code change.
           docs_only=false
           [[ $changes == success && $code != true ]] && docs_only=true
+          server_release=false
+          [[ ${PR_TITLE,,} == "chore: release cc-lb v"* ]] && server_release=true
           guard_skip_ok=false
-          if $docs_only || ! $is_pr || [[ ${HEAD_REF,,} == "release-plz-"* ]]; then
+          if $docs_only || ! $is_pr || { [[ ${HEAD_REF,,} == "release-plz-"* ]] && ! $server_release; }; then
             guard_skip_ok=true
           fi
           skip_ok() {
@@ -1030,9 +1078,9 @@ jobs:
               nextest-cov-part) false ;;
               guard-crate-versions) $guard_skip_ok ;;
               seed-cov-cache) $docs_only || { $is_pr && [[ $changes == success && $code == true && $cov_cache_hit == true ]]; } ;;
-              release-pr-artifacts)
+              release-pr-artifacts | release-docker-build)
                 # Its own `if:`, or a legitimately skipped guard it needs.
-                ! $is_pr || [[ ${PR_TITLE,,} != "chore: release cc-lb v"* ]] ||
+                ! $is_pr || ! $server_release ||
                   { [[ $(result_of guard-crate-versions) == skipped ]] && $guard_skip_ok; } ;;
               *) $docs_only ;;
             esac

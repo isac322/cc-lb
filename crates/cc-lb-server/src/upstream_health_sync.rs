@@ -104,6 +104,7 @@ pub type PendingTransitions = Arc<Mutex<PendingTransitionQueue>>;
 pub struct SyncHealthTransitionSink {
     pending: PendingTransitions,
     notify: Arc<Notify>,
+    admitted: Arc<Notify>,
     /// `None` when the store cannot reach other replicas.
     model_cooldowns: Option<mpsc::Sender<ModelCooldownKey>>,
 }
@@ -111,12 +112,14 @@ pub struct SyncHealthTransitionSink {
 impl SyncHealthTransitionSink {
     fn new(
         model_cooldowns: Option<mpsc::Sender<ModelCooldownKey>>,
+        admitted: Arc<Notify>,
     ) -> (Arc<Self>, PendingTransitions, Arc<Notify>) {
         let pending = Arc::new(Mutex::new(PendingTransitionQueue::default()));
         let notify = Arc::new(Notify::new());
         let sink = Arc::new(Self {
             pending: Arc::clone(&pending),
             notify: Arc::clone(&notify),
+            admitted,
             model_cooldowns,
         });
         (sink, pending, notify)
@@ -140,6 +143,10 @@ impl HealthTransitionSink for SyncHealthTransitionSink {
         {
             tracing::debug!("model cooldown queue is full; peers will learn from their own 429");
         }
+    }
+
+    fn on_upstreams_admitted(&self) {
+        self.admitted.notify_one();
     }
 }
 
@@ -182,7 +189,9 @@ pub fn spawn_upstream_health_sync(
         }
         None => (None, None),
     };
-    let (sink, pending, notify) = SyncHealthTransitionSink::new(model_cooldowns);
+    let admitted = Arc::new(Notify::new());
+    let (sink, pending, notify) =
+        SyncHealthTransitionSink::new(model_cooldowns, Arc::clone(&admitted));
     availability.set_transition_sink(Some(sink));
     let writer_task = tokio::spawn(run_coalescing_writer_task(
         Arc::clone(&availability),
@@ -194,6 +203,7 @@ pub fn spawn_upstream_health_sync(
     let listener_task = tokio::spawn(run_notifier_listener_task(
         Arc::clone(&availability),
         Arc::clone(&storage),
+        admitted,
         cancel.clone(),
     ));
     let probe_lease_task =
@@ -360,6 +370,7 @@ async fn run_coalescing_writer_task(
 async fn run_notifier_listener_task(
     availability: Arc<UpstreamAvailability>,
     storage: Arc<dyn Storage>,
+    admitted: Arc<Notify>,
     cancel: CancellationToken,
 ) {
     let mut hydrated = false;
@@ -395,6 +406,10 @@ async fn run_notifier_listener_task(
         loop {
             let received = tokio::select! {
                 _ = cancel.cancelled() => return,
+                _ = admitted.notified() => {
+                    hydrate_from_store(&availability, &*storage).await;
+                    continue;
+                }
                 msg = rx.recv() => msg,
             };
             match received {
@@ -509,7 +524,7 @@ mod tests {
 
     #[test]
     fn pending_queue_preserves_newer_local_seq_and_merges_flags_on_reverse_delivery() {
-        let (sink, pending, _notify) = SyncHealthTransitionSink::new(None);
+        let (sink, pending, _notify) = SyncHealthTransitionSink::new(None, Arc::new(Notify::new()));
         let id = Uuid::new_v4();
 
         // seq=2 (e.g. Healthy recovery with update_rate_limit) arrives before older seq=1 (Demoted with update_lane_a).

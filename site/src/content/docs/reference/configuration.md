@@ -8,7 +8,7 @@ cc-lb reads configuration from `cc-lb.toml` and environment-backed secret refere
 
 ## Required startup inputs
 
-- `CC_LB_MASTER_KEY` for encrypted runtime fields.
+- `CC_LB_MASTER_KEY` for encrypted runtime fields. Generate it once and reuse it; a new key cannot read stored credentials.
 - An admin authentication provider and its secret, such as `CC_LB_ADMIN_TOKEN`.
 - A storage URL or path supported by the selected server build.
 - A proxy and admin listener configuration.
@@ -33,6 +33,15 @@ disabled = true
 
 Or via environment variable: `CC_LB_PROXY_KEYS__DISABLED=true`. When set back to `false`, previously issued unrevoked keys resume working immediately.
 
+
+## Public proxy address
+
+`listener.public_proxy_url`, or the environment variable `CC_LB_LISTENER__PUBLIC_PROXY_URL`, is the base URL clients use to reach the proxy listener, for example `https://proxy.example.com`. The admin web puts it in client setups. When it is unset, the admin web asks for the address.
+
+```toml
+[listener]
+public_proxy_url = "https://proxy.example.com"
+```
 
 ## Subscription OAuth providers
 
@@ -222,6 +231,8 @@ Optional startup bounds protect the proxy accept path, response-transformation b
 
 ```toml
 [listener.tls]
+cert_path = "/etc/cc-lb/tls/tls.crt"
+key_path = "/etc/cc-lb/tls/tls.key"
 handshake_timeout_secs = 10
 
 [body]
@@ -232,6 +243,8 @@ upstream_connect_secs = 30
 upstream_keepalive_interval_secs = 30
 upstream_keepalive_timeout_secs = 20
 ```
+
+`[listener.tls]` always needs `cert_path` and `key_path`. Leave the section out if cc-lb does not terminate TLS.
 
 | Key | Default | Constraint | Effect |
 | --- | --- | --- | --- |
@@ -248,6 +261,75 @@ cc-lb needs the PING to notice a connection that a NAT gateway, firewall, or net
 - Raise the timeout if large uploads break off on a slow link, where the PING waits behind the upload.
 
 Until the PING fails, a new request can still join the dead connection. cc-lb stops reusing a connection 90 seconds after its last request, so keep the sum below that. A longer check comes too late to protect requests that follow a quiet period.
+
+## Upstream workload identity
+
+With `[upstream_wif]`, cc-lb signs in to Anthropic, OpenAI, Gemini, or Vertex AI with short-lived tokens from the identity it runs under, so you store no provider key. Declare the identities here, then choose one when you connect an upstream.
+
+This example reads a mounted token file:
+
+```toml
+[upstream_wif]
+enabled = true
+allowed_file_roots = ["/var/run/secrets/cc-lb"]
+
+[[upstream_wif.identities]]
+id = "prod-file"
+kind = "file"
+path = "/var/run/secrets/cc-lb/token"
+fixed_audience = "https://api.anthropic.com"
+allowed_providers = ["anthropic"]
+```
+
+This one requests tokens from the Kubernetes API:
+
+```toml
+[upstream_wif]
+enabled = true
+allow_k8s_token_request = true
+
+[[upstream_wif.identities]]
+id = "prod-k8s"
+kind = "k8s_token_request"
+namespace = "cc-lb"
+service_account = "cc-lb"
+expiration_seconds = 3600
+```
+
+`[upstream_wif]` decides which sources cc-lb may use. Every source is off by default:
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `false` | Turns workload identity on. |
+| `allowed_file_roots` | none | Absolute directories from which `file` identities may read. |
+| `allow_k8s_token_request` | `false` | Allows `k8s_token_request`. |
+| `allow_cloud_metadata` | `false` | Allows `gcp_metadata`, `aws_sts`, and `azure_imds`. |
+| `allow_spiffe_socket` | `false` | Allows `spiffe_socket`. |
+| `spiffe_socket_path` | none | Absolute path of the SPIFFE Workload API socket. |
+| `allowed_upstream_hosts` | none | Additional hosts that may receive the tokens, for upstreams with a custom `base_url`. Use lowercase names without scheme, port, or wildcard. |
+
+Each `[[upstream_wif.identities]]` entry accepts these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Required and unique. Upstreams refer to the identity by this value. |
+| `label` | Name shown in the admin web. Defaults to `id`. |
+| `kind` | Required. One of the kinds below. |
+| `allowed_providers` | Any of `anthropic`, `openai`, `gemini`, and `vertex`. Empty allows every provider the kind supports. |
+| `fixed_audience` | The audience already set in the token, usually for a mounted file. It must match the audience registered with the provider. |
+| `issuer_url` | The token issuer's `https://` URL, shown in the setup guide. |
+| `jwks_public_hint` | Whether the provider can reach the issuer's public keys over the internet. Used in the setup guide. |
+
+| Kind | Its fields |
+| --- | --- |
+| `file` | `path` (required), inside one of `allowed_file_roots` |
+| `k8s_token_request` | `namespace` and `service_account` (both required), `expiration_seconds` (at least `600`) |
+| `gcp_metadata` | `service_account`, an email address or `default` |
+| `aws_sts` | `region`. Works only with `gemini` and `vertex`. |
+| `azure_imds` | At most one of `client_id`, `object_id`, and `msi_res_id` |
+| `spiffe_socket` | `spiffe_id`, `socket_path` |
+
+cc-lb does not start if an entry has a field that belongs to another kind.
 
 ## Federated proxy authentication
 

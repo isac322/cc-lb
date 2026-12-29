@@ -17,6 +17,9 @@ export type ConnectAuthKind = 'federation' | 'static';
 export type ConnectClientId =
   'claude' | 'codex' | 'gemini' | 'muse' | 'omp' | 'opencode' | 'sdk';
 
+/** Stands for an address nobody has given yet, so nobody mistakes it for one. */
+const OPEN_PROXY_URL = 'https://<your-cc-lb-host>';
+
 export interface ConnectGeneratorInput {
   authKind: ConnectAuthKind;
   client: ConnectClientId;
@@ -51,7 +54,7 @@ export interface ProviderEndpointRow {
 export function buildProviderEndpointRows(
   proxyOrigin: string,
 ): ProviderEndpointRow[] {
-  const origin = normalizeBaseUrl(proxyOrigin, 'https://proxy.example.com');
+  const origin = normalizeBaseUrl(proxyOrigin, OPEN_PROXY_URL);
   return [
     {
       provider: 'Anthropic',
@@ -105,10 +108,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
   contextLines: string[];
   setupSteps: string[];
 } {
-  const origin = normalizeBaseUrl(
-    input.proxyOrigin,
-    'https://proxy.example.com',
-  );
+  const origin = normalizeBaseUrl(input.proxyOrigin, OPEN_PROXY_URL);
   const issuerLabel = input.federation.issuer
     ? `${input.federation.issuer.name} (${input.federation.issuer.issuer_url})`
     : 'configured federation issuer';
@@ -285,10 +285,7 @@ function buildClientSetup(
   input: ConnectGeneratorInput,
   cred: ClientCredential,
 ): ClientSetup {
-  const origin = normalizeBaseUrl(
-    input.proxyOrigin,
-    'https://proxy.example.com',
-  );
+  const origin = normalizeBaseUrl(input.proxyOrigin, OPEN_PROXY_URL);
   const anthropicUrl = `${origin}/anthropic`;
   const openaiV1Url = `${origin}/openai/v1`;
   const codexBackendUrl = `${origin}/openai/backend-api/codex`;
@@ -876,10 +873,7 @@ const CLIENT_TITLES: Record<ConnectClientId, string> = {
 };
 
 export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
-  const origin = normalizeBaseUrl(
-    input.proxyOrigin,
-    'https://proxy.example.com',
-  );
+  const origin = normalizeBaseUrl(input.proxyOrigin, OPEN_PROXY_URL);
   const prep =
     input.authKind === 'federation'
       ? buildFederationPrepSteps(input)
@@ -919,10 +913,7 @@ export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
 export function buildConnectManualSnippets(
   input: ConnectGeneratorInput,
 ): ConnectSnippet[] {
-  const origin = normalizeBaseUrl(
-    input.proxyOrigin,
-    'https://proxy.example.com',
-  );
+  const origin = normalizeBaseUrl(input.proxyOrigin, OPEN_PROXY_URL);
   const snippets: ConnectSnippet[] = [];
   const cred = buildClientCredential(input);
 

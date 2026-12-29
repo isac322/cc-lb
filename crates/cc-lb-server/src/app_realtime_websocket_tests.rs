@@ -4515,3 +4515,353 @@ async fn public_transcription_avoids_subscriptions_unless_enabled() {
     assert!(error.to_string().contains("503"), "{error}");
     proxy_task.abort();
 }
+
+/// Refuses to sign for the first `failures` upstreams it is asked for, when the
+/// signer is built or when it signs.
+#[derive(Clone)]
+struct FailingFirstSigners {
+    failures: usize,
+    on_build: bool,
+    asked: Arc<Mutex<Vec<String>>>,
+    fail: bool,
+}
+
+impl FailingFirstSigners {
+    fn new(failures: usize, on_build: bool) -> Self {
+        Self {
+            failures,
+            on_build,
+            asked: Arc::default(),
+            fail: false,
+        }
+    }
+}
+
+impl ApiKeyAwareSignerFactory for FailingFirstSigners {
+    fn with_router_choice(&self, name: String) -> Arc<dyn SignerFactory> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(name);
+        Arc::new(Self {
+            fail: asked.len() <= self.failures,
+            ..self.clone()
+        })
+    }
+}
+
+#[async_trait]
+impl SignerFactory for FailingFirstSigners {
+    async fn build(
+        &self,
+        _upstream: &cc_lb_domain::Upstream,
+    ) -> Result<Arc<dyn Signer>, SignerError> {
+        if self.fail && self.on_build {
+            return Err(SignerError::ExpiredToken {
+                reason: "scripted refresh failure".to_owned(),
+            });
+        }
+        Ok(Arc::new(LiveTestSigner { fail: self.fail }))
+    }
+}
+
+/// Routes with the built-in subscription preference, which leaves one upstream.
+fn prefer_subscriptions(state: &ProxyState) {
+    use cc_lb_engine::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
+
+    let view = state.dynamic_view.load();
+    let principal_view = Arc::new(PrincipalView::for_tests(
+        TEST_PRINCIPAL,
+        true,
+        Vec::new(),
+        Vec::new(),
+        HashMap::from([(
+            TEST_PRINCIPAL.to_owned(),
+            (
+                Some(Arc::new(RouterPipelineCache {
+                    user_filters: vec![Arc::new(SubscriptionPreferenceFilter::with_clock(
+                        state.clock.clone(),
+                    ))],
+                    terminal: TerminalStrategy::FirstPick,
+                    instantiation_error: None,
+                    provider_filters: None,
+                })),
+                DialectCache::Inherit,
+            ),
+        )]),
+    ));
+    state.dynamic_view.store(
+        cc_lb_control::DynamicViewBuilder::from_view(&view)
+            .principal_view(principal_view)
+            .build(),
+    );
+}
+
+fn openai_upstream(id: u128, name: &str, kind: UpstreamKind) -> UpstreamRecord {
+    UpstreamRecord {
+        kind,
+        credential_mode: kind.default_credential_mode(),
+        ..websocket_upstream(id, name, Url::parse("http://127.0.0.1:1/").unwrap())
+    }
+}
+
+#[tokio::test]
+async fn realtime_handshake_opens_on_the_next_account_when_the_first_cannot_sign() {
+    for on_build in [false, true] {
+        let (provider, connections, provider_task) = accepting_provider().await;
+        let signers = FailingFirstSigners::new(1, on_build);
+        let mut state = websocket_test_state(
+            vec![
+                openai_upstream(1, "sub-1", UpstreamKind::OpenaiOauth),
+                openai_upstream(2, "sub-2", UpstreamKind::OpenaiOauth),
+            ],
+            TerminalStrategy::FirstPick,
+            DrainController::new(),
+            Arc::new(signers.clone()),
+            Arc::new(FixtureKeyStore),
+            Vec::new(),
+        )
+        .await;
+        prefer_subscriptions(&state);
+        state.lifecycle = Arc::new(Lifecycle::new_with_dynamic_view(
+            Arc::new(BuiltinAuthn::new(
+                Arc::new(KeyStore::new(Arc::new(FixtureKeyStore))),
+                state.clock.clone(),
+            )),
+            state.dynamic_view.clone(),
+            make_default_dispatcher(50),
+            LifecycleConfig {
+                openai_realtime_origin: Url::parse(&format!("http://{provider}/")).unwrap(),
+                ..LifecycleConfig::default()
+            },
+            state.clock.clone(),
+        ));
+        let (proxy, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
+
+        let (mut client, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_async(realtime_request(
+                proxy,
+                "/openai/v1/realtime?model=gpt-realtime",
+            )),
+        )
+        .await
+        .expect("the handshake ends")
+        .expect("the second account serves the session");
+
+        assert_eq!(next_frame(&mut client).await, provider_ready_message());
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        let asked = signers.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_ne!(asked[0], asked[1]);
+        proxy_task.abort();
+        provider_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn realtime_session_moves_only_to_an_upstream_that_may_serve_it() {
+    const LIVE_PATH: &str = "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent";
+    const LIVE_SETUP: &str = r#"{"setup":{"model":"projects/project-123/locations/us-central1/publishers/google/models/gemini-live"}}"#;
+
+    struct Case {
+        name: &'static str,
+        upstreams: Vec<UpstreamRecord>,
+        failures: usize,
+        path: &'static str,
+        query: Option<&'static str>,
+        codex_backend: bool,
+        /// Upstreams asked to sign, in total.
+        asked: usize,
+        /// The upstream asked first, when the case fixes it.
+        first: Option<&'static str>,
+        opens: bool,
+    }
+
+    let subscription = |id| openai_upstream(id, &format!("sub-{id}"), UpstreamKind::OpenaiOauth);
+    let api_key = |id| openai_upstream(id, &format!("key-{id}"), UpstreamKind::OpenaiApiKey);
+    let vertex = |id, project: &str| UpstreamRecord {
+        vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
+        ..vertex_live_upstream(
+            id,
+            &format!("vertex-{id}"),
+            "http://vertex.local/",
+            UpstreamKind::VertexCredential,
+            cc_lb_domain::VertexTarget::Regional {
+                project_id: project.into(),
+                location: "us-central1".into(),
+            },
+        )
+    };
+    let realtime = |name, upstreams, failures, asked, opens| Case {
+        name,
+        upstreams,
+        failures,
+        path: "/v1/realtime",
+        query: Some("model=gpt-realtime"),
+        codex_backend: false,
+        asked,
+        first: None,
+        opens,
+    };
+    let cases = || {
+        [
+            realtime(
+                "the third account signs",
+                vec![subscription(1), subscription(2), subscription(3)],
+                2,
+                3,
+                true,
+            ),
+            realtime(
+                "three accounts are the limit",
+                vec![
+                    subscription(1),
+                    subscription(2),
+                    subscription(3),
+                    subscription(4),
+                ],
+                4,
+                3,
+                false,
+            ),
+            realtime("no other account", vec![subscription(1)], 1, 1, false),
+            Case {
+                query: Some("call_id=rtc_bound"),
+                first: Some("sub-2"),
+                ..realtime(
+                    "a call stays on its account",
+                    vec![subscription(1), subscription(2)],
+                    1,
+                    1,
+                    false,
+                )
+            },
+            Case {
+                codex_backend: true,
+                first: Some("sub-1"),
+                ..realtime(
+                    "a Codex session needs a subscription",
+                    vec![subscription(1), api_key(2)],
+                    1,
+                    1,
+                    false,
+                )
+            },
+            Case {
+                query: Some("intent=transcription"),
+                first: Some("key-1"),
+                ..realtime(
+                    "a public transcription needs an API key",
+                    vec![api_key(1), subscription(2)],
+                    1,
+                    1,
+                    false,
+                )
+            },
+            Case {
+                path: LIVE_PATH,
+                query: None,
+                first: Some("vertex-1"),
+                ..realtime(
+                    "a full resource name stays in its project",
+                    vec![vertex(1, "project-123"), vertex(2, "project-456")],
+                    1,
+                    1,
+                    false,
+                )
+            },
+        ]
+    };
+
+    for on_build in [false, true] {
+        for case in cases() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let signers = FailingFirstSigners::new(case.failures, on_build);
+            let state = websocket_test_state_with_affinity_store(
+                case.upstreams,
+                TerminalStrategy::FirstPick,
+                DrainController::new(),
+                Arc::new(signers.clone()),
+                Arc::new(FixtureKeyStore),
+                Vec::new(),
+                Some(format!(
+                    "sqlite://{}",
+                    dir.path().join("affinity.sqlite").display()
+                )),
+            )
+            .await;
+            prefer_subscriptions(&state);
+            if case.query == Some("call_id=rtc_bound") {
+                use sha2::Digest as _;
+                let now = cc_lb_clock::unix_secs(state.clock.now());
+                state
+                    .storage
+                    .bind_upstream_affinities(
+                        &[cc_lb_storage_api::UpstreamAffinityBinding {
+                            key: cc_lb_storage_api::UpstreamAffinityKey {
+                                principal_id: TEST_PRINCIPAL.to_owned(),
+                                provider: "openai".to_owned(),
+                                kind: cc_lb_storage_api::UpstreamAffinityKind::OpenaiRealtimeCall,
+                                value_sha256: sha2::Sha256::digest(b"rtc_bound").into(),
+                            },
+                            upstream_id: Uuid::from_u128(2),
+                            owner_epoch: 0,
+                            observed_at_unix_secs: now,
+                            expires_at_unix_secs: Some(now + 3_600),
+                        }],
+                        now,
+                        3_600,
+                    )
+                    .await
+                    .expect("bind the call");
+            }
+            let live = case.path == LIVE_PATH;
+            let request = websocket_request("127.0.0.1:1".parse().unwrap());
+            let auth = state
+                .lifecycle
+                .authenticate(request.headers())
+                .await
+                .expect("fixture authentication");
+
+            let outcome = state
+                .lifecycle
+                .prepare_realtime_websocket(
+                    &auth,
+                    state.lifecycle.begin_realtime_websocket(&auth, case.path),
+                    if live {
+                        RealtimeWebSocketKind::Gemini
+                    } else {
+                        RealtimeWebSocketKind::Openai
+                    },
+                    request.headers(),
+                    RealtimeWebSocketTarget {
+                        path: case.path,
+                        query: case.query,
+                        model: (case.query == Some("model=gpt-realtime")).then_some("gpt-realtime"),
+                        codex_backend: case.codex_backend,
+                    },
+                    Bytes::from_static(if live { LIVE_SETUP.as_bytes() } else { b"" }),
+                )
+                .await;
+
+            let name = case.name;
+            let asked = signers.asked.lock().unwrap().clone();
+            assert_eq!(asked.len(), case.asked, "{name}: {asked:?}");
+            let distinct: std::collections::HashSet<_> = asked.iter().collect();
+            assert_eq!(distinct.len(), asked.len(), "{name}: {asked:?}");
+            if let Some(first) = case.first {
+                assert_eq!(asked[0], first, "{name}");
+            }
+            match outcome {
+                Ok(_) => assert!(case.opens, "{name}"),
+                Err(error) => {
+                    assert!(!case.opens, "{name}: {error:?}");
+                    assert_eq!(
+                        (error.status, error.code),
+                        (502, "upstream_signing_failed"),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+}

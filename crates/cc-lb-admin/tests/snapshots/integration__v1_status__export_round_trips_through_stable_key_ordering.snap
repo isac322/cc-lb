@@ -45,7 +45,9 @@ expression: body
         "refcount": 1,
         "sha256_hex": "0909090909090909090909090909090909090909090909090909090909090909",
         "size_bytes": 9,
-        "supported_slots": []
+        "supported_slots": [
+          "router"
+        ]
       },
       {
         "label": "Built-in subscription preference filter",

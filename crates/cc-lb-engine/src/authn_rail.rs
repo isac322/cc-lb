@@ -45,111 +45,92 @@ fn auth_capability(provider: Option<Provider>) -> ProviderCapability {
     }
 }
 
+/// The error envelope of a route, from metadata available before the body is
+/// read. A path that names no provider answers like the Anthropic API.
 fn auth_capability_for_route(
     method: &Method,
     path: &str,
     provider: Option<Provider>,
-) -> Option<ProviderCapability> {
-    provider
-        .map(|provider| {
-            if provider == Provider::Muse && crate::muse::is_messages_path(path) {
-                ProviderCapability::MuseMessages
-            } else {
-                auth_capability(Some(provider))
-            }
-        })
-        .or_else(|| {
-            // The shared Responses WebSocket route is GET-only and therefore
-            // does not appear in the POST capability classifier.
-            (method == Method::GET && path == "/v1/responses")
-                .then_some(ProviderCapability::OpenaiResponses)
-                .or_else(|| classify_spelling(method, path, None))
-        })
+) -> ProviderCapability {
+    match provider {
+        Some(Provider::Muse) if crate::muse::is_messages_path(path) => {
+            ProviderCapability::MuseMessages
+        }
+        Some(provider) => auth_capability(Some(provider)),
+        // The shared Responses WebSocket route is GET-only and therefore
+        // does not appear in the POST capability classifier.
+        None if method == Method::GET && path == "/v1/responses" => {
+            ProviderCapability::OpenaiResponses
+        }
+        None => {
+            classify_spelling(method, path, None).unwrap_or(ProviderCapability::AnthropicMessages)
+        }
+    }
 }
 
-fn generic_error_response(
-    status: StatusCode,
-    error_type: &str,
-    message: &str,
-    retry_after_secs: Option<u64>,
-) -> Response<Body> {
-    let mut response = Response::new(Body::from(
-        serde_json::json!({
-            "error": error_type,
-            "message": message,
-        })
-        .to_string(),
-    ));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    if let Some(retry_after_secs) = retry_after_secs
-        && let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string())
-    {
-        response.headers_mut().insert(RETRY_AFTER, value);
-    }
-    response
+/// The provider whose error envelope a route uses when a request is refused
+/// before its body is parsed.
+pub fn route_error_provider(method: &Method, path: &str, scope: Option<Provider>) -> Provider {
+    auth_capability_for_route(method, path, scope).provider()
+}
+
+fn rejection_status(error: &BuiltinAuthError) -> StatusCode {
+    StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::UNAUTHORIZED)
+}
+
+/// Seconds after which a caller may retry; only an outage of the check itself
+/// is worth repeating.
+fn rejection_retry_after_secs(error: &BuiltinAuthError) -> Option<u64> {
+    matches!(error, BuiltinAuthError::Unavailable).then_some(1)
+}
+
+fn record_rejection(error: &BuiltinAuthError, observer: Option<&LifecycleContext>) {
+    let Some(o) = observer else {
+        return;
+    };
+    let status = rejection_status(error);
+    o.emit_request_started(false);
+    o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::AuthCompleted {
+        event_id: o.event_id().to_owned(),
+        result: Err(cc_lb_lifecycle::AuthFailure::AuthenticationFailed {
+            http_status: status.as_u16(),
+            reason: Some(key_auth_failure_reason(error).to_owned()),
+        }),
+    });
+    o.terminate_failure(crate::terminal_observer::InternalFailure {
+        status,
+        error_code: error_codes::AUTHENTICATION_FAILED,
+        error: cc_lb_domain::InternalError {
+            stage: cc_lb_domain::InternalErrorStage::Authn,
+            kind: if matches!(error, BuiltinAuthError::Unavailable) {
+                cc_lb_domain::InternalErrorKind::Unavailable
+            } else {
+                cc_lb_domain::InternalErrorKind::InvalidInput
+            },
+            message: Some(error.to_string()),
+        },
+    });
 }
 
 fn reject_unauthenticated_with_capability(
     error: &BuiltinAuthError,
-    capability: Option<ProviderCapability>,
+    capability: ProviderCapability,
     observer: Option<&LifecycleContext>,
 ) -> Response<Body> {
-    let status = StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::UNAUTHORIZED);
-    let retry_after_secs = matches!(error, BuiltinAuthError::Unavailable).then_some(1);
-    let response = match (capability, retry_after_secs) {
-        (Some(capability), Some(retry_after_secs)) => provider_error_response_with_retry_after(
-            capability,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "authentication_error",
-            &error.to_string(),
-            None,
-            retry_after_secs,
-        ),
-        (Some(capability), None) => provider_error_response(
+    let status = rejection_status(error);
+    let message = error.to_string();
+    let response = match rejection_retry_after_secs(error) {
+        Some(retry_after_secs) => provider_error_response_with_retry_after(
             capability,
             status,
             "authentication_error",
-            &error.to_string(),
+            &message,
             None,
-        ),
-        (None, retry_after_secs) => generic_error_response(
-            if retry_after_secs.is_some() {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                status
-            },
-            "authentication_error",
-            &error.to_string(),
             retry_after_secs,
         ),
+        None => provider_error_response(capability, status, "authentication_error", &message, None),
     };
-    if let Some(o) = observer {
-        o.emit_request_started(false);
-        o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::AuthCompleted {
-            event_id: o.event_id().to_owned(),
-            result: Err(cc_lb_lifecycle::AuthFailure::AuthenticationFailed {
-                http_status: status.as_u16(),
-                reason: Some(key_auth_failure_reason(error).to_owned()),
-            }),
-        });
-        o.terminate_failure(crate::terminal_observer::InternalFailure {
-            status,
-            error_code: error_codes::AUTHENTICATION_FAILED,
-            error: cc_lb_domain::InternalError {
-                stage: cc_lb_domain::InternalErrorStage::Authn,
-                kind: if matches!(error, BuiltinAuthError::Unavailable) {
-                    cc_lb_domain::InternalErrorKind::Unavailable
-                } else {
-                    cc_lb_domain::InternalErrorKind::InvalidInput
-                },
-                message: Some(error.to_string()),
-            },
-        });
-    }
+    record_rejection(error, observer);
     response
 }
 
@@ -158,11 +139,11 @@ pub fn reject_unauthenticated_for_provider(
     provider: Option<Provider>,
     observer: Option<&LifecycleContext>,
 ) -> Response<Body> {
-    reject_unauthenticated_with_capability(error, Some(auth_capability(provider)), observer)
+    reject_unauthenticated_with_capability(error, auth_capability(provider), observer)
 }
 
 /// Build a provider-native rejection from route metadata available before the
-/// request body is read. Ambiguous paths use a provider-neutral JSON fallback.
+/// request body is read.
 pub fn reject_unauthenticated_for_route(
     error: &BuiltinAuthError,
     method: &Method,
@@ -175,6 +156,33 @@ pub fn reject_unauthenticated_for_route(
         auth_capability_for_route(method, path, provider),
         observer,
     )
+}
+
+/// Build the rejection of cc-lb's own usage query, whose errors are a flat
+/// object instead of a provider envelope.
+pub fn reject_unauthenticated_usage_query(
+    error: &BuiltinAuthError,
+    observer: Option<&LifecycleContext>,
+) -> Response<Body> {
+    let mut response = Response::new(Body::from(
+        serde_json::json!({
+            "error": "authentication_error",
+            "message": error.to_string(),
+        })
+        .to_string(),
+    ));
+    *response.status_mut() = rejection_status(error);
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    if let Some(retry_after_secs) = rejection_retry_after_secs(error) {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    }
+    record_rejection(error, observer);
+    response
 }
 
 /// Proof that the request carrying it has been authenticated.
@@ -450,51 +458,119 @@ mod tests {
             );
         }
     }
-    type RouteAuthShapeCase = (Method, &'static str, Option<Provider>, fn(&Value) -> bool);
+
+    /// Every unscoped route and the provider whose envelope it answers with.
+    const UNSCOPED_ROUTES: [(Method, &str, Provider); 18] = [
+        (Method::POST, "/v1/responses", Provider::Openai),
+        (Method::GET, "/v1/responses", Provider::Openai),
+        (
+            Method::POST,
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            Provider::Gemini,
+        ),
+        (
+            Method::POST,
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            Provider::Gemini,
+        ),
+        (
+            Method::POST,
+            "/v1beta/models/gemini-2.5-pro:countTokens",
+            Provider::Gemini,
+        ),
+        (Method::POST, "/v1/messages", Provider::Anthropic),
+        (
+            Method::POST,
+            "/v1/messages/count_tokens",
+            Provider::Anthropic,
+        ),
+        (Method::GET, "/v1/models", Provider::Anthropic),
+        (Method::GET, "/v1/models/x", Provider::Anthropic),
+        (Method::GET, "/v1/files", Provider::Anthropic),
+        (Method::POST, "/v1/files", Provider::Anthropic),
+        (Method::POST, "/v1/chat/completions", Provider::Anthropic),
+        (Method::POST, "/v1/embeddings", Provider::Anthropic),
+        (Method::GET, "/v1beta/models", Provider::Anthropic),
+        (Method::POST, "/v1beta/cachedContents", Provider::Anthropic),
+        (Method::GET, "/v1/realtime", Provider::Anthropic),
+        (Method::POST, "/v1/unknown", Provider::Anthropic),
+        (Method::GET, "/", Provider::Anthropic),
+    ];
+
+    #[test]
+    fn route_error_provider_respects_scope_and_unscoped_routes() {
+        for (method, path, expected) in UNSCOPED_ROUTES {
+            assert_eq!(
+                route_error_provider(&method, path, None),
+                expected,
+                "{method} {path}"
+            );
+            for scope in [
+                Provider::Anthropic,
+                Provider::Openai,
+                Provider::Gemini,
+                Provider::Xai,
+                Provider::Muse,
+            ] {
+                assert_eq!(
+                    route_error_provider(&method, path, Some(scope)),
+                    scope,
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn route_auth_rejections_classify_generation_paths_before_body_reads() {
-        let cases: [RouteAuthShapeCase; 3] = [
-            (Method::POST, "/v1/responses", None, |value: &Value| {
-                value.get("error").and_then(Value::as_object).is_some()
-                    && value.get("type").is_none()
-            }),
-            (
-                Method::POST,
-                "/v1beta/models/gemini-2.5-pro:generateContent",
-                None,
-                |value: &Value| {
-                    value
-                        .get("error")
-                        .and_then(Value::as_object)
-                        .is_some_and(|error| {
-                            error.get("code").and_then(Value::as_u64).is_some()
-                                && error.get("status").and_then(Value::as_str).is_some()
-                        })
-                },
-            ),
-            (Method::POST, "/v1/unknown", None, |value: &Value| {
-                value.get("error").and_then(Value::as_str) == Some("authentication_error")
-                    && value.get("type").is_none()
-            }),
-        ];
-
-        for (method, path, provider, assert_shape) in cases {
-            let response = reject_unauthenticated_for_route(
-                &BuiltinAuthError::MissingHeader,
-                &method,
-                path,
-                provider,
-                None,
-            );
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("auth response body collects")
-                .to_bytes();
-            let value: Value = serde_json::from_slice(&body).expect("auth response is JSON");
-            assert!(assert_shape(&value), "unexpected auth envelope: {value}");
+        for (error, status) in [
+            (BuiltinAuthError::MissingHeader, 401),
+            (BuiltinAuthError::PrincipalDisabled, 403),
+            (BuiltinAuthError::Unavailable, 503),
+        ] {
+            let message = error.to_string();
+            for (method, path, provider) in UNSCOPED_ROUTES {
+                let response = reject_unauthenticated_for_route(&error, &method, path, None, None);
+                assert_eq!(response.status(), status, "{method} {path}");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok()),
+                    (status == 503).then_some("1"),
+                    "{method} {path}"
+                );
+                let body = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("auth response body collects")
+                    .to_bytes();
+                let value: Value = serde_json::from_slice(&body).expect("auth response is JSON");
+                assert_eq!(value["error"]["message"], message, "{method} {path}");
+                assert_eq!(
+                    value["error"]["type"], "authentication_error",
+                    "{method} {path}"
+                );
+                match provider {
+                    Provider::Anthropic => assert_eq!(
+                        value,
+                        serde_json::json!({
+                            "type": "error",
+                            "error": {
+                                "type": "authentication_error",
+                                "message": message,
+                            },
+                        }),
+                        "{method} {path}"
+                    ),
+                    Provider::Gemini => {
+                        assert_eq!(value["error"]["code"], status, "{method} {path}");
+                        assert!(value["error"]["status"].is_string(), "{method} {path}");
+                    }
+                    _ => assert!(value.get("type").is_none(), "{method} {path}: {value}"),
+                }
+            }
         }
 
         let response = reject_unauthenticated_for_route(

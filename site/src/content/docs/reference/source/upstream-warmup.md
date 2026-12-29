@@ -110,6 +110,8 @@ curl -X PATCH http://[::1]:9090/admin/v1/upstreams/11111111-2222-3333-4444-55555
 
 To stop warm-up across all supported OAuth upstreams, disable their flags in the database. The update bumps `spec_revision` and `updated_at` so admin replicas pick up the change on the next reconcile. `updated_at` is integer Unix seconds on SQLite and `TIMESTAMPTZ` on PostgreSQL.
 
+If cc-lb runs in a container, stop it before you open the SQLite file from the host. On Docker Desktop or OrbStack, opening the file while cc-lb is running can lose later writes.
+
 **SQLite (default):**
 
 ```sql
@@ -186,5 +188,3 @@ Cross-replica safety is guaranteed by two layers:
 2. **Apalis idempotency key uniqueness**: The Jobs table enforces one row per `(job_type, idempotency_key)`, so a completed warm-up cycle key cannot be re-enqueued with the same key.
 
 A crash between dispatch and the database write can cause one extra provider request. This at-least-once cost is accepted.
-
-During rolling deploys, older replicas ignore `lane`: a claimed `third_party` job warms Gemini and schedules a primary successor. The new watchdog re-seeds the third-party job on its next tick, so repeated claims by older replicas can keep warming Gemini without warming Claude/GPT-OSS. Finish the rollout quickly, or set `warmup_enabled=false` on Gemini OAuth upstreams during the rollout and re-enable it afterward.

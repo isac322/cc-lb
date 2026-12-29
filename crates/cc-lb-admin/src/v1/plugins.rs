@@ -120,6 +120,7 @@ enum Position {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InsertDefaultChainBody {
     slot: PluginSlotKind,
     wasm_registry_id: Uuid,
@@ -137,6 +138,7 @@ where
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplaceDefaultShapeBody {
     expected_entry_id: Option<Uuid>,
     expected_revision: Option<u64>,
@@ -648,6 +650,9 @@ async fn insert_chain(
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::UnsupportedSlot,
+        }) => unsupported_slot_conflict(slot),
         Err(StorageError::PluginRegistryNotFound { .. }) => {
             error(StatusCode::NOT_FOUND, "unknown_registry_entry")
         }

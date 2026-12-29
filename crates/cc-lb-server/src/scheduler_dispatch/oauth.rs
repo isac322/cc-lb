@@ -680,6 +680,12 @@ impl SchedulerDispatch {
                     "oauth token endpoint returned {status}"
                 )));
             }
+            Err(RefreshRequestError::Connect(error)) => {
+                if let Some(flag) = definite_no_rotation {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                return Err(error);
+            }
             Err(RefreshRequestError::Other(error)) => return Err(error),
         };
         let account_id = if upstream.kind == UpstreamKind::XaiOauth {
@@ -779,7 +785,9 @@ impl SchedulerDispatch {
                     .adaptive_task_key_family_state(&canonical_key)
                     .await?
                 {
-                    AdaptiveTaskKeyState::Active | AdaptiveTaskKeyState::Done => Ok(()),
+                    AdaptiveTaskKeyState::Active
+                    | AdaptiveTaskKeyState::RetryScheduled
+                    | AdaptiveTaskKeyState::Done => Ok(()),
                     AdaptiveTaskKeyState::Missing | AdaptiveTaskKeyState::TerminalFailure => {
                         let recovery_key = format!("{canonical_key}:watchdog:{tick_unix_secs}");
                         let recovery_task = SchedulerPushTask {
@@ -2477,6 +2485,22 @@ mod xai_unit_tests {
             Ok(LazyRefreshClaim::Enqueued {
                 idempotency_key: format!("xai-poll-test-{upstream_id}"),
             })
+        }
+
+        async fn lease_state(
+            &self,
+            _upstream_id: Uuid,
+            _now_unix_secs: u64,
+        ) -> StorageResult<crate::refresh::OAuthRefreshLeaseState> {
+            Ok(crate::refresh::OAuthRefreshLeaseState::Free)
+        }
+
+        async fn mark_fallback_claim_retained(
+            &self,
+            _upstream_id: Uuid,
+            _lease: &crate::refresh::LazyRefreshFallbackLease,
+        ) -> StorageResult<()> {
+            Ok(())
         }
 
         async fn complete_and_bump_generation(

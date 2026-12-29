@@ -3,8 +3,8 @@ use cc_lb_aead::AeadService;
 use cc_lb_clock::{unix_millis, unix_secs};
 use cc_lb_control::anthropic_api_key::credential::{ApiKeyResolutionError, resolve_api_key};
 use cc_lb_control::api_keys::principal_view::{
-    DialectCache, PrincipalRoutingArtifacts, PrincipalView, ProviderFilterChains,
-    RouterPipelineCache,
+    DialectCache, FailedShapeProviders, PrincipalRoutingArtifacts, PrincipalView,
+    ProviderFilterChains, RouterPipelineCache,
 };
 use cc_lb_control::model_support::{self, ModelSupport};
 use cc_lb_control::{
@@ -1218,7 +1218,7 @@ async fn build_principal_chains_with_scope(
                     io::Error::new(io::ErrorKind::NotFound, "plugin registry entry not found")
                 })?;
                 if registry_entry_unsupported_slot(registry_entry, PluginSlotKind::Shape) {
-                    tracing::warn!(
+                    tracing::error!(
                         target: "cc_lb_server::drift",
                         principal = %principal.name,
                         plugin = registry_entry.name.as_str(),
@@ -1226,9 +1226,16 @@ async fn build_principal_chains_with_scope(
                         wasm_registry_id = %registry_entry.id,
                         requested_slot = PluginSlotKind::Shape.as_str(),
                         supported_slots = ?registry_entry.supported_slots,
-                        "skipping shape chain entry: registry entry does not support requested slot",
+                        affected_providers = ?FailedShapeProviders::All,
+                        "shape chain entry has no shape hook; requests for every provider will fail closed",
                     );
-                    DialectCache::Inherit
+                    DialectCache::InstantiationFailed {
+                        reason: format!(
+                            "shape plugin `{}` has no shape hook; upload a build that has one, or detach it",
+                            registry_entry.name
+                        ),
+                        providers: FailedShapeProviders::All,
+                    }
                 } else {
                     let (wasm_path, wasm_bytes) =
                         read_verified_wasm(stores, data_dir, registry_entry.sha256).await?;
@@ -1392,13 +1399,15 @@ fn domain_provider(family: cc_lb_plugin_wire::schema::ProviderFamily) -> Provide
 
 fn shape_providers_from_hook_metadata<'a>(
     hooks: impl IntoIterator<Item = (&'a String, &'a cc_lb_plugin_wire::metadata::HookMetadata)>,
-) -> Vec<Provider> {
+) -> FailedShapeProviders {
     use cc_lb_plugin_wire::schema::{HookKind, ProviderFamily};
 
     let mut providers = Vec::with_capacity(3);
     for (hook_name, meta) in hooks {
+        // 2.x stored unqualified names, and a newer version may store names this
+        // host does not know. Either way the shaped providers are unknown.
         let Some((hook, family)) = HookKind::parse_entrypoint(hook_name) else {
-            continue;
+            return FailedShapeProviders::All;
         };
         let is_active_shape_hook = match hook {
             HookKind::Shape => true,
@@ -1415,13 +1424,13 @@ fn shape_providers_from_hook_metadata<'a>(
             }
         }
     }
-    providers
+    FailedShapeProviders::Only(providers)
 }
 
 fn declared_shape_providers(
     registry_entry: &WasmRegistryEntry,
     wasm_bytes: &[u8],
-) -> Vec<Provider> {
+) -> FailedShapeProviders {
     if !registry_entry.hook_metadata.is_empty() {
         return shape_providers_from_hook_metadata(&registry_entry.hook_metadata);
     }
@@ -1430,13 +1439,7 @@ fn declared_shape_providers(
     {
         return shape_providers_from_hook_metadata(&inspection.metadata.hooks);
     }
-    vec![
-        Provider::Anthropic,
-        Provider::Openai,
-        Provider::Gemini,
-        Provider::Xai,
-        Provider::Muse,
-    ]
+    FailedShapeProviders::All
 }
 
 fn take_chain_entries(
@@ -3561,7 +3564,7 @@ impl RefreshingSubscriptionSigner {
             "upstream",
             &self.record.id.to_string(),
         );
-        let _guard = lock.lock().await;
+        let mut slot = lock.lock().await;
         let (record, tokens) = self.load().await?;
         if tokens.never_refresh {
             return Err(SignerError::ExpiredToken {
@@ -3675,7 +3678,12 @@ impl RefreshingSubscriptionSigner {
                 };
             }
         }
-        let refreshed = self.refresh_handle.refresh_one(self.record.id).await;
+        let refreshed = slot
+            .refresh(
+                requested_at,
+                self.refresh_handle.refresh_one(self.record.id),
+            )
+            .await;
         if muse {
             self.state.write().last_muse_renewal =
                 Some((std::time::Instant::now(), refreshed.is_ok()));
@@ -3795,8 +3803,12 @@ impl Signer for RefreshingSubscriptionSigner {
                     signed_generation: signed_generation_for(self.record.kind, signed_generation),
                 }),
             },
-            Err(_) => {
-                if let Some(generation) = attempted_generation {
+            Err(error) => {
+                // A refresh that did not finish says nothing about the credential,
+                // and the refresh itself records a rejection by the provider.
+                if let Some(generation) = attempted_generation
+                    && matches!(error, SignerError::ExpiredToken { .. })
+                {
                     persist_subscription_unauthorized(
                         self.store.as_ref(),
                         self.record.id,
@@ -8634,6 +8646,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiters_share_one_failed_refresh() {
+        for (kind, upstream) in [
+            (
+                UpstreamKind::OpenaiOauth,
+                Upstream::OpenaiDirect { base_url: None },
+            ),
+            (
+                UpstreamKind::GeminiOauth,
+                Upstream::GeminiDirect { base_url: None },
+            ),
+            (
+                UpstreamKind::XaiOauth,
+                Upstream::XaiDirect { base_url: None },
+            ),
+        ] {
+            let (_dir, storage) = storage_fixture(61).await;
+            let aead = Arc::new(AeadService::from_master_key([19; 32]));
+            let clock: cc_lb_clock::ClockHandle = Arc::new(TestClock::new_at_secs(1_700_000_000));
+            let record =
+                oauth_record(&storage, &aead, "shared", kind, expired_tokens(), None).await;
+            let gate = RefreshGate::new();
+            let handle = Arc::new(DynamicRefreshHandle {
+                storage: storage.clone(),
+                aead: aead.clone(),
+                refreshed_access_token: "unused".to_owned(),
+                calls: AtomicUsize::new(0),
+                fail: true,
+                gate: Some(gate.clone()),
+            });
+            let factory = refreshing_factory(
+                record,
+                storage,
+                aead,
+                handle.clone(),
+                clock,
+                &cc_lb_config::Config::default(),
+            );
+            let mut requests = tokio::task::JoinSet::new();
+            for _ in 0..10 {
+                let signer = factory.build(&upstream).await.expect("signer");
+                requests.spawn(async move {
+                    cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+                        .await
+                        .is_err()
+                });
+            }
+            // This runtime polls tasks in spawn order, so all ten requests wait for
+            // the first refresh when it is released.
+            requests.spawn(async move {
+                gate.released.store(true, Ordering::SeqCst);
+                gate.release.notify_waiters();
+                true
+            });
+            while let Some(failed) = requests.join_next().await {
+                assert!(failed.expect("request task"), "{kind:?}");
+            }
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 1, "{kind:?}");
+
+            let later = factory.build(&upstream).await.expect("signer");
+            assert!(
+                cc_lb_upstream::sign_request(later.as_ref(), shaped_request())
+                    .await
+                    .is_err(),
+                "{kind:?}"
+            );
+            assert_eq!(
+                handle.calls.load(Ordering::SeqCst),
+                2,
+                "{kind:?}: a later request starts its own refresh"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_fails_after_a_401_marks_only_a_rejected_credential() {
+        #[derive(Clone, Copy, Debug)]
+        enum Refresh {
+            /// Fails without an answer about the credential.
+            FailsTemporarily,
+            /// Cannot read the stored credential.
+            CannotReadStorage,
+            /// The provider rejects the refresh token. The refresh records it.
+            IsRejected,
+            /// The credential has no refresh token to use.
+            IsNotPossible,
+        }
+
+        struct FailingRefresh {
+            storage: Arc<Storage>,
+            rejected: bool,
+        }
+
+        #[async_trait]
+        impl cc_lb_signer_anthropic_oauth::LazyRefreshHandle for FailingRefresh {
+            async fn refresh_one(
+                &self,
+                upstream_id: Uuid,
+            ) -> Result<(), cc_lb_signer_anthropic_oauth::LazyRefreshError> {
+                if self.rejected {
+                    UpstreamStore::set_status(
+                        self.storage.as_ref(),
+                        upstream_id,
+                        UpstreamStatusUpdate {
+                            last_apply_error: Some(Some("status_400".to_owned())),
+                            ..UpstreamStatusUpdate::default()
+                        },
+                    )
+                    .await
+                    .expect("record rejection");
+                }
+                Err(cc_lb_signer_anthropic_oauth::LazyRefreshError::Failed {
+                    reason: "scripted refresh failure".to_owned(),
+                })
+            }
+        }
+
+        let openai = (
+            UpstreamKind::OpenaiOauth,
+            Upstream::OpenaiDirect { base_url: None },
+        );
+        let gemini = (
+            UpstreamKind::GeminiOauth,
+            Upstream::GeminiDirect { base_url: None },
+        );
+        let xai = (
+            UpstreamKind::XaiOauth,
+            Upstream::XaiDirect { base_url: None },
+        );
+        for ((kind, upstream), case, marked) in [
+            (openai.clone(), Refresh::FailsTemporarily, None),
+            (gemini.clone(), Refresh::FailsTemporarily, None),
+            (xai.clone(), Refresh::FailsTemporarily, None),
+            (openai.clone(), Refresh::CannotReadStorage, None),
+            (gemini.clone(), Refresh::CannotReadStorage, None),
+            (xai.clone(), Refresh::CannotReadStorage, None),
+            (openai.clone(), Refresh::IsRejected, Some("status_400")),
+            (gemini.clone(), Refresh::IsRejected, Some("status_400")),
+            (xai.clone(), Refresh::IsRejected, Some("status_400")),
+            (openai, Refresh::IsNotPossible, Some("status_401")),
+            (gemini, Refresh::IsNotPossible, Some("status_401")),
+            (xai, Refresh::IsNotPossible, Some("status_401")),
+        ] {
+            let (_dir, storage) = storage_fixture(62).await;
+            let aead = Arc::new(AeadService::from_master_key([19; 32]));
+            let mut tokens = expired_tokens();
+            tokens.expires_at_unix_secs = 1_900_000_000;
+            tokens.never_refresh = matches!(case, Refresh::IsNotPossible);
+            let record = oauth_record(&storage, &aead, "rejected", kind, tokens, None).await;
+            let store = Arc::new(CountingUpstreamStore {
+                inner: storage.clone(),
+                get_by_name_calls: AtomicUsize::new(0),
+                get_by_id_calls: AtomicUsize::new(0),
+                fail_get_by_id: std::sync::atomic::AtomicBool::new(false),
+            });
+            let signer = DbCompositeSignerFactory::new(
+                vec![record.clone()],
+                store.clone(),
+                aead,
+                Some(Arc::new(FailingRefresh {
+                    storage: storage.clone(),
+                    rejected: matches!(case, Refresh::IsRejected),
+                })),
+                Arc::new(TestClock::new_at_secs(1_700_000_000)),
+                (Default::default(), Default::default()),
+            )
+            .with_router_choice_state(record.name)
+            .build(&upstream)
+            .await
+            .expect("signer");
+            cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+                .await
+                .expect("the stored token has not expired");
+            store
+                .fail_get_by_id
+                .store(matches!(case, Refresh::CannotReadStorage), Ordering::SeqCst);
+
+            let decision = signer
+                .on_unauthorized(&UpstreamError::Unauthorized {
+                    status: http::StatusCode::UNAUTHORIZED,
+                    body: None,
+                })
+                .await;
+
+            assert!(matches!(decision, RetryDecision::Fail), "{kind:?} {case:?}");
+            let stored = UpstreamStore::get_by_id(storage.as_ref(), record.id)
+                .await
+                .expect("read upstream")
+                .expect("upstream exists");
+            assert_eq!(
+                stored.last_apply_error.as_deref(),
+                marked,
+                "{kind:?} {case:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn dynamic_factory_scrub_secrets_retains_in_flight_tokens_across_many_rotations() {
         struct RotatingRefreshHandle {
             storage: Arc<Storage>,
@@ -9148,6 +9357,7 @@ mod tests {
         inner: Arc<Storage>,
         get_by_name_calls: AtomicUsize,
         get_by_id_calls: AtomicUsize,
+        fail_get_by_id: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -9163,6 +9373,11 @@ mod tests {
 
         async fn get_by_id(&self, id: Uuid) -> StorageResult<Option<UpstreamRecord>> {
             self.get_by_id_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_get_by_id.load(Ordering::SeqCst) {
+                return Err(StorageError::Unavailable {
+                    message: "scripted read failure".to_owned(),
+                });
+            }
             UpstreamStore::get_by_id(&*self.inner, id).await
         }
 
@@ -9255,6 +9470,7 @@ mod tests {
             inner: storage.clone(),
             get_by_name_calls: AtomicUsize::new(0),
             get_by_id_calls: AtomicUsize::new(0),
+            fail_get_by_id: std::sync::atomic::AtomicBool::new(false),
         });
         let vertex_state = Arc::new(VertexState::new(counting_store.clone()));
         let factory = DbCompositeSignerFactory::new_with_vertex_state(
@@ -10245,8 +10461,9 @@ mod tests {
             metadata: None,
             supported_slots: vec![PluginSlotKind::Shape],
         };
-        assert!(
-            declared_shape_providers(&entry, b"not-even-inspected").is_empty(),
+        assert_eq!(
+            declared_shape_providers(&entry, b"not-even-inspected"),
+            FailedShapeProviders::Only(Vec::new()),
             "known no-op-only shape plugin must not fail-close native providers"
         );
 
@@ -10278,21 +10495,139 @@ mod tests {
             );
             wasm
         };
-        assert!(
-            declared_shape_providers(&empty_meta, &wasm_noop).is_empty(),
+        assert_eq!(
+            declared_shape_providers(&empty_meta, &wasm_noop),
+            FailedShapeProviders::Only(Vec::new()),
             "wasm inspection showing only noop hooks must not fail-close native providers"
         );
         assert_eq!(
             declared_shape_providers(&empty_meta, b"corrupt-wasm"),
-            vec![
-                Provider::Anthropic,
-                Provider::Openai,
-                Provider::Gemini,
-                Provider::Xai,
-                Provider::Muse
-            ],
+            FailedShapeProviders::All,
             "unknown metadata plus uninspectable bytes must still fail closed across all providers"
         );
+    }
+
+    /// A 2.2.1 registry row: unqualified hook keys and a `cc_lb.plugin.v1` module.
+    async fn stored_shape_view(
+        hooks: &[&str],
+        slots: Vec<PluginSlotKind>,
+    ) -> (tempfile::TempDir, Arc<DynamicView>, String) {
+        use cc_lb_plugin_wire::metadata::{HookMetadata, HookMode};
+        use cc_lb_storage_api::{PluginChainEntryInput, WasmBlob, WasmRegistryEntryInput};
+        let mut wasm = wat::parse_str(r#"(module (memory (export "memory") 1))"#).expect("module");
+        provider_test_section(&mut wasm, "cc_lb.plugin.v1", br#"{"name":"legacy"}"#);
+        let sha256: [u8; 32] = Sha256::digest(&wasm).into();
+        let (dir, storage) = storage_fixture(91).await;
+        let stores = stores(
+            storage.clone(),
+            Arc::new(FakePromptCacheObservationStore::new()),
+        );
+        let principal = create_machine_principal(&storage, "legacy-shape").await;
+        let (registry, _) = storage
+            .persist_wasm_upload(
+                WasmBlob {
+                    sha256,
+                    size_bytes: wasm.len() as u64,
+                    bytes: wasm,
+                },
+                WasmRegistryEntryInput {
+                    name: "legacy".to_owned(),
+                    version: Some("1.0.0".to_owned()),
+                    original_filename: "legacy.wasm".to_owned(),
+                    label: None,
+                    uploaded_at_unix_secs: 1,
+                    uploaded_by_admin_id: Uuid::nil(),
+                    description: "legacy".to_owned(),
+                    usage: "legacy".to_owned(),
+                    hook_metadata: hooks
+                        .iter()
+                        .map(|hook| {
+                            let meta = HookMetadata {
+                                wire_version: 1,
+                                description: "shape".to_owned(),
+                                usage: "test".to_owned(),
+                                mode: HookMode::Active,
+                            };
+                            ((*hook).to_owned(), meta)
+                        })
+                        .collect(),
+                    supported_slots: vec![PluginSlotKind::Shape],
+                },
+            )
+            .await
+            .expect("legacy registry row");
+        storage
+            .insert_chain_entry(PluginChainEntryInput {
+                principal_id: principal.id,
+                slot: PluginSlotKind::Shape,
+                order: 1000,
+                wasm_registry_id: registry.id,
+                config: serde_json::json!({}),
+            })
+            .await
+            .expect("legacy chain entry");
+        // Older servers could store a replacement without an attached slot.
+        sqlx::query("UPDATE wasm_registry_v2 SET supported_slots = ? WHERE id = ?")
+            .bind(serde_json::to_string(&slots).expect("slots"))
+            .bind(registry.id.to_string())
+            .execute(storage.pool())
+            .await
+            .expect("store the slots");
+        let runtime = Arc::new(
+            WasmtimeRuntime::new(cc_lb_runtime_wasmtime::HotEngineConfig::default())
+                .expect("runtime"),
+        );
+        let view = build_view(&stores, &runtime, dir.path()).await;
+        (dir, view, principal.name)
+    }
+
+    const EVERY_PROVIDER: [Provider; 5] = [
+        Provider::Anthropic,
+        Provider::Openai,
+        Provider::Gemini,
+        Provider::Xai,
+        Provider::Muse,
+    ];
+
+    async fn blocked_providers(hooks: &[&str], slots: Vec<PluginSlotKind>) -> Vec<Provider> {
+        let (_dir, view, name) = stored_shape_view(hooks, slots).await;
+        let cached = view.principal_view.get(&name).expect("principal cached");
+        EVERY_PROVIDER
+            .into_iter()
+            .filter(|provider| cached.dialect_instantiation_error(*provider).is_some())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn shape_plugin_with_2x_hook_names_blocks_every_provider() {
+        let hooks = ["shape", "transform_response", "transform_sse_event"];
+        let blocked = blocked_providers(&hooks, vec![PluginSlotKind::Shape]).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
+    }
+
+    #[tokio::test]
+    async fn shape_plugin_with_one_unknown_hook_blocks_every_provider() {
+        let hooks = ["shape_anthropic", "shape_newprovider"];
+        let blocked = blocked_providers(&hooks, vec![PluginSlotKind::Shape]).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
+    }
+
+    #[tokio::test]
+    async fn unloadable_shape_plugin_blocks_only_declared_providers() {
+        let blocked = blocked_providers(&["shape_anthropic"], vec![PluginSlotKind::Shape]).await;
+        assert_eq!(blocked, [Provider::Anthropic]);
+    }
+
+    #[tokio::test]
+    async fn shape_entry_whose_plugin_lost_the_slot_blocks_every_provider() {
+        let blocked = blocked_providers(&["filter_anthropic"], vec![PluginSlotKind::Router]).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
+    }
+
+    #[tokio::test]
+    async fn shape_entry_without_recorded_slots_blocks_every_provider() {
+        let blocked = blocked_providers(&["shape"], Vec::new()).await;
+        assert_eq!(blocked, EVERY_PROVIDER);
     }
 
     #[tokio::test]

@@ -1,6 +1,9 @@
-import type { UsageBucket } from '../../../lib/api';
-import { cacheHitRatio } from '../../../lib/format';
-import { sumBucketPricing } from '../../../lib/pricingCompleteness';
+import type { UsageBucket } from './api';
+import { cacheHitRatio } from './format';
+import {
+  isIndeterminatePricing,
+  sumBucketPricing,
+} from './pricingCompleteness';
 
 export type UsageTotals = ReturnType<typeof usageTotals>;
 
@@ -16,7 +19,9 @@ export function usageTotals(buckets: readonly UsageBucket[]) {
     requests += bucket.request_count ?? 0;
     errors += bucket.error_count ?? 0;
     uncached += bucket.input_tokens ?? 0;
-    cacheWrite += bucket.cache_creation_input_tokens ?? 0;
+    cacheWrite +=
+      (bucket.cache_creation_input_tokens ?? 0) +
+      (bucket.cache_write_input_tokens ?? 0);
     cacheRead += bucket.cache_read_input_tokens ?? 0;
     output += bucket.output_tokens ?? 0;
     cost += bucket.virtual_cost_micros ?? 0;
@@ -35,4 +40,12 @@ export function usageTotals(buckets: readonly UsageBucket[]) {
     cost,
     pricing: sumBucketPricing(buckets),
   };
+}
+
+/** What a range without requests used. */
+export const NO_USAGE = usageTotals([]);
+
+/** The cost, or null when none of the requests has a known price. */
+export function knownCost({ cost, pricing }: UsageTotals): number | null {
+  return isIndeterminatePricing(pricing.pricing_completeness) ? null : cost;
 }

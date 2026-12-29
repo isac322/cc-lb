@@ -14,6 +14,7 @@ use cc_lb_plugin_wire::v2::{
     ShapeResponse, TransformResponseRequest, TransformSseEventRequest,
 };
 use cc_lb_plugin_wire::v3::FilterRequest;
+use cc_lb_storage_api::PluginRegistryStore;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -342,6 +343,120 @@ async fn rejects_missing_required_export() {
     );
 }
 
+fn filter_wasm(wat: &str, meta: &str) -> Vec<u8> {
+    wat_with_sections(
+        wat,
+        &[
+            (&schema_section_name(), &schema_section_bytes()),
+            ("cc_lb.plugin.v2", meta.as_bytes()),
+        ],
+    )
+}
+
+fn filter_wat_with_body(body: &str) -> String {
+    let valid = minimal_filter_wat();
+    let hook = valid
+        .find("(func (export \"cc_lb_filter_anthropic\")")
+        .expect("hook export");
+    format!(
+        "{}(func (export \"cc_lb_filter_anthropic\") (param i32 i32) (result i64) {body}))",
+        &valid[..hook]
+    )
+}
+
+async fn assert_invalid_wasm(wasm: &[u8]) -> String {
+    let server = spawn_admin_server().await;
+    let body = multipart_body(&[("original_filename", b"faulty.wasm"), ("bytes", wasm)]);
+    let (status, value) = upload(&server, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"], "invalid_wasm", "{value}");
+    value["reason"].as_str().expect("reason").to_owned()
+}
+
+#[tokio::test]
+async fn trapping_plugin_is_rejected_as_invalid_wasm() {
+    let wasm = filter_wasm(&filter_wat_with_body("unreachable"), &metadata("trap"));
+    let reason = assert_invalid_wasm(&wasm).await;
+    assert!(reason.contains("unreachable"), "{reason}");
+}
+
+#[tokio::test]
+async fn uncompilable_plugin_is_rejected_as_invalid_wasm() {
+    // wat does not type-check, so the bad body reaches Wasmtime.
+    let wasm = filter_wasm(&filter_wat_with_body("i32.const 0"), &metadata("body"));
+    let reason = assert_invalid_wasm(&wasm).await;
+    assert!(reason.contains("compile"), "{reason}");
+}
+
+#[tokio::test]
+async fn long_multibyte_reason_is_cut_at_a_character() {
+    // A three-byte character straddles any byte limit at two of three offsets.
+    for prefix in ["", "a", "aa"] {
+        let hook = format!("{prefix}{}", "\u{ac00}".repeat(300));
+        let meta = metadata("long").replace("filter_anthropic", &hook);
+        let reason = assert_invalid_wasm(&filter_wasm(&minimal_filter_wat(), &meta)).await;
+        assert!(
+            (498..=500).contains(&reason.len()),
+            "{} bytes",
+            reason.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn replacement_that_drops_an_attached_slot_is_refused() {
+    use cc_lb_storage_api::{
+        PluginChainEntryInput, PluginSlotKind, PrincipalCreate, PrincipalKind, PrincipalStore,
+    };
+    let server = spawn_admin_server().await;
+    let shape = plugin_wasm("slot-guard", &[(HookKind::Shape, "active")]);
+    let body = multipart_body(&[("original_filename", b"shape.wasm"), ("bytes", &shape)]);
+    let (status, created) = upload(&server, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let entry = server
+        .storage
+        .get_registry_entry_by_name("slot-guard")
+        .await
+        .expect("lookup")
+        .expect("entry");
+    let principal = PrincipalStore::create(
+        &*server.storage,
+        PrincipalCreate {
+            name: "slot-guard-user".to_owned(),
+            kind: PrincipalKind::Machine,
+            allowed_models: Vec::new(),
+            allowed_upstreams: Vec::new(),
+            default_limits: Vec::new(),
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        1,
+    )
+    .await
+    .expect("principal");
+    server
+        .storage
+        .insert_chain_entry(PluginChainEntryInput {
+            principal_id: principal.id,
+            slot: PluginSlotKind::Shape,
+            order: 1000,
+            wasm_registry_id: entry.id,
+            config: serde_json::json!({}),
+        })
+        .await
+        .expect("attach");
+
+    let filter = filter_wasm_with_name_version("slot-guard", "9.0.0");
+    let body = multipart_body(&[("original_filename", b"filter.wasm"), ("bytes", &filter)]);
+    let (status, value) = upload(&server, body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "wasm_upload_conflict");
+    assert_eq!(
+        value["reason"],
+        "cannot remove slot `shape`: principals still use this plugin there; upload a build that keeps it, or detach the plugin first"
+    );
+}
+
 #[tokio::test]
 async fn rejects_schema_hash_mismatch() {
     let server = spawn_admin_server().await;
@@ -467,6 +582,56 @@ async fn same_version_different_hash_requires_confirmation_then_replaces() {
     assert_eq!(status, StatusCode::OK, "body={value}");
     assert_eq!(value["id"], first_value["id"]);
     assert_eq!(value["action"], "replaced");
+}
+
+#[tokio::test]
+async fn confirmed_replacement_with_stale_revision_is_a_conflict() {
+    let server = spawn_admin_server().await;
+    let first_wasm = filter_wasm_with_name_version("stale-filter", "1.0.0");
+    let first = multipart_body(&[("original_filename", b"stale.wasm"), ("bytes", &first_wasm)]);
+    let (status, created) = upload(&server, first).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let before = server
+        .storage
+        .get_registry_entry_by_name("stale-filter")
+        .await
+        .expect("lookup")
+        .expect("entry");
+    // A label edit moves the revision between the prompt and the confirmation.
+    let current = server
+        .storage
+        .update_registry_label(before.id, before.revision, Some("edited".to_owned()))
+        .await
+        .expect("label update");
+
+    let mut rebuilt = first_wasm;
+    append_custom_section(&mut rebuilt, "cc_lb.test.rebuild", b"1");
+    let confirmed = multipart_body(&[
+        ("original_filename", b"stale.wasm"),
+        ("confirm_replacement", b"true"),
+        ("replace_registry_id", before.id.to_string().as_bytes()),
+        ("expected_revision", before.revision.to_string().as_bytes()),
+        ("bytes", &rebuilt),
+    ]);
+    let (status, value) = upload(&server, confirmed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "error": "replacement_confirmation_mismatch",
+            "reason": "the plugin changed since this replacement was prepared; review the current version and upload again",
+        })
+    );
+    let after = server
+        .storage
+        .get_registry_entry_by_id(before.id)
+        .await
+        .expect("lookup")
+        .expect("entry");
+    assert_eq!(
+        (after.sha256, after.revision),
+        (before.sha256, current.revision)
+    );
 }
 
 #[tokio::test]

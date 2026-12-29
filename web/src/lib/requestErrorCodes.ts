@@ -53,7 +53,7 @@ const KNOWN: Record<string, ErrorCodeCopy> = {
   },
   route_not_configured: {
     nextStep:
-      'Review the principal’s router and check that the chosen upstream exists and is enabled.',
+      'Review the principal’s router and shape plugin, and check that the chosen upstream exists and is enabled.',
     target: 'principal-router',
   },
   route_not_found: {

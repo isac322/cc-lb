@@ -722,6 +722,24 @@ fn validate_wasm_bytes(bytes: &[u8]) -> Result<(), Response> {
     Ok(())
 }
 
+/// A fault in the uploaded module is the client's; a full pool or a broken
+/// engine is ours.
+fn inspection_failure(error: &WasmtimeRuntimeError) -> (StatusCode, &'static str) {
+    let module_at_fault = match error {
+        WasmtimeRuntimeError::EngineInit(_) | WasmtimeRuntimeError::PoolSaturated { .. } => false,
+        WasmtimeRuntimeError::ModuleRejected { .. }
+        | WasmtimeRuntimeError::ModuleCompile(_)
+        | WasmtimeRuntimeError::InstantiateFailed(_)
+        | WasmtimeRuntimeError::ProbeFailed { .. }
+        | WasmtimeRuntimeError::GuestTrap { .. } => !error.is_pool_saturated(),
+    };
+    if module_at_fault {
+        (StatusCode::BAD_REQUEST, "invalid_wasm")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "inspect_failed")
+    }
+}
+
 async fn inspect_with_wasmtime(
     state: &AdminState,
     bytes: &[u8],
@@ -744,16 +762,9 @@ async fn inspect_with_wasmtime(
         ))
     })?;
     inspection.map_err(|error| {
-        let (status, code) = match &error {
-            WasmtimeRuntimeError::ModuleRejected { .. } => {
-                (StatusCode::BAD_REQUEST, "invalid_wasm")
-            }
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, "inspect_failed"),
-        };
+        let (status, code) = inspection_failure(&error);
         let mut message = error.to_string();
-        if message.len() > 500 {
-            message.truncate(500);
-        }
+        message.truncate(message.floor_char_boundary(500));
         Box::new(json_error(status, code, message))
     })
 }
@@ -860,6 +871,11 @@ fn storage_response(error: StorageError) -> Response {
         StorageError::InvalidInput { reason, .. } => {
             json_error(StatusCode::BAD_REQUEST, "invalid_input", reason)
         }
+        StorageError::StalePluginRegistryRevision { .. } => json_error(
+            StatusCode::CONFLICT,
+            "replacement_confirmation_mismatch",
+            "the plugin changed since this replacement was prepared; review the current version and upload again",
+        ),
         error => {
             tracing::error!(%error, "wasm upload storage operation failed");
             json_error(
@@ -911,4 +927,25 @@ fn admin_id(identity: &AdminIdentity) -> Uuid {
         &Uuid::NAMESPACE_URL,
         format!("{}/{}", identity.authority, identity.subject).as_bytes(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_saturation_during_inspection_stays_a_server_error() {
+        let direct = WasmtimeRuntimeError::PoolSaturated { resource: "pool" };
+        let wrapped = WasmtimeRuntimeError::ProbeFailed {
+            hook: "shape",
+            reason: direct.to_string(),
+        };
+        for error in [direct, wrapped] {
+            assert_eq!(
+                inspection_failure(&error),
+                (StatusCode::INTERNAL_SERVER_ERROR, "inspect_failed"),
+                "{error}"
+            );
+        }
+    }
 }

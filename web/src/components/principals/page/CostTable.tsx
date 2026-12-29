@@ -7,6 +7,7 @@ import {
   pricingQualifier,
 } from '../../../lib/pricingCompleteness';
 import type { ProviderFamily } from '../../../lib/providers';
+import type { UsageTotals } from '../../../lib/usageTotals';
 import { Button, cx } from '../../ui/primitives';
 import {
   EmptyValue,
@@ -18,7 +19,6 @@ import {
 } from '../../ui/Table';
 import { plural } from './model';
 import { ShareBar } from './ShareBar';
-import type { UsageTotals } from './usageTotals';
 
 export interface CostRow {
   id: string;

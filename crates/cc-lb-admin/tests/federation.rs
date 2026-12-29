@@ -1016,3 +1016,256 @@ async fn federation_admin_hardening_regression() {
         "expected federation_identity_unlink in {actions:?}"
     );
 }
+
+/// A condition or setting that is misspelled or `null` must not disappear from a
+/// rule or an issuer: the result would accept more than the request says.
+#[tokio::test]
+async fn unknown_and_null_fields_are_refused_and_change_nothing() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let issuer = json!({
+        "id": "strict-issuer",
+        "name": "strict-issuer",
+        "issuer_url": "https://accounts.example.com",
+        "audiences": ["cc-lb"],
+    });
+    let (status, _, body) = server
+        .client
+        .post_json("/admin/v1/federation/issuers", issuer.clone())
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rule = json!({
+        "id": "strict-rule",
+        "issuer_id": "strict-issuer",
+        "name": "strict-rule",
+        "match_claims": { "sub_exact": "svc-1", "groups_any": ["staff"] },
+        "mapping_mode": "jit_human",
+        "jit_template": { "allowed_models": ["claude-*"] },
+    });
+    let (status, _, body) = server
+        .client
+        .post_json("/admin/v1/federation/rules", rule.clone())
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let issuers_before = server.storage.list_federation_issuers().await.unwrap();
+    let rules_before = server.storage.list_federation_rules(None).await.unwrap();
+    let merged = |base: &Value, id: &str, change: &Value| {
+        let mut body = base.clone();
+        body["id"] = json!(id);
+        body["name"] = json!(id);
+        for (key, value) in change.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    };
+
+    for (change, field) in [
+        (json!({ "enable": false }), "enable"),
+        (json!({ "audience": ["other"] }), "audience"),
+    ] {
+        let mut create = merged(&issuer, "other-issuer", &change);
+        create["issuer_url"] = json!("https://other.example.com");
+        for (method, path, body) in [
+            ("POST", "/admin/v1/federation/issuers", create),
+            (
+                "PATCH",
+                "/admin/v1/federation/issuers/strict-issuer",
+                change,
+            ),
+        ] {
+            let (status, _, response) = server
+                .client
+                .json(method, path, Some(body.clone()), &[("if-match", "W/\"0\"")])
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {body}: {response}"
+            );
+            assert_eq!(response["error"], "validation_failed", "{method} {body}");
+            assert_eq!(response["field"], field, "{method} {body}");
+        }
+    }
+
+    // `None` stands for a refused `null`: its answer names the path, not a field.
+    let cases = [
+        (json!({ "enable": false }), Some("enable")),
+        (json!({ "match_claim": {} }), Some("match_claim")),
+        (
+            json!({ "match_claims": { "exact_claim": { "repository": "me/app" } } }),
+            Some("exact_claim"),
+        ),
+        (
+            json!({ "jit_template": { "allowed_model": ["claude-*"] } }),
+            Some("allowed_model"),
+        ),
+        (json!({ "match_claims": { "groups_any": null } }), None),
+        (json!({ "match_claims": { "audiences_any": null } }), None),
+        (json!({ "match_claims": { "exact_claims": null } }), None),
+        (
+            json!({ "match_claims": { "allow_unverified_email": null } }),
+            None,
+        ),
+        (
+            json!({ "match_claims": { "allow_fallback_subject": null } }),
+            None,
+        ),
+        (json!({ "jit_template": { "name_source": null } }), None),
+        (json!({ "jit_template": { "allowed_models": null } }), None),
+        (
+            json!({ "jit_template": { "allowed_upstreams": null } }),
+            None,
+        ),
+        (json!({ "jit_template": { "default_limits": null } }), None),
+    ];
+    let mut requests = Vec::new();
+    for (change, field) in cases {
+        requests.push((
+            "POST",
+            "/admin/v1/federation/rules",
+            merged(&rule, "other-rule", &change),
+            field,
+        ));
+        requests.push((
+            "PATCH",
+            "/admin/v1/federation/rules/strict-rule",
+            change,
+            field,
+        ));
+    }
+    requests.push((
+        "POST",
+        "/admin/v1/federation/rules",
+        merged(&rule, "other-rule", &json!({ "match_claims": null })),
+        None,
+    ));
+    // A rule cannot move to another issuer.
+    requests.push((
+        "PATCH",
+        "/admin/v1/federation/rules/strict-rule",
+        json!({ "issuer_id": "strict-issuer" }),
+        Some("issuer_id"),
+    ));
+    for (method, path, body, field) in requests {
+        let (status, _, response) = server
+            .client
+            .json(method, path, Some(body.clone()), &[("if-match", "W/\"0\"")])
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {body}: {response}"
+        );
+        assert_eq!(response["error"], "validation_failed", "{method} {body}");
+        assert_eq!(response["field"], json!(field), "{method} {body}");
+    }
+
+    assert_eq!(
+        server.storage.list_federation_issuers().await.unwrap(),
+        issuers_before
+    );
+    assert_eq!(
+        server.storage.list_federation_rules(None).await.unwrap(),
+        rules_before
+    );
+}
+
+#[tokio::test]
+async fn catch_all_rules_and_clearing_nullable_fields_still_work() {
+    let server = admin_test_common::spawn_admin_server().await;
+    let (status, _, body) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/issuers",
+            json!({
+                "id": "open-issuer",
+                "name": "open-issuer",
+                "issuer_url": "https://accounts.example.com",
+                "audiences": ["cc-lb"],
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let nullable = json!({
+        "sub_exact": null,
+        "sub_prefix": null,
+        "email": null,
+        "email_domain": null,
+    });
+    for (id, match_claims) in [
+        ("omitted", None),
+        ("empty", Some(json!({}))),
+        ("nulls", Some(nullable.clone())),
+    ] {
+        let mut rule = json!({
+            "id": id,
+            "issuer_id": "open-issuer",
+            "name": id,
+            "mapping_mode": "jit_human",
+            "jit_template": { "name_prefix": null },
+        });
+        if let Some(match_claims) = match_claims {
+            rule["match_claims"] = match_claims;
+        }
+        let (status, _, body) = server
+            .client
+            .post_json("/admin/v1/federation/rules", rule)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{id}: {body}");
+    }
+    for rule in server.storage.list_federation_rules(None).await.unwrap() {
+        assert_eq!(rule.match_claims, Default::default(), "{}", rule.id);
+        assert_eq!(rule.jit_template, Some(Default::default()), "{}", rule.id);
+    }
+
+    let (status, _, body) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/empty",
+            Some(json!({
+                "match_claims": {
+                    "sub_exact": "user@example.com",
+                    "sub_prefix": "user",
+                    "email": "user@example.com",
+                    "email_domain": "example.com",
+                    "groups_any": ["staff"],
+                },
+                "jit_template": { "name_prefix": "sso-" },
+            })),
+            &[("if-match", "W/\"0\"")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["match_claims"]["email_domain"], "example.com");
+    assert_eq!(body["jit_template"]["name_prefix"], "sso-");
+    let (status, _, body) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/empty",
+            Some(json!({
+                "match_claims": nullable,
+                "jit_template": { "name_prefix": null },
+            })),
+            &[("if-match", "W/\"1\"")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rule = server
+        .storage
+        .get_federation_rule("empty")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.match_claims.groups_any, ["staff"]);
+    assert_eq!(
+        cc_lb_storage_api::FederationMatchClaims {
+            groups_any: Vec::new(),
+            ..rule.match_claims
+        },
+        Default::default()
+    );
+    assert_eq!(rule.jit_template, Some(Default::default()));
+}

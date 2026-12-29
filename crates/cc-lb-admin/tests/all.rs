@@ -38,6 +38,8 @@ mod dashboard_principal_totals_cache;
 mod dashboard_summary;
 #[path = "dashboard_usage.rs"]
 mod dashboard_usage;
+#[path = "documented_requests.rs"]
+mod documented_requests;
 #[path = "e2e_pkce_enrollment.rs"]
 mod e2e_pkce_enrollment;
 #[path = "events_delta_rest.rs"]

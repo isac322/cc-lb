@@ -87,7 +87,10 @@ mod usage_parser;
 #[cfg(not(loom))]
 pub(crate) mod xai;
 #[cfg(not(loom))]
-pub use authn_rail::{Authenticated, authenticate_first, reject_unauthenticated_for_route};
+pub use authn_rail::{
+    Authenticated, authenticate_first, reject_unauthenticated_for_route,
+    reject_unauthenticated_usage_query, route_error_provider,
+};
 #[cfg(not(loom))]
 pub use bulkhead::{
     Bulkhead, BulkheadDispatch, BulkheadError, BulkheadRegistry, BulkheadRuntimeConfig,
