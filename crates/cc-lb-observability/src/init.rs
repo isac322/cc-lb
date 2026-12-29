@@ -193,6 +193,18 @@ const CORE_METRIC_DEFINITIONS: &[MetricDefinition] = &[
         labels: &["upstream"],
     },
     MetricDefinition {
+        name: "cc_lb_upstream_health_transitions_total",
+        kind: MetricKind::Counter,
+        description: "Total upstream health state transitions by upstream, previous/next state, and reason.",
+        labels: &["upstream", "from", "to", "reason"],
+    },
+    MetricDefinition {
+        name: "cc_lb_routing_health_panic_total",
+        kind: MetricKind::Counter,
+        description: "Total routing selections that fell back to panic mode because all candidates were degraded.",
+        labels: &[],
+    },
+    MetricDefinition {
         name: "cc_lb_panic_total",
         kind: MetricKind::Counter,
         description: "Total process panics observed by the tracing panic hook.",
@@ -565,6 +577,16 @@ pub fn register_metrics() {
         "cc_lb_circuit_breaker_state",
         Unit::Count,
         "Circuit breaker state by upstream: 0 closed, 1 half-open, 2 open."
+    );
+    metrics::describe_counter!(
+        "cc_lb_upstream_health_transitions_total",
+        Unit::Count,
+        "Total upstream health state transitions by upstream, previous/next state, and reason."
+    );
+    metrics::describe_counter!(
+        "cc_lb_routing_health_panic_total",
+        Unit::Count,
+        "Total routing selections that fell back to panic mode because all candidates were degraded."
     );
     metrics::describe_counter!(
         "cc_lb_panic_total",

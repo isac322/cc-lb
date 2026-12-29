@@ -2332,18 +2332,18 @@ pub async fn open_storage_for_role(
     ))
 }
 
+/// Limits per-upstream state to the upstreams of the current view. Runs for the
+/// view `holder` already has, then for every later one.
 pub(super) fn wire_dynamic_view_eviction(
     holder: DynamicViewHolder,
     upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
     http_bulkheads: Arc<BulkheadRegistry>,
     websocket_bulkheads: Arc<BulkheadRegistry>,
 ) -> DynamicViewHolder {
-    holder.with_on_store(Arc::new(move |view| {
+    let retain_live = move |view: &cc_lb_control::DynamicView| {
         let snapshot = view.upstreams_snapshot();
-        let live_uuids: std::collections::HashSet<uuid::Uuid> =
-            snapshot.iter().map(|u| u.id).collect();
         if let Some(ref availability) = upstream_availability {
-            availability.retain_upstreams(&live_uuids);
+            availability.retain_upstreams(snapshot.iter().map(|u| u.id).collect());
         }
         let live_http: std::collections::HashSet<String> =
             snapshot.iter().map(|u| u.id.to_string()).collect();
@@ -2353,7 +2353,9 @@ pub(super) fn wire_dynamic_view_eviction(
             .collect();
         http_bulkheads.retain_keys(|key| live_http.contains(key));
         websocket_bulkheads.retain_keys(|key| live_ws.contains(key));
-    }))
+    };
+    retain_live(&holder.load());
+    holder.with_on_store(Arc::new(retain_live))
 }
 
 pub(super) struct DispatcherParts {
