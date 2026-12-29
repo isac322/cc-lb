@@ -5,6 +5,8 @@ use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
 use cc_lb_scheduler::retry::JobOutcome;
 use http::StatusCode;
 
+use crate::refresh::test_endpoint::{closes_after_reading, refuses_connections};
+
 async fn token_server(
     status: StatusCode,
     body: &'static str,
@@ -548,9 +550,10 @@ async fn stale_terminal_provider_response_cannot_poison_reconnected_credential()
 }
 
 #[tokio::test]
-async fn network_refresh_failure_keeps_existing_retry_policy() {
+async fn refused_token_connection_releases_the_lease_and_retries_soon() {
     let mut fixture = DispatchFixture::new().await;
     fixture.dispatch.replica_id = Some(Uuid::new_v4());
+    set_token_endpoint(&mut fixture, refuses_connections().await);
     let upstream = fixture.oauth_upstream(false).await;
     assert_eq!(
         fixture
@@ -559,16 +562,78 @@ async fn network_refresh_failure_keeps_existing_retry_policy() {
             .await
             .expect("network failure is retryable"),
         JobOutcome::Retry {
-            delay: Some(std::time::Duration::from_secs(
-                crate::refresh::OAUTH_REFRESH_LEASE_TTL_SECS + 1,
-            )),
+            delay: Some(std::time::Duration::from_secs(30)),
         }
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .get_meta_value(&crate::refresh::oauth_refresh_lease_meta_key(upstream.id))
+            .await
+            .expect("read lease"),
+        Some(format!("idle:{}", upstream.oauth_token_generation)),
+        "a refused connection never sent the refresh token"
     );
     let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
         .await
         .expect("load network failure state")
         .expect("upstream exists");
     assert_eq!(stored.last_apply_error, None);
+}
+
+/// The provider may have replaced the refresh token in both cases. The second one
+/// also refuses the reconnect, which must not look like a request that never left.
+#[tokio::test]
+async fn token_connection_closed_after_the_request_keeps_the_lease() {
+    for answered in [0, 1] {
+        let mut fixture = DispatchFixture::new().await;
+        fixture.dispatch.replica_id = Some(Uuid::new_v4());
+        let (endpoint, received) = closes_after_reading(answered).await;
+        set_token_endpoint(&mut fixture, endpoint);
+        let upstream = fixture.oauth_upstream(false).await;
+        for _ in 0..answered {
+            assert_eq!(
+                fixture
+                    .dispatch
+                    .dispatch_oauth_refresh(OAuthRefreshJob::new(upstream.id))
+                    .await
+                    .expect("rejection is retryable"),
+                JobOutcome::Retry {
+                    delay: Some(std::time::Duration::from_secs(30)),
+                }
+            );
+        }
+
+        let outcome = fixture
+            .dispatch
+            .dispatch_oauth_refresh(OAuthRefreshJob::new(upstream.id))
+            .await
+            .expect("network failure is retryable");
+
+        assert_eq!(
+            outcome,
+            JobOutcome::Retry {
+                delay: Some(std::time::Duration::from_secs(
+                    crate::refresh::OAUTH_REFRESH_LEASE_TTL_SECS + 1,
+                )),
+            },
+            "answered {answered}"
+        );
+        let lease = fixture
+            .storage
+            .get_meta_value(&crate::refresh::oauth_refresh_lease_meta_key(upstream.id))
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert!(
+            lease.starts_with(&format!(
+                "held:{}:retained-",
+                upstream.oauth_token_generation
+            )),
+            "answered {answered}: {lease}"
+        );
+        assert_eq!(received.load(Ordering::SeqCst), answered + 1);
+    }
 }
 
 #[tokio::test]

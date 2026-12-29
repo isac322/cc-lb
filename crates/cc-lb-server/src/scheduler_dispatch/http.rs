@@ -114,6 +114,9 @@ struct JsonRequest<'a> {
 pub(super) enum RefreshRequestError {
     #[error("oauth token endpoint returned {status}")]
     Endpoint { status: StatusCode, body: Bytes },
+    /// No connection was made, so the refresh token was never sent.
+    #[error(transparent)]
+    Connect(SchedulerError),
     #[error(transparent)]
     Other(#[from] SchedulerError),
 }
@@ -125,7 +128,7 @@ impl std::fmt::Debug for RefreshRequestError {
                 .debug_struct("Endpoint")
                 .field("status", status)
                 .finish_non_exhaustive(),
-            Self::Other(error) => std::fmt::Debug::fmt(error, formatter),
+            Self::Connect(error) | Self::Other(error) => std::fmt::Debug::fmt(error, formatter),
         }
     }
 }
@@ -259,7 +262,16 @@ pub(super) async fn send_refresh_request(
         response = tokio::time::timeout(Duration::from_secs(30), http.request(request)) => response,
     }
     .map_err(|_| SchedulerError::Job("oauth refresh request timed out".to_owned()))?
-    .map_err(|error| SchedulerError::Job(error.to_string()))?;
+    .map_err(|error| {
+        // Set only before the client hands the request to a connection.
+        let not_sent = error.is_connect();
+        let error = SchedulerError::Job(error.to_string());
+        if not_sent {
+            RefreshRequestError::Connect(error)
+        } else {
+            RefreshRequestError::Other(error)
+        }
+    })?;
     let status = response.status();
     if !status.is_success() {
         let body = if status == StatusCode::BAD_REQUEST {

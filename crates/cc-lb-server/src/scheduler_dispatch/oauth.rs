@@ -680,6 +680,12 @@ impl SchedulerDispatch {
                     "oauth token endpoint returned {status}"
                 )));
             }
+            Err(RefreshRequestError::Connect(error)) => {
+                if let Some(flag) = definite_no_rotation {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                return Err(error);
+            }
             Err(RefreshRequestError::Other(error)) => return Err(error),
         };
         let account_id = if upstream.kind == UpstreamKind::XaiOauth {

@@ -37,6 +37,8 @@ use uuid::Uuid;
 use crate::dynamic_view_builder::Stores;
 
 mod muse;
+#[cfg(test)]
+pub(crate) mod test_endpoint;
 pub(crate) use muse::{MuseKeyRenewer, MuseRenewal};
 
 const LAZY_REFRESH_CONTENTION_WAIT_SECS: u64 = 60;
@@ -2550,6 +2552,9 @@ pub enum RefreshError {
     ExistingReconnectRequired,
     #[error("oauth token endpoint request failed: {0}")]
     Http(String),
+    /// No connection was made, so the refresh token was never sent.
+    #[error("oauth token endpoint request failed: {0}")]
+    Connect(String),
     #[error("oauth token response parse failed: {0}")]
     Parse(cc_lb_oauth_protocol::TokenEndpointParseError),
     #[error("oauth refresh cancelled")]
@@ -2884,7 +2889,14 @@ async fn request_refresh(
         response = tokio::time::timeout(http.timeout, http.client.request(request)) => {
             response
                 .map_err(|_| RefreshError::Http("request timed out".to_owned()))?
-                .map_err(|error| RefreshError::Http(error.to_string()))?
+                .map_err(|error| {
+                    // Set only before the client hands the request to a connection.
+                    if error.is_connect() {
+                        RefreshError::Connect(error.to_string())
+                    } else {
+                        RefreshError::Http(error.to_string())
+                    }
+                })?
         }
     };
     let status = response.status();
@@ -2991,7 +3003,7 @@ fn reason_for(error: &RefreshError) -> String {
         RefreshError::Status(status) => format!("status_{}", status.as_u16()),
         RefreshError::RefreshTokenExpired => "refresh_token_expired".to_owned(),
         RefreshError::ExistingReconnectRequired => "reauthorization_required".to_owned(),
-        RefreshError::Http(_) => "network".to_owned(),
+        RefreshError::Http(_) | RefreshError::Connect(_) => "network".to_owned(),
         RefreshError::Parse(_) => "parse".to_owned(),
         RefreshError::Cancelled => "cancelled".to_owned(),
         RefreshError::LeaseLost => "lease_lost".to_owned(),
@@ -8342,6 +8354,87 @@ mod tests {
         assert!(direct_claim.is_none());
 
         fixture.release_refresh_response();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lazy_refresher_releases_the_lease_only_when_no_connection_was_made()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::test_endpoint::{closes_after_reading, refuses_connections};
+
+        // Requests the endpoint answers before it closes the connection it reuses.
+        // `None` refuses the connection.
+        for answered in [None, Some(0), Some(1)] {
+            let (fixture, upstream_id, generation) = setup_killed_oauth_job_fixture().await?;
+            let (endpoint, received) = match answered {
+                None => (refuses_connections().await, Arc::new(AtomicUsize::new(0))),
+                Some(answered) => closes_after_reading(answered).await,
+            };
+            let mut oauth_cfg = (*fixture.oauth_cfg).clone();
+            oauth_cfg.token_url = endpoint;
+            let refresher = LazyRefresher::new_with_claim_guard_for_tests(
+                LazyRefresherDeps {
+                    google_config: Default::default(),
+                    stores: fixture.stores.clone(),
+                    aead: fixture.aead.clone(),
+                    oauth_cfg: Arc::new(oauth_cfg),
+                    clock: fixture.clock.clone(),
+                },
+                Uuid::new_v4(),
+                None,
+                CancellationToken::new(),
+                Arc::new(super::ApalisLazyRefreshClaimGuard::new(
+                    fixture.scheduler_backend.clone(),
+                    fixture.storage.clone(),
+                )),
+                LazyRefreshContentionConfig::for_tests(
+                    Duration::from_secs(60),
+                    Duration::from_millis(5),
+                ),
+                fixture.scheduler_backend.clone(),
+            );
+            let lease = || async {
+                super::read_oauth_refresh_lease_state(
+                    fixture.storage.as_ref(),
+                    upstream_id,
+                    cc_lb_clock::unix_secs(fixture.clock.now()),
+                )
+                .await
+            };
+
+            for _ in 0..answered.unwrap_or(0) {
+                refresher
+                    .refresh_one(upstream_id)
+                    .await
+                    .expect_err("the endpoint rejects the request");
+                assert_eq!(lease().await?, super::OAuthRefreshLeaseState::Free);
+            }
+            refresher
+                .refresh_one(upstream_id)
+                .await
+                .expect_err("the connection fails");
+
+            let expected = match answered {
+                None => super::OAuthRefreshLeaseState::Free,
+                Some(_) => super::OAuthRefreshLeaseState::Retained,
+            };
+            assert_eq!(lease().await?, expected, "{answered:?}");
+            let sent = answered.map_or(0, |answered| answered + 1);
+            assert_eq!(received.load(Ordering::SeqCst), sent, "{answered:?}");
+            // The next caller sends the token again only if it never left.
+            refresher
+                .refresh_one(upstream_id)
+                .await
+                .expect_err("no refresh is possible");
+            assert_eq!(received.load(Ordering::SeqCst), sent, "{answered:?}");
+            assert_eq!(
+                fixture
+                    .storage
+                    .read_oauth_token_generation(upstream_id)
+                    .await?,
+                Some(generation)
+            );
+        }
         Ok(())
     }
 
