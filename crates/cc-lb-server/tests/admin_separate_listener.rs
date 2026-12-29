@@ -548,6 +548,7 @@ async fn admin_credential_cli_never_prints_a_misplaced_secret() {
     let mut ids = Vec::new();
     for (name, body) in [
         ("cli-key", json!({ "kind": "openai_api_key" })),
+        ("cli-anthropic", json!({ "kind": "anthropic_api_key" })),
         ("cli-oauth", json!({ "kind": "openai_oauth" })),
         (
             "cli-google",
@@ -572,8 +573,8 @@ async fn admin_credential_cli_never_prints_a_misplaced_secret() {
             created["spec_revision"].as_u64().unwrap(),
         ));
     }
-    let [key, oauth, vertex] = &ids[..] else {
-        unreachable!("three upstreams")
+    let [key, anthropic, oauth, vertex] = &ids[..] else {
+        unreachable!("four upstreams")
     };
     for (route, existing, body, words) in [
         (
@@ -608,6 +609,12 @@ async fn admin_credential_cli_never_prints_a_misplaced_secret() {
             Some(key),
             json!({ "api_key_value": SECRET, "skip_preflight": SECRET }),
             "HTTP status 422 Unprocessable Entity: validation_failed",
+        ),
+        (
+            "api-key of the wrong type",
+            Some(anthropic),
+            json!({ "api_key_value": format!("sk-ant-admin01-{SECRET}") }),
+            "HTTP status 400 Bad Request: key_admin",
         ),
         (
             "wif-credential",

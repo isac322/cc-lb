@@ -149,7 +149,8 @@ async fn check_admin_status(
     // request, and that may be a secret in the wrong field.
     let body = response.json::<Value>().await.unwrap_or_default();
     let mut detail = String::new();
-    if let Some(error) = body["error"].as_str() {
+    let error = &body["error"];
+    if let Some(error) = error.as_str().or_else(|| error["code"].as_str()) {
         detail = format!(": {error}");
         if let Some(field) = body["field"].as_str() {
             detail.push_str(&format!(" (field: {field})"));
