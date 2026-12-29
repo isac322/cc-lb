@@ -13,4 +13,5 @@ tests:
     asserts:
       - matchRegex:
           path: data["cc-lb.toml"]
-          pattern: 'metrics_addr = "0\.0\.0\.0:9091"\npublic_proxy_url = "https://llm\.example\.com"\n\n\[storage\]'
+          # No other section header between [listener] and the value.
+          pattern: '(?m)^\[listener\]\n([^\[\n].*\n|\n)*public_proxy_url = "https://llm\.example\.com"$'
