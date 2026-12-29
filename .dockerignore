@@ -56,7 +56,9 @@ web/.vite/**
 **/.env
 **/.env.*
 **/*.key
+**/*.pem
 **/*.db
+**/*.db-*
 **/*.sqlite
 **/*.sqlite-*
 
