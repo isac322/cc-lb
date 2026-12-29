@@ -33,6 +33,8 @@ use cc_lb_plugin_wire::schema::{HookKind, ProviderFamily, WireSchema, WireVersio
 use wasmtime::wasmparser::{ExternalKind, Parser, Payload};
 
 const PLUGIN_META_SECTION: &str = "cc_lb.plugin.v2";
+const REBUILD_HINT: &str =
+    "rebuild the plugin with the cc-lb plugin crates that match this server, then upload it again";
 const REQUIRED_MEMORY_EXPORT: &str = "memory";
 const ALWAYS_REQUIRED_FUNC_EXPORTS: &[&str] = &["cc_lb_alloc", "cc_lb_free"];
 const SHAPE_OWNED_HOOKS: [HookKind; 5] = [
@@ -175,7 +177,9 @@ fn inspect_wasm_with_scope(
         plugin_metadata
             .as_deref()
             .ok_or_else(|| WasmtimeRuntimeError::ModuleRejected {
-                reason: format!("missing required `{PLUGIN_META_SECTION}` custom section"),
+                reason: format!(
+                    "missing required `{PLUGIN_META_SECTION}` custom section; {REBUILD_HINT}"
+                ),
             })?;
     let metadata = PluginMetadata::parse(metadata_bytes).map_err(|error| {
         WasmtimeRuntimeError::ModuleRejected {
@@ -217,7 +221,7 @@ fn inspect_wasm_with_scope(
         let wire_version = WireVersion::from_u8(hook_metadata.wire_version).ok_or_else(|| {
             WasmtimeRuntimeError::ModuleRejected {
                 reason: format!(
-                    "hook `{}` declares unsupported wire version {}",
+                    "hook `{}` declares unsupported wire version {}; {REBUILD_HINT}",
                     hook.as_str(),
                     hook_metadata.wire_version
                 ),
@@ -226,7 +230,7 @@ fn inspect_wasm_with_scope(
         if !host_supports(hook, wire_version) {
             return Err(WasmtimeRuntimeError::ModuleRejected {
                 reason: format!(
-                    "host does not support hook `{hook_name}` wire version {}",
+                    "host does not support hook `{hook_name}` wire version {}; {REBUILD_HINT}",
                     wire_version.as_u8()
                 ),
             });
@@ -263,7 +267,7 @@ fn inspect_wasm_with_scope(
         if observed != expected {
             return Err(WasmtimeRuntimeError::ModuleRejected {
                 reason: format!(
-                    "`{section_name}` hash mismatch (host expects {} but plugin shipped {})",
+                    "`{section_name}` hash mismatch (host expects {} but plugin shipped {}); {REBUILD_HINT}",
                     hex32(&expected),
                     hex32(&observed),
                 ),
@@ -625,6 +629,10 @@ mod tests {
         );
         let err = inspect_wasm(HookKind::Filter, &bytes).expect_err("v1 metadata must reject");
         assert!(format!("{err}").contains("cc_lb.plugin.v2"), "got: {err}");
+        assert!(
+            format!("{err}").contains("rebuild the plugin"),
+            "got: {err}"
+        );
     }
 
     #[test]
