@@ -422,7 +422,12 @@ impl LazyRefreshHandle for SplitSchedulerLazyRefresher {
                         return Err(LazyRefreshError::Failed { reason });
                     }
                 };
-                if !statuses.is_empty() && statuses.iter().all(task_status_is_terminal) {
+                // A scheduled retry is not running, so waiting for it cannot help this call.
+                if !statuses.is_empty()
+                    && statuses
+                        .iter()
+                        .all(|row| row.retry_scheduled || task_status_is_terminal(row))
+                {
                     return match SplitSchedulerBridge::await_bounded(
                         deadline,
                         None,

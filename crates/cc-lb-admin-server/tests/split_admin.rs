@@ -1316,8 +1316,21 @@ mod sqlite_tests {
         );
     }
 
-    #[tokio::test]
-    async fn split_lazy_refresher_joins_active_generation_and_watchdog_jobs() {
+    /// An OAuth upstream whose token expires soon, the scheduler of a separate
+    /// worker, and the refresh job of the stored token.
+    struct SplitRefresh {
+        _dir: tempfile::TempDir,
+        storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
+        aead: Arc<AeadService>,
+        backend: cc_lb_scheduler::worker::SchedulerBackend,
+        refresher: cc_lb_admin_server::split_ports::SplitSchedulerLazyRefresher,
+        upstream_id: Uuid,
+        bundle: cc_lb_aead::OAuthTokenBundle,
+        generation: u64,
+        job_key: String,
+    }
+
+    async fn split_refresh() -> SplitRefresh {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let sqlite_path = dir.path().join("storage.sqlite");
         let aead = Arc::new(AeadService::from_master_key([0u8; 32]));
@@ -1386,7 +1399,6 @@ mod sqlite_tests {
         .expect("open worker scheduler");
         let backend = worker_scheduler.lazy_handle();
 
-        // 1. Pre-seed exact generation-keyed job: SplitSchedulerLazyRefresher joins/expedites without conflict.
         let initial = UpstreamStore::get_by_id(storage_arc.as_ref(), upstream_id)
             .await
             .expect("get")
@@ -1415,6 +1427,78 @@ mod sqlite_tests {
             Some(aead.clone()),
         );
 
+        SplitRefresh {
+            _dir: dir,
+            storage: storage_arc,
+            aead,
+            backend,
+            refresher,
+            upstream_id,
+            bundle,
+            generation: gen0,
+            job_key: gen0_key,
+        }
+    }
+
+    #[tokio::test]
+    async fn split_lazy_refresher_does_not_wait_for_a_scheduled_retry() {
+        let SplitRefresh {
+            _dir,
+            backend,
+            refresher,
+            upstream_id,
+            job_key,
+            ..
+        } = split_refresh().await;
+        #[allow(clippy::infallible_destructuring_match)]
+        let pool = match &backend {
+            cc_lb_scheduler::worker::SchedulerBackend::Sqlite(sqlite) => sqlite.pool().clone(),
+            #[allow(unreachable_patterns)]
+            _ => panic!("expected SQLite scheduler"),
+        };
+        sqlx::query(
+            "UPDATE Jobs SET attempts = 1, run_at = unixepoch() + 600 WHERE idempotency_key = ?1",
+        )
+        .bind(&job_key)
+        .execute(&pool)
+        .await
+        .expect("schedule a retry");
+        let retry_due = || async {
+            sqlx::query_scalar::<_, i64>("SELECT run_at FROM Jobs WHERE idempotency_key = ?1")
+                .bind(&job_key)
+                .fetch_one(&pool)
+                .await
+                .expect("read retry")
+        };
+        let due_before = retry_due().await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cc_lb_signer_anthropic_oauth::LazyRefreshHandle::refresh_one(&refresher, upstream_id),
+        )
+        .await
+        .expect("the bridge does not wait for the retry")
+        .expect_err("no refresh is running or due");
+
+        assert_eq!(retry_due().await, due_before);
+    }
+
+    #[tokio::test]
+    async fn split_lazy_refresher_joins_active_generation_and_watchdog_jobs() {
+        let SplitRefresh {
+            _dir,
+            storage: storage_arc,
+            aead,
+            backend,
+            refresher,
+            upstream_id,
+            bundle,
+            generation: gen0,
+            job_key: gen0_key,
+        } = split_refresh().await;
+        let expires_at = bundle.expires_at_unix_secs;
+
+        // 1. The exact generation-keyed job exists: SplitSchedulerLazyRefresher joins/expedites without conflict.
         let b1 = backend.clone();
         let s1 = storage_arc.clone();
         let a1 = aead.clone();
