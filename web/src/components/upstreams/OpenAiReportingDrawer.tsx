@@ -45,7 +45,11 @@ export function OpenAiReportingDrawer({
   const [orgInput, setOrgInput] = useState(initialOrgId ?? '');
   const [projectInput, setProjectInput] = useState(initialProjectId ?? '');
   const [orgKeyInput, setOrgKeyInput] = useState('');
-  const [errors, setErrors] = useState<{ org?: string; key?: string }>({});
+  const [errors, setErrors] = useState<{
+    org?: string;
+    project?: string;
+    key?: string;
+  }>({});
   const [failure, setFailure] = useState<string | null>(null);
   const formId = useId();
   const guard = useDirtyGuard({
@@ -66,12 +70,18 @@ export function OpenAiReportingDrawer({
     const trimmedOrg = orgInput.trim();
     const trimmedProject = projectInput.trim();
     const trimmedKey = orgKeyInput.trim();
+    const projectChanged = trimmedProject !== (initialProjectId ?? '');
     const scopeChanged =
-      canBindScope &&
-      (trimmedOrg !== (initialOrgId ?? '') ||
-        trimmedProject !== (initialProjectId ?? ''));
+      canBindScope && (trimmedOrg !== (initialOrgId ?? '') || projectChanged);
     const next = {
       ...(trimmedOrg ? {} : { org: 'Enter the organization ID (org-...).' }),
+      // The server clears the project of a workload identity only.
+      ...(!isWif && canBindScope && projectChanged && !trimmedProject
+        ? {
+            project:
+              'The project of an API key cannot be removed. Enter a project ID.',
+          }
+        : {}),
       ...(trimmedKey || scopeChanged
         ? {}
         : { key: 'Enter an organization admin key (sk-admin-...).' }),
@@ -98,7 +108,11 @@ export function OpenAiReportingDrawer({
             spec_revision: upstreamSpecRevision,
             body: {
               openai_org_id: trimmedOrg,
-              project_id: trimmedProject || null,
+              ...(projectChanged
+                ? trimmedProject
+                  ? { project_id: trimmedProject }
+                  : { clear_project_id: true }
+                : {}),
             },
           });
           toast.success(
@@ -182,6 +196,7 @@ export function OpenAiReportingDrawer({
         </Field>
         <Field
           label="Project ID (optional)"
+          error={errors.project}
           hint={
             !canBindScope
               ? 'Your role cannot change which organization this upstream reports on.'
@@ -189,6 +204,7 @@ export function OpenAiReportingDrawer({
           }
         >
           <Input
+            id={`${formId}-project`}
             aria-label="OpenAI project ID"
             className={`${INPUT_SM_CLASS} font-mono`}
             placeholder="proj_..."
