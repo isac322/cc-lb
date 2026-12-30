@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-admin"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "apalis-sqlite",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-admin-server"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-aead"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.23.1",
  "cc-lb-oauth-protocol",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-auth-cli"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "base64 0.23.1",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-config"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-domain",
  "cc-lb-oauth-protocol",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-control"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-credential-runtime"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "cc-lb-clock",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-domain"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-workspace-hack",
  "hex",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-engine"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-event-pipeline"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-lifecycle"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-loadgen"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-oauth-protocol"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.23.1",
  "cc-lb-workspace-hack",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-observability"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-oidc"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-pricing"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-property-tests"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-clock",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-provider-anthropic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-provider-gemini"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-provider-muse"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-provider-openai"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-provider-spi"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-provider-vertex"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-provider-xai"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-providers"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-proxy"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "cc-lb-aead",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-proxy-telemetry"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "arc-swap",
  "cc-lb-observability",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-quota"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-domain",
  "cc-lb-storage-api",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-request-log"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-domain",
  "cc-lb-routing-trace",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-routing"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-routing-eval"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-routing-trace"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-domain",
  "cc-lb-workspace-hack",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-runtime-sync"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "backon",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-scheduler"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "apalis",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-server"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "apalis-postgres",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-signer-anthropic-oauth"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-signers"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-storage-api"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-storage-conformance"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-storage-postgres"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-storage-sqlite"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "cc-lb-aead",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-stress-suite"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-tls-tests"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "cc-lb-clock",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-upstream"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-vertex-auth"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-vertex-rewrite"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytes",
  "cc-lb-domain",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-wif"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1907,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-wif-runtime"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-workspace-hack"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "fake-anthropic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "mock-anthropic-oauth-server"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5712,7 +5712,7 @@ dependencies = [
 
 [[package]]
 name = "tests-integration"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-aead",
  "cc-lb-clock",
@@ -5737,7 +5737,7 @@ dependencies = [
 
 [[package]]
 name = "tests-loom"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-workspace-hack",
  "loom",
@@ -5745,7 +5745,7 @@ dependencies = [
 
 [[package]]
 name = "tests-multi-replica"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "cc-lb-workspace-hack",
 ]
