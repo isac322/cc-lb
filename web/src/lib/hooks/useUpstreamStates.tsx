@@ -18,7 +18,6 @@ import { isAwaited } from '../isAwaited';
 import type { LimitReadingHistory } from '../limitVerdict';
 import { useNumbers } from '../numbers';
 import { useOAuthReconnectNudges } from '../oauthReconnect';
-import { useEffectiveProviders } from '../previewControls';
 import { isOAuthUpstreamKind, providerOf } from '../providers';
 import {
   qk,
@@ -207,7 +206,6 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
   const canReconnect = can('upstream_credentials:update');
   const canCheck = can('upstreams:probe_stored');
   const { momentLabel } = useNumbers();
-  const scope = useEffectiveProviders();
   const inventory = useUpstreams();
   const upstreams = inventory.data?.upstreams;
   const hasSubscription = (upstreams ?? []).some((upstream) =>
@@ -284,7 +282,6 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     const byId = new Map<string, UpstreamState>();
     for (const upstream of upstreams ?? []) {
       const provider = providerOf(upstream.kind);
-      if (scope && !scope.includes(provider)) continue;
       const reading = latestById.get(upstream.id);
       byId.set(
         upstream.id,
@@ -332,7 +329,6 @@ export function UpstreamStatesProvider({ children }: { children: ReactNode }) {
     };
   }, [
     upstreams,
-    scope,
     latest.data,
     latest.dataUpdatedAt,
     latest.error,

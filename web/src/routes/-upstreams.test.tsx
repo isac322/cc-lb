@@ -33,6 +33,7 @@ const padding = () =>
 const matchMedia = window.matchMedia;
 beforeEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
   window.scrollTo = vi.fn();
   Element.prototype.scrollIntoView = vi.fn();
   window.matchMedia = vi.fn((query: string) => ({

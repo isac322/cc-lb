@@ -31,20 +31,35 @@ export const TIME_PRESET_OPTIONS_WITH_ALL: readonly {
 // URL (embedded charts, dialogs). URL-driven pages keep their own search
 // param — Logs in particular keeps its own default and never uses this.
 const SHARED_TIME_RANGE_KEY = 'cclb.timeRange';
+// A range that came with a link. It holds for this tab only, so following a
+// link never replaces the reader's own choice.
+const LINKED_TIME_RANGE_KEY = 'cclb.linkedTimeRange';
 const DEFAULT_SHARED_TIME_RANGE: TimePreset = '7d';
 
 function isTimePreset(value: string | null): value is TimePreset {
   return value !== null && (TIME_PRESETS as readonly string[]).includes(value);
 }
 
-function readStoredTimeRange(): TimePreset {
-  if (typeof window === 'undefined') return DEFAULT_SHARED_TIME_RANGE;
+/** Null when nothing valid is stored or the browser denies storage. */
+function readRange(
+  storage: 'sessionStorage' | 'localStorage',
+  key: string,
+): TimePreset | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const stored = window.localStorage.getItem(SHARED_TIME_RANGE_KEY);
-    return isTimePreset(stored) ? stored : DEFAULT_SHARED_TIME_RANGE;
+    const stored = window[storage].getItem(key);
+    return isTimePreset(stored) ? stored : null;
   } catch {
-    return DEFAULT_SHARED_TIME_RANGE;
+    return null;
   }
+}
+
+function readStoredTimeRange(): TimePreset {
+  return (
+    readRange('sessionStorage', LINKED_TIME_RANGE_KEY) ??
+    readRange('localStorage', SHARED_TIME_RANGE_KEY) ??
+    DEFAULT_SHARED_TIME_RANGE
+  );
 }
 
 let rangeSnapshot: TimePreset | undefined;
@@ -66,10 +81,25 @@ function onRangeStorage(event: StorageEvent) {
 
 function persistTimeRange(next: TimePreset) {
   try {
+    window.sessionStorage.removeItem(LINKED_TIME_RANGE_KEY);
+  } catch {
+    // Then no linked range was stored either.
+  }
+  try {
     window.localStorage.setItem(SHARED_TIME_RANGE_KEY, next);
   } catch {
     // Storage may be unavailable (private mode, quota); keep the in-memory
     // selection so the control still responds for this session.
+  }
+  publishTimeRange(next);
+}
+
+/** Shows the range of a link on every page of this tab until one is chosen. */
+export function followLinkedTimeRange(next: TimePreset) {
+  try {
+    window.sessionStorage.setItem(LINKED_TIME_RANGE_KEY, next);
+  } catch {
+    // As above: the range still holds while a page that shows it is open.
   }
   publishTimeRange(next);
 }

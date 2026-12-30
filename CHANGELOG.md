@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Admin web: the provider and time range chosen in Logs no longer follow you to other pages. After **Open in Logs** on a provider's page, Overview and the pages of other providers used to stay empty. Logs links still open with their filters. Any other admin page ignores `provider` in its address, so remove it from bookmarks.
+- Admin web: with upstreams from one provider only, Logs now also lists refused requests to other providers. ([#1665](https://github.com/isac322/cc-lb/issues/1665))
+
 ## [3.1.0] - 2026-12-30
 
 ### Upgrade notes

@@ -688,7 +688,7 @@ function PaletteBody({
 
   const pagesOf = (id: NavGroup['id']): PaletteItem[] =>
     (groups.find((entry) => entry.id === id)?.items ?? []).map((page) => {
-      const { path, label, Icon, keywords, search } = page;
+      const { path, label, Icon, keywords } = page;
       const access = accessOf(page);
       return {
         value: `page:${path}`,
@@ -701,7 +701,7 @@ function PaletteBody({
               : 'This role cannot open it',
         synonyms: ['go to open', ...keywords],
         icon: glyph(access === 'locked' ? Lock : Icon),
-        target: { to: path, search },
+        target: { to: path },
       };
     });
 

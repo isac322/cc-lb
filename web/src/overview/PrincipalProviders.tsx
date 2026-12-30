@@ -16,7 +16,7 @@ import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import type { TimePreset } from '../lib/timePresets';
 import { sortOf, sortParam, useOverviewParam } from './overviewSearch';
 import { PrincipalProviderTable } from './PrincipalProviderTable';
-import { RANGE_WORDS } from './useOverviewRange';
+import { RANGE_WORDS } from './rangeWords';
 import { usePrincipalRows } from './usePrincipalRows';
 
 const FILTER_WIDTH = 'w-36 sm:w-56';

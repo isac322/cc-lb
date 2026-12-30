@@ -84,6 +84,7 @@ import { LOGS_PAGE_SIZE } from '../lib/logsPagination';
 import { useNumbers } from '../lib/numbers';
 import {
   inferProviderFromModel,
+  PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
@@ -104,6 +105,7 @@ import {
 import {
   TIME_PRESET_OPTIONS_WITH_ALL,
   TIME_PRESET_SECONDS,
+  TIME_PRESETS,
   type TimePreset,
 } from '../lib/timePresets';
 import { MAX_FORMATTABLE_UNIX_SECONDS } from '../lib/timezone';
@@ -177,6 +179,7 @@ export const logsSearchSchema = z
     harness_session_id: z.undefined().catch(undefined).optional(),
     request_kind: z.undefined().catch(undefined).optional(),
     missing_identity: z.undefined().catch(undefined).optional(),
+    provider: z.enum(PROVIDER_FAMILIES).optional().catch(undefined),
     model: textSearchParam,
     status: z.enum(LOG_STATUS_FILTER_VALUES).optional().catch(undefined),
     // Absent/invalid kind means all generation endpoints, across providers.
@@ -190,8 +193,9 @@ export const logsSearchSchema = z
       ])
       .optional()
       .catch(undefined),
-    // Explicit bounds win over the shared `range`; a start of 0 is all time.
-    // Neither means the default range.
+    range: z.enum(TIME_PRESETS).optional().catch(undefined),
+    // Explicit bounds win over `range`; a start of 0 is all time. Neither
+    // means the default range.
     since_unix_secs: unixSecondsSearchParam,
     until_unix_secs: unixSecondsSearchParam,
     /** The open request, by event or request ID, whatever the filters show. */
@@ -518,6 +522,7 @@ function LogsPage() {
   >(null);
   const feed = useRequestEventsFeed({
     filters: feedFilters,
+    providers: filters.provider && [filters.provider],
     firstPageEnd: order === 'newest' ? heldRows?.at(-1) : undefined,
     live: wantsTail,
     initialHistoryLimit: LOGS_PAGE_SIZE,
@@ -546,7 +551,6 @@ function LogsPage() {
     }
     if (
       filters.provider &&
-      filters.provider !== 'all' &&
       providerForEvent(event, providerByUpstream) !== filters.provider
     ) {
       freed.provider = undefined;
@@ -916,7 +920,6 @@ function LogsPage() {
     upstreams.data,
   ]);
 
-  const scope = filters.provider === 'all' ? undefined : filters.provider;
   const brief = (field: string, value: string) => {
     if (field === 'model') return shortModel(value);
     // The Errors button beside it says it.
@@ -930,7 +933,11 @@ function LogsPage() {
         (id) => principalNameMap.get(id) ?? id,
       ],
       ['upstream_id', filters.upstream_id, upstreamName],
-      ['provider', scope, (id) => PROVIDER_LABELS[id as ProviderFamily]],
+      [
+        'provider',
+        filters.provider,
+        (id) => PROVIDER_LABELS[id as ProviderFamily],
+      ],
       ['model', filters.model, (model) => model],
       ['harness', filters.harness, harnessLabel],
       ['session_id', filters.session_id, shortId],

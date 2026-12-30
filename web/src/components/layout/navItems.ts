@@ -103,9 +103,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: 'Logs',
         Icon: ScrollText,
         keywords: ['requests', 'events', 'errors', 'traffic', 'live tail'],
-        // Contextual links to Logs and Audit keep the shared range; these open
-        // the page at its own default.
-        search: { range: undefined },
       },
     ],
   },
@@ -126,7 +123,6 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         label: 'Audit',
         Icon: FileClock,
         keywords: ['history', 'changes', 'activity'],
-        search: { range: undefined },
       },
       {
         path: '/access',

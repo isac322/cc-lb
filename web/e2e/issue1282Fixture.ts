@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { quietUpstreamState } from './fixtures/upstreamState';
 
 export const PRINCIPAL_ID = 'openai-principal';
 export const principal = {
@@ -219,6 +220,6 @@ export async function installFixtures(
         overrides: [],
       });
     }
-    return json({});
+    return json(quietUpstreamState(pathname) ?? {});
   });
 }

@@ -91,7 +91,7 @@ export function PageError({ error, reset }: ErrorComponentProps) {
       onClick={() =>
         void router.navigate({
           to: pathname,
-          search: { range: undefined, provider: undefined },
+          search: {},
         })
       }
     >

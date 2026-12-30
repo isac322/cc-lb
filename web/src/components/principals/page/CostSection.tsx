@@ -4,10 +4,10 @@ import {
   type DashboardUsageResponse,
   isPermissionDenied,
 } from '../../../lib/api';
+import { usePageRange } from '../../../lib/hooks/usePageRange';
 import { isAwaited } from '../../../lib/isAwaited';
 import { logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
-import { useProviderScope } from '../../../lib/previewControls';
 import {
   isIndeterminatePricing,
   pricingQualifier,
@@ -27,7 +27,6 @@ import { CapUse } from './CapUse';
 import { type CostRow, CostTable } from './CostTable';
 import { plural, RANGE_LABEL, rangeStep } from './model';
 import { UsageRangeControl } from './UsageRangeControl';
-import { useUsageRange } from './useUsageRange';
 
 function Figure({
   label,
@@ -90,13 +89,9 @@ export function CostSection({
   onEditCaps?: (() => void) | undefined;
 }) {
   const numbers = useNumbers();
-  const { scope } = useProviderScope();
-  const { range } = useUsageRange();
+  const { range } = usePageRange();
   const step = rangeStep(range);
-  const options = {
-    providers: scope === 'all' ? undefined : [scope],
-    principalId: principal.id,
-  };
+  const options = { principalId: principal.id };
   const everything = useUsage(
     range,
     step,

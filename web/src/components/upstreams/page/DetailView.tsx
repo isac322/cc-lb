@@ -10,6 +10,7 @@ import {
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { failureText, reportFailure } from '../../../lib/errors';
 import type { FaultNote } from '../../../lib/faultNote';
+import { usePageRange } from '../../../lib/hooks/usePageRange';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useOAuthReconnectNudges } from '../../../lib/oauthReconnect';
@@ -75,7 +76,7 @@ import { ConnectionDetails } from './ConnectionDetails';
 import { OAuthConnection } from './OAuthConnection';
 import { RequestsTab } from './RequestsTab';
 import { SubscriptionUsage } from './SubscriptionUsage';
-import { upstreamsRoute, useUpstreamsRange } from './search';
+import { upstreamsRoute } from './search';
 import {
   type RiskyAction,
   UpstreamImpactDialog,
@@ -241,7 +242,7 @@ export function DetailView({
   const canUpdateReporting = can('openai_org_credential:update');
   const search = upstreamsRoute.useSearch();
   const navigate = upstreamsRoute.useNavigate();
-  const { range, setRange } = useUpstreamsRange();
+  const { range, setRange } = usePageRange();
 
   const provider = providerOf(upstream.kind);
   const capabilities = capabilitiesOf(upstream.kind);

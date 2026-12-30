@@ -109,7 +109,7 @@ function useOpenPageOfPreviewedRole(session: AdminSession | null) {
       NAV_ITEMS.find(
         (item) => item.path !== '/connect' && accessOf(item) === 'open',
       ) ?? navItemFor('/connect');
-    if (page) void navigate({ to: page.path, search: page.search });
+    if (page) void navigate({ to: page.path });
   }, [role, accessOf, navigate]);
 }
 

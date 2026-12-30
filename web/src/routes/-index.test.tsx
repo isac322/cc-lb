@@ -81,6 +81,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+  window.sessionStorage.clear();
   retention.max = Number.POSITIVE_INFINITY;
 });
 

@@ -60,7 +60,7 @@ import { useCreditHistory, useUsage } from '../lib/queries';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../lib/timePresets';
 import { compareNames, type UpstreamState } from '../lib/upstreamState';
 import { LogsLink } from './LogsLink';
-import { RANGE_WORDS, stepFor } from './useOverviewRange';
+import { RANGE_WORDS, stepFor } from './rangeWords';
 
 const RESETS_HELP = 'Each clears a used-up limit once, before its own reset.';
 

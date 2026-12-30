@@ -73,13 +73,12 @@ export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
     <>
       <nav ref={navRef} aria-label="Main" className="shell-tabs bg-ground">
         {tabs.map((item) => {
-          const { path, label, Icon, search } = item;
+          const { path, label, Icon } = item;
           const isCurrent = item === current;
           return (
             <Link
               key={path}
               to={path}
-              search={search}
               aria-current={isCurrent ? (provider ? true : 'page') : undefined}
               className={cx(TAB, isCurrent ? 'text-text' : 'text-text-muted')}
             >
@@ -156,7 +155,6 @@ export function PhoneBar({ ref }: { ref: RefObject<HTMLElement | null> }) {
                       >
                         <Link
                           to={item.path}
-                          search={item.search}
                           aria-current={
                             item === current && !provider ? 'page' : undefined
                           }

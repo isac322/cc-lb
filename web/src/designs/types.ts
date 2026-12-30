@@ -25,8 +25,6 @@ export interface NavItem {
   partlyOpen?: boolean;
   /** Has its own place in the phone bar; every page is in its More sheet. */
   phoneTab?: boolean;
-  /** `range: undefined` drops the retained time range on this link. */
-  search?: { range: undefined };
 }
 
 export interface NavGroup {

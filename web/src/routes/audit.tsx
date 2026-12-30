@@ -668,11 +668,10 @@ function AuditPage() {
     : `Searched all ${exact(loaded.length)} ${noun(loaded.length)}${range === 'all' ? '' : ' in this range'}.`;
 
   const clearAll = () => {
-    // The root keeps `range` across pages unless it is named here.
     void navigate({
       replace: true,
       resetScroll: false,
-      search: { range: undefined },
+      search: {},
     });
     // The pressed button goes away with the filters, as do the chips.
     const toolbar = toolbarRef.current;

@@ -8,6 +8,7 @@ import { useMediaQuery } from '../components/layout/useMediaQuery';
 import { FirstRunChecklist } from '../components/onboarding/FirstRunChecklist';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
+import { usePageRange } from '../lib/hooks/usePageRange';
 import { useUpstreamStates } from '../lib/hooks/useUpstreamStates';
 import { isAwaited } from '../lib/isAwaited';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
@@ -20,7 +21,6 @@ import { poolRowCount, poolRows } from './poolRows';
 import { TopPrincipals } from './TopPrincipals';
 import { TrafficSection } from './TrafficSection';
 import { UpstreamLimits } from './UpstreamLimits';
-import { useOverviewRange } from './useOverviewRange';
 import { usePoolPage } from './usePoolPage';
 
 /** One provider: its pool first, then who and what used it. */
@@ -33,7 +33,7 @@ export function ProviderPage({
   title: string;
 }) {
   const { byId, needsAction, billing, settling } = useUpstreamStates();
-  const { range, setRange } = useOverviewRange();
+  const { range, setRange } = usePageRange();
   const phone = useMediaQuery(PHONE_QUERY);
   const scope = useMemo(() => [provider], [provider]);
   const states = useMemo(

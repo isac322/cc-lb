@@ -7,6 +7,7 @@ import { LoadFailure } from '../../components/ui/LoadFailure';
 import { DocumentFrame } from '../../components/ui/PageFrame';
 import { PermissionState } from '../../components/ui/PermissionState';
 import { Skeleton } from '../../components/ui/primitives';
+import { usePageRange } from '../../lib/hooks/usePageRange';
 import { useUpstreamStates } from '../../lib/hooks/useUpstreamStates';
 import { isAwaited } from '../../lib/isAwaited';
 import { usePreviewInstallation } from '../../lib/previewControls';
@@ -18,7 +19,6 @@ import { PoolCards } from '../../overview/PoolCards';
 import { PrincipalProviders } from '../../overview/PrincipalProviders';
 import { ProblemLine, useProblemsSettled } from '../../overview/ProblemLine';
 import { ProviderPage } from '../../overview/ProviderPage';
-import { useOverviewRange } from '../../overview/useOverviewRange';
 import { usePoolPage } from '../../overview/usePoolPage';
 
 /**
@@ -45,7 +45,7 @@ export default function OverviewPage() {
 function Pools() {
   const installation = usePreviewInstallation();
   const { byId, needsAction, billing, settling } = useUpstreamStates();
-  const { range, setRange } = useOverviewRange();
+  const { range, setRange } = usePageRange();
   const known = installation.providers.length > 0;
   const providers = known ? installation.providers : PROVIDER_FAMILIES;
   const states = useMemo(() => [...byId.values()], [byId]);
