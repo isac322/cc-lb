@@ -20,6 +20,8 @@ pub(crate) struct GeminiModelRates {
     pub(crate) regional_endpoint_uplift_ppm: Option<u64>,
     pub(crate) search_micros: Option<u64>,
     pub(crate) search_per_query: bool,
+    /// Flat fee of a request that returns audio, on models without token rates.
+    pub(crate) generation_micros: Option<u64>,
     pub(crate) modalities: ModalityRates,
 }
 
@@ -315,9 +317,33 @@ impl GeminiModelRates {
             regional_endpoint_uplift_ppm,
             search_micros,
             search_per_query,
+            generation_micros: generation_fee(row),
             modalities: ModalityRates::parse(model, row),
         }
     }
+}
+
+/// The catalog has no per-request field. It states the fee of audio models
+/// that charge nothing per token in `output_cost_per_image`; on any other row
+/// that field restates a token price.
+fn generation_fee(row: &Map<String, Value>) -> Option<u64> {
+    let free = |field: &str| row.get(field).and_then(Value::as_f64) == Some(0.0);
+    let outputs = row.get("supported_output_modalities")?.as_array()?;
+    let returns = |modality: &str| outputs.iter().any(|output| output == modality);
+    let per_request = free("input_cost_per_token")
+        && free("output_cost_per_token")
+        // Service tiers and context bands add a suffix to these fields.
+        && row
+            .keys()
+            .filter(|field| RATE_FIELDS.iter().any(|rate| field.starts_with(rate)))
+            .all(|field| free(field))
+        && returns("audio")
+        && !returns("image");
+    per_request
+        .then(|| row.get("output_cost_per_image")?.as_f64())
+        .flatten()
+        .and_then(to_micros)
+        .filter(|micros| *micros > 0)
 }
 
 fn to_micros(value: f64) -> Option<u64> {

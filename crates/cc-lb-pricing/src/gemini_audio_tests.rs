@@ -349,6 +349,57 @@ fn inline_cost(
     compute_usage_snapshot_cost_in_catalog(&catalog, "gemini-pair", usage, true, context, false)
 }
 
+#[test]
+fn a_flat_fee_applies_only_to_audio_rows_without_token_prices() {
+    let row = |provider: &str, change: serde_json::Value| {
+        let mut row = serde_json::json!({
+            "litellm_provider": provider,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "output_cost_per_image": 0.1,
+            "supported_output_modalities": ["audio", "text"],
+        });
+        for (field, value) in change.as_object().expect("changed fields") {
+            row[field] = value.clone();
+        }
+        row
+    };
+    let fee = |rows: serde_json::Value, context| {
+        catalog_at(
+            rows.to_string().as_bytes(),
+            &Arc::new(TestClock::new_at_secs(NOW)),
+        )
+        .gemini_generation_fee_micros("lyria-x", context)
+    };
+    // Each platform's own row wins.
+    let rows = serde_json::json!({
+        "gemini/lyria-x": row("gemini", serde_json::json!({})),
+        "vertex_ai/lyria-x": row("vertex_ai", serde_json::json!({"output_cost_per_image": 0.08})),
+    });
+    assert_eq!(fee(rows.clone(), PricingContext::Gemini), Some(100_000));
+    assert_eq!(fee(rows.clone(), PricingContext::Vertex), Some(80_000));
+    assert_eq!(fee(rows, PricingContext::Api), None);
+
+    for change in [
+        serde_json::json!({"output_cost_per_token": 1.2e-5}),
+        serde_json::json!({"input_cost_per_token": 2e-6}),
+        serde_json::json!({"output_cost_per_audio_token": 1e-5}),
+        serde_json::json!({"output_cost_per_token_above_200k_tokens": 1e-5}),
+        serde_json::json!({"input_cost_per_token_priority": 1e-6}),
+        serde_json::json!({"supported_output_modalities": ["text", "image", "audio"]}),
+        serde_json::json!({"supported_output_modalities": ["text"]}),
+        serde_json::json!({"supported_output_modalities": null}),
+        serde_json::json!({"output_cost_per_image": 0.0}),
+        serde_json::json!({"output_cost_per_image": -0.1}),
+        serde_json::json!({"output_cost_per_image": "0.1"}),
+        serde_json::json!({"output_cost_per_image": 1e300}),
+        serde_json::json!({"output_cost_per_image": null}),
+    ] {
+        let rows = serde_json::json!({"gemini/lyria-x": row("gemini", change.clone())});
+        assert_eq!(fee(rows, PricingContext::Gemini), None, "{change}");
+    }
+}
+
 fn audio_input(tokens: u64) -> UsageSnapshot {
     UsageSnapshot {
         input_tokens: tokens,

@@ -52,6 +52,8 @@ mod dynamic_view_rebind;
 mod dynamic_view_rebuild_serialization;
 #[path = "federated_auth.rs"]
 mod federated_auth;
+#[path = "gemini_generation_fee.rs"]
+mod gemini_generation_fee;
 #[path = "load_bad_cert.rs"]
 mod load_bad_cert;
 #[path = "load_certs_ok.rs"]

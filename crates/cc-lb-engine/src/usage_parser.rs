@@ -108,6 +108,8 @@ pub(crate) struct UsageCounts {
     pub(crate) num_sources_used: Option<u64>,
     /// Per-tool server-side invocation counts (`server_side_tool_usage`).
     pub(crate) server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// A Gemini candidate carried audio bytes.
+    pub(crate) gemini_audio_returned: bool,
     /// Usage billed in images, seconds, frames or queries (Muse).
     pub(crate) media_usage: Option<MediaUsage>,
     /// True when a Muse response continued stored history, whose tokens Meta
@@ -187,6 +189,16 @@ impl UsageCounts {
     /// carries `thinking_progress_present` and therefore remains non-billable.
     pub(crate) fn has_billable_usage(&self) -> bool {
         self.billable_present || (self.present && !self.thinking_progress_present)
+    }
+
+    /// Counts the request as one billed generation if it returned audio, for a
+    /// model billed per request. The provider need not report token counts.
+    pub(crate) fn bill_returned_audio(&mut self) {
+        if self.gemini_audio_returned {
+            self.media_usage.get_or_insert_default().audio_generations = Some(1);
+            self.present = true;
+            self.billable_present = true;
+        }
     }
 
     pub(crate) fn has_affirmative_read_only_cache_usage(&self) -> bool {
@@ -414,7 +426,7 @@ fn accumulate_sse_usage_value(
         usage.present = true;
     }
     if shape == Some(UsageShape::GeminiGenerateContent) {
-        merge_gemini_grounding(usage, value);
+        merge_gemini_candidates(usage, value);
     }
     if let Some(shape) = shape {
         merge_media_event(usage, value, event_type, shape);
@@ -904,7 +916,7 @@ fn usage_from_value_for_shape_with_policy(
     {
         let mut usage = UsageCounts::default();
         for element in elements {
-            merge_gemini_grounding(&mut usage, element);
+            merge_gemini_candidates(&mut usage, element);
             let Some(usage_value) =
                 usage_value_for_shape(element, shape).filter(|value| value.is_object())
             else {
@@ -944,7 +956,7 @@ fn usage_from_value_for_shape_with_policy(
         }
         let mut usage = UsageCounts::default();
         if shape == Some(UsageShape::GeminiGenerateContent) {
-            merge_gemini_grounding(&mut usage, value);
+            merge_gemini_candidates(&mut usage, value);
         }
         return usage;
     };
@@ -956,7 +968,7 @@ fn usage_from_value_for_shape_with_policy(
     };
     merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
     if shape == Some(UsageShape::GeminiGenerateContent) {
-        merge_gemini_grounding(&mut usage, value);
+        merge_gemini_candidates(&mut usage, value);
     }
     if matches!(
         shape,
@@ -1963,10 +1975,16 @@ fn reconciled_gemini_usage(reported: &Value) -> bool {
         == Some(total)
 }
 
-fn merge_gemini_grounding(usage: &mut UsageCounts, value: &Value) {
+fn merge_gemini_candidates(usage: &mut UsageCounts, value: &Value) {
     let Some(candidates) = gemini_candidates(value) else {
         return;
     };
+    usage.gemini_audio_returned = usage.gemini_audio_returned
+        || candidates
+            .iter()
+            .filter_map(|candidate| candidate.get("content")?.get("parts")?.as_array())
+            .flatten()
+            .any(crate::lifecycle::gemini_part_has_audio);
     usage.gemini_finished |= candidates
         .iter()
         .any(|candidate| candidate.get("finishReason").and_then(Value::as_str) == Some("STOP"));
@@ -6233,6 +6251,42 @@ mod tests {
                 assert_eq!(usage.modalities, modalities, "{name}");
                 assert!(usage.has_billable_usage(), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn returned_audio_is_one_billed_generation_even_without_token_counts() {
+        let part =
+            |part: Value| serde_json::json!({"candidates": [{"content": {"parts": [part]}}]});
+        let song =
+            part(serde_json::json!({"inlineData": {"mimeType": "audio/mpeg", "data": "SUQz"}}));
+        let snake =
+            part(serde_json::json!({"inline_data": {"mime_type": "audio/wav", "data": "UklG"}}));
+        for (value, billed) in [
+            (song.clone(), true),
+            (snake, true),
+            (serde_json::json!({"response": song}), true),
+            (serde_json::json!([song, song]), true),
+            (part(serde_json::json!({"text": "[Verse]"})), false),
+            (
+                part(serde_json::json!({"inlineData": {"mimeType": "audio/mpeg", "data": ""}})),
+                false,
+            ),
+            (
+                part(serde_json::json!({"inlineData": {"mimeType": "image/png", "data": "iVBO"}})),
+                false,
+            ),
+        ] {
+            let mut usage =
+                usage_from_value_for_shape(&value, Some(UsageShape::GeminiGenerateContent));
+            assert!(!usage.has_billable_usage(), "{value}");
+            usage.bill_returned_audio();
+            assert_eq!(usage.has_billable_usage(), billed, "{value}");
+            assert_eq!(
+                usage.media_usage.and_then(|media| media.audio_generations),
+                billed.then_some(1),
+                "{value}"
+            );
         }
     }
 

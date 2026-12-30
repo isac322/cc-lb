@@ -201,6 +201,7 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
                             modalities: slice.modalities,
                             tool_input_tokens,
                             thinking_tokens: slice.thinking_tokens.unwrap_or_default(),
+                            audio_generations: audio_generations(slice.media_usage.as_ref()),
                             context_tokens: slice.pricing_context_tokens,
                         },
                     )
@@ -262,6 +263,12 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             catalog_total_micros.saturating_add(xai_ticks_to_micros_usd_u128(ticks_only_sum)),
         )
     }
+}
+
+fn audio_generations(media: Option<&cc_lb_request_log::MediaUsage>) -> u64 {
+    media
+        .and_then(|media| media.audio_generations)
+        .unwrap_or_default()
 }
 
 fn now_unix_secs() -> u64 {
@@ -492,6 +499,7 @@ fn compute_usage_snapshot_cost_in_catalog(
                 modalities: usage.modalities,
                 tool_input_tokens: usage.tool_use_prompt_tokens.unwrap_or_default(),
                 thinking_tokens: usage.thinking_tokens,
+                audio_generations: audio_generations(usage.media_usage.as_ref()),
                 context_tokens: None,
             },
         )
@@ -2199,6 +2207,30 @@ impl PriceCatalog {
         };
         let total = input / 1_000_000 + output / 1_000_000;
         Some(u64::try_from(total).unwrap_or(u64::MAX))
+    }
+
+    /// Flat fee of one generation by a Gemini API model that is billed per
+    /// request. `None` for models billed by token.
+    pub fn gemini_generation_fee_micros(
+        &self,
+        model: &str,
+        pricing_context: PricingContext,
+    ) -> Option<i64> {
+        if !matches!(
+            pricing_context,
+            PricingContext::Gemini | PricingContext::Vertex
+        ) {
+            return None;
+        }
+        let installed = self.active();
+        let entry = installed
+            .catalog
+            .resolve_model_entry_for_context(model, pricing_context)?;
+        let fee = installed
+            .gemini_rates
+            .get(entry.model_key.as_ref())?
+            .generation_micros?;
+        Some(i64::try_from(fee).unwrap_or(i64::MAX))
     }
 
     /// Admission price of one Google Search, without a regional surcharge.

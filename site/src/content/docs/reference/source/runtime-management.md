@@ -200,6 +200,8 @@ Account-owned resources live in one API account. A response created through cc-l
 | WebSocket | `/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | API key |
 | WebSocket | `/gemini/ws/google.cloud.aiplatform.{v1,v1beta1}.LlmBidiService/BidiGenerateContent` | `vertex_credential` upstreams |
 
+Models that Google bills per request, such as Lyria, cost the catalog's flat fee for each `generateContent` or `streamGenerateContent` request that returns audio. A response without audio adds no fee. Cost limits reserve the fee before dispatch. Request events count these requests in `media_usage.audio_generations`.
+
 OpenAI-compatible Gemini requests retain their `/v1beta/openai/...` path and use the Gemini API key as `Authorization: Bearer`. Native Gemini API-key requests use `x-goog-api-key`; OAuth supports generation, token counting, and the model-list routes above.
 
 OAuth model-list requests call FetchAvailableModels with the selected upstream's stored project. The native response exposes only `name` from each model-map key and observed string `displayName` and `description` fields. The existing scoped response hook receives the raw metadata before projection; this does not add a durable catalog cache. OAuth single-model lookup is unsupported, and ListModelConfigs consumer support remains unverified. These routes do not establish a new raw Code Assist gateway or actual-client acceptance.

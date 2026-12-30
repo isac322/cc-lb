@@ -102,6 +102,12 @@ impl LimitCostEstimator for CatalogEstimator {
         cost_micros * 11 / 10
     }
 
+    fn gemini_generation_fee_micros(&self, model: &str, context: PricingContext) -> i64 {
+        self.0
+            .gemini_generation_fee_micros(model, context)
+            .unwrap_or_default()
+    }
+
     fn gemini_search_micros(&self, model: &str, context: PricingContext) -> i64 {
         self.0.gemini_search_micros(model, context)
     }
@@ -136,6 +142,7 @@ impl SignerFactory for AnyLocation {
 }
 
 /// $1 per million input tokens and, for `gemini-search-test`, $0.014 per search.
+/// `gemini-song-test` costs nothing but $0.10 per request.
 fn catalog() -> Arc<PriceCatalog> {
     let names = ["gemini/gemini-search-test", "gemini/gemini-plain-test"];
     let mut snapshot = CatalogSnapshot::empty_cost_disabled();
@@ -162,6 +169,19 @@ fn catalog() -> Arc<PriceCatalog> {
         );
     }
     rows[names[0]]["search_context_cost_per_query"] = json!({"search_context_size_medium": 0.014});
+    let song = "gemini/gemini-song-test";
+    rows[song] = json!({
+        "litellm_provider": "gemini",
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "output_cost_per_image": 0.1,
+        "supported_output_modalities": ["audio"],
+    });
+    let mut pricing = snapshot.models[names[0]].clone();
+    pricing.model = song.to_owned();
+    pricing.input_per_million_usd = UsdPerMillion::from_whole_usd(0);
+    pricing.output_per_million_usd = UsdPerMillion::from_whole_usd(0);
+    snapshot.models.insert(song.to_owned(), pricing);
     snapshot.raw_json = serde_json::to_vec(&rows).unwrap();
     let catalog = PriceCatalog::new_empty();
     catalog.install_snapshot(snapshot);
@@ -193,6 +213,15 @@ async fn send_to(upstream: UpstreamRecord, model: &str, tools: Value, limit: Lim
 async fn send_body(
     upstream: UpstreamRecord,
     model: &str,
+    body: &Value,
+    limit: Limit,
+) -> StatusCode {
+    send_action(upstream, &format!("{model}:generateContent"), body, limit).await
+}
+
+async fn send_action(
+    upstream: UpstreamRecord,
+    action: &str,
     body: &Value,
     limit: Limit,
 ) -> StatusCode {
@@ -238,9 +267,7 @@ async fn send_body(
     .with_limit_cost_estimator(Arc::new(CatalogEstimator(catalog())));
 
     let mut request = messages_request(Bytes::from(body.to_string()));
-    *request.uri_mut() = format!("/v1beta/models/{model}:generateContent")
-        .parse()
-        .unwrap();
+    *request.uri_mut() = format!("/v1beta/models/{action}").parse().unwrap();
     request
         .headers_mut()
         .insert(CONTENT_TYPE, "application/json".parse().unwrap());
@@ -293,6 +320,33 @@ async fn a_cost_limit_reserves_one_search_for_a_request_with_a_search_tool() {
         .await;
         assert_eq!(status == StatusCode::OK, admitted, "{cap} {status}");
     }
+}
+
+#[tokio::test]
+async fn a_cost_limit_reserves_the_flat_fee_of_a_generation_only() {
+    let gemini = || upstream(UpstreamKind::GeminiApiKey);
+    let song = json!({"contents": [{"parts": [{"text": "hi"}]}]});
+    // Google bills the request, not each candidate or output token.
+    let several = json!({
+        "contents": [{"parts": [{"text": "hi"}]}],
+        "generationConfig": {
+            "candidateCount": 3, "maxOutputTokens": 100, "responseModalities": ["AUDIO"]
+        },
+    });
+    for (body, cap, admitted) in [
+        (&song, 99_999, false),
+        (&song, 100_000, true),
+        // The test estimator adds 1,000 for audio output.
+        (&several, 100_999, false),
+        (&several, 101_000, true),
+    ] {
+        let limit = window(LimitKind::CostUsd, cap);
+        let status = send_body(gemini(), "gemini-song-test", body, limit).await;
+        assert_eq!(status == StatusCode::OK, admitted, "{body} {cap} {status}");
+    }
+    let limit = window(LimitKind::CostUsd, 1);
+    let counted = send_action(gemini(), "gemini-song-test:countTokens", &song, limit).await;
+    assert_eq!(counted, StatusCode::OK);
 }
 
 #[tokio::test]
