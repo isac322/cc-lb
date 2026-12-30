@@ -10,7 +10,7 @@ import {
 } from '../lib/queries';
 import type { TimePreset } from '../lib/timePresets';
 import { mergePrincipalProviderUsage } from './principalMerge';
-import { stepFor } from './useOverviewRange';
+import { stepFor } from './rangeWords';
 
 /** Every principal with requests in the range, with its use per provider. */
 export function usePrincipalRows(

@@ -13,7 +13,11 @@ import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useLocale, useTimezone } from '../../locale';
 import { initTheme, useTheme } from '../../theme';
-import { TIME_PRESETS, useSharedTimeRange } from '../../timePresets';
+import {
+  followLinkedTimeRange,
+  TIME_PRESETS,
+  useSharedTimeRange,
+} from '../../timePresets';
 
 const SYSTEM_THEME_QUERY = '(prefers-color-scheme: light)';
 const THEME_INIT_SCRIPT = readFileSync(
@@ -125,6 +129,7 @@ function ServerProbe() {
 
 beforeEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
   document.documentElement.removeAttribute('data-theme');
   prefersLight = false;
   mediaListeners = new Set();
@@ -172,6 +177,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
+  window.sessionStorage.clear();
   document.documentElement.removeAttribute('data-theme');
 });
 
@@ -399,6 +405,42 @@ describe('shared time range preference', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'private hour' }));
     expect(screen.getByTestId('private-range').textContent).toBe('1h');
+  });
+
+  test('a linked range holds for this tab until one is chosen in it', () => {
+    window.localStorage.setItem('cclb.timeRange', '6h');
+    followLinkedTimeRange('24h');
+    // Pages without a range come between, such as Logs.
+    render(<TimeRangeProbe id="before" />).unmount();
+    render(<TimeRangeProbe id="tab" />);
+    expect(screen.getByTestId('tab-range').textContent).toBe('24h');
+    expect(window.localStorage.getItem('cclb.timeRange')).toBe('6h');
+
+    act(() => {
+      window.localStorage.setItem('cclb.timeRange', '7d');
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: 'cclb.timeRange', newValue: '7d' }),
+      );
+    });
+    expect(screen.getByTestId('tab-range').textContent).toBe('24h');
+
+    fireEvent.click(screen.getByRole('button', { name: 'tab hour' }));
+    expect(screen.getByTestId('tab-range').textContent).toBe('1h');
+    cleanup();
+    render(<TimeRangeProbe id="after" />);
+    expect(screen.getByTestId('after-range').textContent).toBe('1h');
+  });
+
+  test('a denied session storage does not cost the stored range', () => {
+    window.localStorage.setItem('cclb.timeRange', '6h');
+    vi.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => {
+      throw new Error('denied');
+    });
+    render(<TimeRangeProbe id="denied" />);
+    expect(screen.getByTestId('denied-range').textContent).toBe('6h');
+    fireEvent.click(screen.getByRole('button', { name: 'denied hour' }));
+    expect(window.localStorage.getItem('cclb.timeRange')).toBe('1h');
+    vi.restoreAllMocks();
   });
 
   test('follows cross-tab storage events without writing back', () => {

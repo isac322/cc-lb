@@ -10,6 +10,7 @@ import {
   formatCreditInteger,
 } from '../../../lib/creditHistory';
 import { useUpstreamHistory } from '../../../lib/hooks/useLimitHistory';
+import { usePageRange } from '../../../lib/hooks/usePageRange';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { type Numbers, useNumbers } from '../../../lib/numbers';
 import { capabilitiesOf } from '../../../lib/providers';
@@ -47,7 +48,6 @@ import {
 } from '../quotaWindowVisibility';
 import { LimitsNotice } from './LimitsNotice';
 import { formatMinorUnits } from './money';
-import { useUpstreamsRange } from './search';
 import { useQuotaLatest } from './useQuotaLatest';
 
 /** Paid use on top of the plan, as one more row of the same panel. */
@@ -100,7 +100,7 @@ export function SubscriptionUsage({ state }: { state: UpstreamState }) {
   const reading = byId.get(upstream.id);
   const windows = reading?.windows ?? [];
   const planInactive = !state.off && isSubscriptionInactive(windows);
-  const { range, setRange } = useUpstreamsRange();
+  const { range, setRange } = usePageRange();
   const charted = capabilitiesOf(upstream.kind).quotaHistory;
   const history = useUpstreamHistory(upstream.id, range);
   const xai = useUpstreamSubscriptionMetadata(

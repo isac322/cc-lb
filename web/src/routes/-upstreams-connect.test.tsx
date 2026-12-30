@@ -24,6 +24,7 @@ const AUTHORIZE_URL = 'https://claude.ai/oauth/authorize?state=draft-state';
 
 beforeEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
   window.scrollTo = vi.fn();
   Element.prototype.scrollIntoView = vi.fn();
 });

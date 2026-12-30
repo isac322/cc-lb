@@ -25,12 +25,9 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     validateSearch: validatePreviewSearch,
     search: {
       middlewares: [
-        ({ search, next }) =>
-          retainSearchParams<PreviewSearch>([
-            'previewProviders',
-            'provider',
-            'range',
-          ])({ search, next }),
+        // Only what every page reads. A page's own filters, such as the
+        // provider and range of Logs, must not follow the reader elsewhere.
+        retainSearchParams<PreviewSearch>(['previewProviders']),
       ],
     },
     component: RootLayout,

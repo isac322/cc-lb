@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import { reportFailure } from '../../../lib/errors';
+import { usePageRange } from '../../../lib/hooks/usePageRange';
 import { useUpstreamStates } from '../../../lib/hooks/useUpstreamStates';
 import { PROVIDER_FAMILIES, providerOf } from '../../../lib/providers';
 import {
@@ -207,6 +208,8 @@ export function UpstreamsPage() {
   const navigate = upstreamsRoute.useNavigate();
   const measured = useSplitLayout();
   const comparing = search.compare === true;
+  // No upstream need be open for the next page to show a linked range.
+  usePageRange();
 
   const inventory = useUpstreams();
   const { byId, limitsPending, billing, settling } = useUpstreamStates();

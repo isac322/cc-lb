@@ -1163,7 +1163,7 @@ export function useSubscriptionQuotaSeries(params: {
     enabled: undefined,
     providers: providers?.join(','),
   };
-  // Series are provider-scoped server-side; the lens narrows them client-side.
+  // Series are provider-scoped server-side; the preview subset narrows them here.
   const enabled = params.enabled !== false;
   return usePermittedPolledData(
     'quotas:read',

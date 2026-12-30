@@ -5,7 +5,7 @@ import type {
   Principal,
   PrincipalDefaultLimit,
 } from '../../../lib/queries';
-import type { TimePreset } from '../../../lib/timePresets';
+import { TIME_PRESETS, type TimePreset } from '../../../lib/timePresets';
 
 const STATUS_FILTERS = ['all', 'enabled', 'disabled'] as const;
 const KIND_FILTERS = ['all', 'human', 'machine', 'admin'] as const;
@@ -43,6 +43,7 @@ export const principalSearchSchema = z.object({
   kind: z.enum(KIND_FILTERS).default('all').catch('all'),
   policy: z.enum(POLICY_FILTERS).default('all').catch('all'),
   sort: z.enum(SORTS).default('name').catch('name'),
+  range: z.enum(TIME_PRESETS).optional().catch(undefined),
 });
 
 export const PRINCIPAL_SEARCH_DEFAULTS = {

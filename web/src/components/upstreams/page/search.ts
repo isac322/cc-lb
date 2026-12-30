@@ -1,12 +1,7 @@
 import { getRouteApi } from '@tanstack/react-router';
-import { useCallback, useEffect } from 'react';
 import * as z from 'zod';
 import { PROVIDER_FAMILIES } from '../../../lib/providers';
-import {
-  TIME_PRESETS,
-  type TimePreset,
-  useSharedTimeRange,
-} from '../../../lib/timePresets';
+import { TIME_PRESETS } from '../../../lib/timePresets';
 
 /** Older links carried one filter for status and credential type together. */
 const LEGACY_FILTERS = [
@@ -96,29 +91,4 @@ export function facetsOf(search: Partial<UpstreamSearch>): UpstreamFacets {
         : auth,
     provider: search.providerFilter ?? 'all',
   };
-}
-
-/** The shared chart range; a link with `?range=` sets it. */
-export function useUpstreamsRange(): {
-  range: TimePreset;
-  setRange: (range: TimePreset) => void;
-} {
-  const { range: shared, setRange: persist } = useSharedTimeRange();
-  const { range: linked } = upstreamsRoute.useSearch();
-  const navigate = upstreamsRoute.useNavigate();
-  useEffect(() => {
-    if (linked) persist(linked);
-  }, [linked, persist]);
-  const setRange = useCallback(
-    (range: TimePreset) => {
-      persist(range);
-      void navigate({
-        replace: true,
-        resetScroll: false,
-        search: (previous) => ({ ...previous, range }),
-      });
-    },
-    [navigate, persist],
-  );
-  return { range: linked ?? shared, setRange };
 }

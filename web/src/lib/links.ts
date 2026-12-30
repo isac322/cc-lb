@@ -48,7 +48,6 @@ export interface AuditLinkTarget {
 /**
  * Audit entries that affect one object. Principals use the server filter;
  * every other kind is matched by the page against the entries it has loaded.
- * An object's history starts unbounded, whatever range the last page used.
  */
 export function auditLink({ kind, id }: AuditLinkTarget) {
   return {
@@ -59,13 +58,11 @@ export function auditLink({ kind, id }: AuditLinkTarget) {
             principal_id: id,
             target_kind: undefined,
             target_id: undefined,
-            range: undefined,
           }
         : {
             principal_id: undefined,
             target_kind: kind,
             target_id: id,
-            range: undefined,
           },
   };
 }

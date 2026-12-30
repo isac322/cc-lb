@@ -1,5 +1,6 @@
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
+import { TIME_PRESETS, type TimePreset } from '../lib/timePresets';
 
 export type PrincipalSortKey = 'requests' | 'tokens' | 'hit' | 'cost';
 /** Highest first, unless it ends in `-asc`. */
@@ -15,6 +16,7 @@ export interface OverviewSearch {
   problems?: 'open';
   /** The request whose detail is open. */
   request?: string;
+  range?: TimePreset;
 }
 
 const SORTS: readonly unknown[] = [
@@ -43,6 +45,7 @@ export function parseOverviewSearch(
       ? (search.sort as PrincipalSort)
       : undefined,
     problems: search.problems === 'open' ? 'open' : undefined,
+    range: TIME_PRESETS.find((preset) => preset === search.range),
   };
 }
 

@@ -1,8 +1,4 @@
-import {
-  capabilitiesOf,
-  type ProviderFamily,
-  providerOf,
-} from '../../../lib/providers';
+import { capabilitiesOf, providerOf } from '../../../lib/providers';
 import type {
   PluginChainEntry,
   PluginEntry,
@@ -28,33 +24,24 @@ export const PREFERENCE_TEXT = {
   },
 } as const;
 
-/**
- * Offered when an upstream in view can use it. The chain runs for every
- * provider, so a subscription outside the chosen provider still names it.
- */
+/** Offered when an upstream the principal may use can use it. */
 export function routerPreferenceOf(
   principal: Pick<Principal, 'allowed_upstreams'>,
   upstreams: readonly Pick<Upstream, 'id' | 'kind'>[],
-  scoped: readonly ProviderFamily[] | undefined,
 ): RouterPreference {
-  let offered = false;
-  let hasQuota = false;
-  for (const { id, kind } of upstreams) {
-    if (
-      principal.allowed_upstreams.length > 0 &&
-      !principal.allowed_upstreams.includes(id)
-    ) {
-      continue;
-    }
-    const provider = providerOf(kind);
-    const quota = capabilitiesOf(kind).routingQuota;
-    hasQuota ||= quota;
-    offered ||=
-      (quota || provider === 'gemini') &&
-      (scoped === undefined || scoped.includes(provider));
+  const kinds = upstreams
+    .filter(
+      ({ id }) =>
+        principal.allowed_upstreams.length === 0 ||
+        principal.allowed_upstreams.includes(id),
+    )
+    .map(({ kind }) => kind);
+  if (kinds.some((kind) => capabilitiesOf(kind).routingQuota)) {
+    return 'subscription';
   }
-  if (!offered) return 'hidden';
-  return hasQuota ? 'subscription' : 'gemini-cache';
+  return kinds.some((kind) => providerOf(kind) === 'gemini')
+    ? 'gemini-cache'
+    : 'hidden';
 }
 
 export const STRATEGY_OPTIONS = [

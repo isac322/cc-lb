@@ -29,8 +29,8 @@ import { useSummary } from '../lib/queries';
 import type { TimePreset } from '../lib/timePresets';
 import { ExactFigure } from './ExactFigure';
 import { LogsLink } from './LogsLink';
+import { RANGE_WORDS, stepFor } from './rangeWords';
 import { type TrafficPoint, trafficPoints } from './trafficModel';
-import { RANGE_WORDS, stepFor } from './useOverviewRange';
 
 /** Below `lg` a help icon's 44px target grows away from the link beside it. */
 const HELP_BESIDE_LINK =

@@ -3,7 +3,6 @@ import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
-import { useProviderScope } from '../../../lib/previewControls';
 import {
   type PluginEntry,
   type Principal,
@@ -78,7 +77,6 @@ export function RoutingDrawer({
   const can = useOrdinaryPermission();
   const canChain = can('plugin_chains:update');
   const canStrategy = can('principals:update');
-  const { providers: scopedProviders } = useProviderScope();
   const router = usePluginChain(principal.id, 'router');
   const shape = usePluginChain(principal.id, 'shape');
   const terminal = useRouterTerminalStrategy(principal.id);
@@ -398,11 +396,6 @@ export function RoutingDrawer({
                 </Notice>
               ) : null}
 
-              {scopedProviders !== undefined ? (
-                <p className="max-w-[65ch] text-body-sm text-text-muted">
-                  These steps run for every provider.
-                </p>
-              ) : null}
               {chainReason && !denied ? (
                 <p className="text-body-sm text-text-muted">{chainReason}</p>
               ) : null}

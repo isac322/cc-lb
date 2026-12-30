@@ -3,6 +3,7 @@ import { Plus } from 'lucide-react';
 import { useContext, useEffect, useMemo, useState } from 'react';
 import { isPermissionDenied } from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
+import { usePageRange } from '../../../lib/hooks/usePageRange';
 import { useShownRange } from '../../../lib/hooks/useShownRange';
 import { useNumbers } from '../../../lib/numbers';
 import { pricingQualifier } from '../../../lib/pricingCompleteness';
@@ -44,7 +45,6 @@ import {
   type PrincipalListFilters,
   PrincipalToolbar,
 } from './PrincipalToolbar';
-import { useUsageRange } from './useUsageRange';
 
 const route = getRouteApi('/principals');
 const EMPTY: readonly Principal[] = [];
@@ -112,7 +112,7 @@ export function PrincipalsPage() {
 
   const principals = usePrincipals();
   const all = principals.data?.principals ?? EMPTY;
-  const { range } = useUsageRange();
+  const { range } = usePageRange();
   const usage = useUsage(
     range,
     rangeStep(range),

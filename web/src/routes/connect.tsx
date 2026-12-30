@@ -1,17 +1,13 @@
 import {
   createFileRoute,
   Link,
-  stripSearchParams,
   useNavigate,
   useRouter,
 } from '@tanstack/react-router';
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import {
-  type ConnectAddress,
-  parseConnectSearch,
-} from '../components/connect/connectSearch';
+import { parseConnectSearch } from '../components/connect/connectSearch';
 import { ProviderEndpoints } from '../components/connect/ProviderEndpoints';
 import { LinkNotices, SetupProblem } from '../components/connect/SetupProblem';
 import { SetupText } from '../components/connect/SetupText';
@@ -29,16 +25,9 @@ import {
   Skeleton,
 } from '../components/ui/primitives';
 import { useOrdinaryPermission } from '../lib/authSession';
-import type { PreviewSearch } from '../lib/previewControls';
 
 export const Route = createFileRoute('/connect')({
   validateSearch: parseConnectSearch,
-  // Filters of other pages have no meaning in a link that is handed on.
-  search: {
-    middlewares: [
-      stripSearchParams<ConnectAddress & PreviewSearch>(['range', 'provider']),
-    ],
-  },
   component: ConnectPage,
 });
 

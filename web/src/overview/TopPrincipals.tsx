@@ -46,7 +46,7 @@ import {
   useOverviewParam,
 } from './overviewSearch';
 import type { PrincipalProviderMetric } from './principalMerge';
-import { RANGE_WORDS } from './useOverviewRange';
+import { RANGE_WORDS } from './rangeWords';
 import { usePrincipalRows } from './usePrincipalRows';
 
 const TOP_ROWS = 10;

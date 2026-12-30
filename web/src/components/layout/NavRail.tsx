@@ -77,11 +77,10 @@ function RailLink({
   /** Pages nested under this one. */
   children?: ReactNode;
 }) {
-  const { path, label, Icon, search } = item;
+  const { path, label, Icon } = item;
   const link = (
     <Link
       to={path}
-      search={search}
       aria-current={isCurrent ? 'page' : undefined}
       className={cx(
         railRow(isCurrent, collapsed),

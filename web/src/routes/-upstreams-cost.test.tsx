@@ -13,6 +13,7 @@ let width = 1200;
 beforeEach(() => {
   width = 1200;
   window.localStorage.clear();
+  window.sessionStorage.clear();
   window.scrollTo = vi.fn();
   Element.prototype.scrollIntoView = vi.fn();
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(

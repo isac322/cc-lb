@@ -7,8 +7,7 @@ import { failureText, reportFailure } from '../../../lib/errors';
 import { isAwaited } from '../../../lib/isAwaited';
 import { auditLink, logsLink } from '../../../lib/links';
 import { useNumbers } from '../../../lib/numbers';
-import { useProviderScope } from '../../../lib/previewControls';
-import { capabilitiesOf, providerOf } from '../../../lib/providers';
+import { capabilitiesOf } from '../../../lib/providers';
 import {
   type Principal,
   useFederationIdentities,
@@ -132,7 +131,6 @@ export function PrincipalDetail({
     /^#/,
     '',
   );
-  const { providers: scoped } = useProviderScope();
   const inventory = useUpstreams();
   const keys = usePrincipalKeys(principal.id);
   const identities = useFederationIdentities(principal.id);
@@ -153,9 +151,8 @@ export function PrincipalDetail({
   // What this principal can reach decides which provider features apply to it.
   const reachable = (inventory.data?.upstreams ?? []).filter(
     (upstream) =>
-      (scoped === undefined || scoped.includes(providerOf(upstream.kind))) &&
-      (principal.allowed_upstreams.length === 0 ||
-        principal.allowed_upstreams.includes(upstream.id)),
+      principal.allowed_upstreams.length === 0 ||
+      principal.allowed_upstreams.includes(upstream.id),
   );
   const supportsKeepalive = reachable.some(
     (upstream) => capabilitiesOf(upstream.kind).cacheKeepalive,
@@ -163,7 +160,6 @@ export function PrincipalDetail({
   const routerPreference = routerPreferenceOf(
     principal,
     inventory.data?.upstreams ?? [],
-    scoped,
   );
   const supportsCompat = reachable.some(
     (upstream) => upstream.kind === 'openai_oauth',

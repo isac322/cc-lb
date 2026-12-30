@@ -20,16 +20,11 @@ import {
   PROVIDER_LABELS,
   type ProviderFamily,
   parseProviders,
-  providerOf,
   useInstallation,
 } from './providers';
-import { useUpstreams } from './queries';
-import { TIME_PRESETS, type TimePreset } from './timePresets';
 
 export const PREVIEW_ENABLED =
   import.meta.env.DEV || import.meta.env.VITE_CC_LB_PREVIEW === '1';
-
-export type ProviderScope = 'all' | ProviderFamily;
 
 export interface ProviderQueryOptions {
   providers?: readonly ProviderFamily[];
@@ -39,8 +34,6 @@ export interface ProviderQueryOptions {
 
 export interface PreviewSearch {
   previewProviders?: string;
-  provider?: ProviderScope;
-  range?: TimePreset;
 }
 
 export function validatePreviewSearch(
@@ -50,14 +43,9 @@ export function validatePreviewSearch(
     typeof search.previewProviders === 'string'
       ? parseProviders(search.previewProviders)
       : undefined;
-  const family = (value: unknown) =>
-    PROVIDER_FAMILIES.find((id) => id === value);
-  const range = TIME_PRESETS.find((preset) => preset === search.range);
   return {
     previewProviders:
       PREVIEW_ENABLED && preview?.length ? preview.join(',') : undefined,
-    provider: search.provider === 'all' ? 'all' : family(search.provider),
-    range,
   };
 }
 
@@ -77,47 +65,22 @@ export function intersectProviders(
 
 interface PreviewContextValue {
   previewProviders: readonly ProviderFamily[] | undefined;
-  scope: ProviderScope;
-  providers: readonly ProviderFamily[] | undefined;
 }
 const PreviewContext = createContext<PreviewContextValue>({
   previewProviders: undefined,
-  scope: 'all',
-  providers: undefined,
 });
 
-/** Mount once inside the authenticated root. Each query captures its own effective providers. */
+/** Mount once inside the authenticated root. */
 export function PreviewProvider({ children }: { children: ReactNode }) {
   const search = useRouterState({
     select: (state) => state.location.search,
   }) as PreviewSearch;
-  const inventory = useUpstreams();
   const previewProviders = useMemo(
     () =>
       PREVIEW_ENABLED ? parseProviders(search.previewProviders) : undefined,
     [search.previewProviders],
   );
-  const configuredProviders = PROVIDER_FAMILIES.filter(
-    (provider) =>
-      (previewProviders === undefined || previewProviders.includes(provider)) &&
-      inventory.data?.upstreams.some(
-        (upstream) => providerOf(upstream.kind) === provider,
-      ),
-  );
-  const automatic =
-    configuredProviders.length === 1 ? configuredProviders[0] : 'all';
-  const scope: ProviderScope = search.provider ?? automatic;
-  const value = useMemo<PreviewContextValue>(
-    () => ({
-      previewProviders,
-      scope,
-      providers: intersectProviders(
-        previewProviders,
-        scope === 'all' ? undefined : [scope],
-      ),
-    }),
-    [previewProviders, scope],
-  );
+  const value = useMemo(() => ({ previewProviders }), [previewProviders]);
   return (
     <PreviewContext.Provider value={value}>{children}</PreviewContext.Provider>
   );
@@ -147,13 +110,10 @@ export function usePreviewInstallation(): Installation {
     return { ...installation, mode, providers };
   }, [installation, previewProviders]);
 }
-/** Shared provider lens for data hooks that support provider filtering. */
-export function useProviderScope() {
-  return useContext(PreviewContext);
-}
 
+/** The providers a caller asks for, within the owner-only preview subset. */
 export function useEffectiveProviders(providers?: readonly ProviderFamily[]) {
-  return intersectProviders(useContext(PreviewContext).providers, providers);
+  return intersectProviders(usePreviewControls().previewProviders, providers);
 }
 
 /** Shared by history, delta, SSE and histogram callers; filtering enters their cache identities too. */
