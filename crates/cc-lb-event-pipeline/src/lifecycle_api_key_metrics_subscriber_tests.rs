@@ -87,6 +87,40 @@ fn feed(
 }
 
 #[test]
+fn a_flat_fee_without_token_counts_is_counted_once_in_either_order() {
+    for early in [false, true] {
+        let recorder = DebuggingRecorder::new();
+        let snapshot = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let mut partials = HashMap::new();
+            feed(
+                &mut partials,
+                started("song", Some("lyria-4"), Some("key"), false),
+            );
+            let mut terminal = tests::terminated("song", 200);
+            let LifecycleEvent::RequestTerminated { audio_returned, .. } = &mut terminal else {
+                panic!("expected a terminal event");
+            };
+            *audio_returned = true;
+            let mut events = [terminal, price("song", Some(100_000))];
+            if early {
+                events.reverse();
+            }
+            feed(&mut partials, events);
+            assert!(partials.is_empty());
+            let snapshot = snapshot.snapshot().into_vec();
+            for name in [
+                "cc_lb_virtual_cost_usd_total",
+                "cclb_api_key_cost_usd_micro_total",
+            ] {
+                assert_eq!(counter(&snapshot, name, None), Some(100_000), "{early}");
+            }
+            assert_eq!(counter(&snapshot, "cclb_api_key_tokens_total", None), None);
+        });
+    }
+}
+
+#[test]
 fn price_arrival_orders_emit_cost_and_usage_exactly_once() {
     for early in [false, true] {
         let recorder = DebuggingRecorder::new();

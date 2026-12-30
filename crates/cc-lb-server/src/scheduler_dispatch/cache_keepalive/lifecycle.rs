@@ -185,6 +185,7 @@ pub(super) fn publish_renewal_lifecycle(
         upstream_kind: Some(upstream_kind_label(input.upstream.kind).to_owned()),
         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
+        audio_returned: false,
     });
 }
 

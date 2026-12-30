@@ -193,16 +193,6 @@ impl UsageCounts {
         self.billable_present || (self.present && !self.thinking_progress_present)
     }
 
-    /// Counts the request as one billed generation if it returned audio, for a
-    /// model billed per request. The provider need not report token counts.
-    pub(crate) fn bill_returned_audio(&mut self) {
-        if self.gemini_audio_returned {
-            self.media_usage.get_or_insert_default().audio_generations = Some(1);
-            self.present = true;
-            self.billable_present = true;
-        }
-    }
-
     pub(crate) fn has_affirmative_read_only_cache_usage(&self) -> bool {
         self.cache_read_evidence == CacheTokenEvidence::Positive
             && self.cache_creation_evidence == CacheTokenEvidence::Zero
@@ -6400,14 +6390,14 @@ mod tests {
     }
 
     #[test]
-    fn returned_audio_is_one_billed_generation_even_without_token_counts() {
+    fn returned_audio_is_detected_without_becoming_token_usage() {
         let part =
             |part: Value| serde_json::json!({"candidates": [{"content": {"parts": [part]}}]});
         let song =
             part(serde_json::json!({"inlineData": {"mimeType": "audio/mpeg", "data": "SUQz"}}));
         let snake =
             part(serde_json::json!({"inline_data": {"mime_type": "audio/wav", "data": "UklG"}}));
-        for (value, billed) in [
+        for (value, returned) in [
             (song.clone(), true),
             (snake, true),
             (serde_json::json!({"response": song}), true),
@@ -6422,16 +6412,9 @@ mod tests {
                 false,
             ),
         ] {
-            let mut usage =
-                usage_from_value_for_shape(&value, Some(UsageShape::GeminiGenerateContent));
+            let usage = usage_from_value_for_shape(&value, Some(UsageShape::GeminiGenerateContent));
             assert!(!usage.has_billable_usage(), "{value}");
-            usage.bill_returned_audio();
-            assert_eq!(usage.has_billable_usage(), billed, "{value}");
-            assert_eq!(
-                usage.media_usage.and_then(|media| media.audio_generations),
-                billed.then_some(1),
-                "{value}"
-            );
+            assert_eq!(usage.gemini_audio_returned, returned, "{value}");
         }
     }
 
@@ -6832,12 +6815,11 @@ mod tests {
                 false,
             ),
         ] {
-            // Audio counts even when the provider reports no usage.
-            let mut usage =
+            // Audio is detected even when the provider reports no usage.
+            let usage =
                 observe_non_stream_json_value_for_shape(&body, UsageShape::GeminiInteractions)
                     .usage;
-            usage.bill_returned_audio();
-            assert_eq!(usage.has_billable_usage(), returned, "{body}");
+            assert_eq!(usage.gemini_audio_returned, returned, "{body}");
         }
         for (event, returned) in [
             (json!({"event_type": "step.delta", "delta": audio}), true),

@@ -2769,6 +2769,7 @@ mod tests {
                 funding_response_id: None,
                 upstream_kind: Some("anthropic_key".to_owned()),
                 protocol: None,
+                audio_returned: false,
             });
 
         let drain_complete = core.shutdown.signals.subscribe_drain_complete();

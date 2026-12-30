@@ -183,6 +183,11 @@ impl ProviderCapability {
         )
     }
 
+    /// Requests whose generated audio a Gemini model may bill at a flat fee.
+    pub(crate) const fn generates_gemini_content(self) -> bool {
+        matches!(self, Self::GeminiGenerateContent | Self::GeminiInteractions)
+    }
+
     pub(crate) const fn is_chat_completions_wire(self) -> bool {
         matches!(
             self,

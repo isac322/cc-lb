@@ -187,6 +187,23 @@ struct CostBreakdownOptions {
     cache_write_12h: Option<i64>,
     cost_source: Option<String>,
     server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    audio_generations: Option<u64>,
+}
+
+impl CostBreakdownOptions {
+    /// Adds the generations that were charged a flat fee to the reported units.
+    fn media_usage(
+        &self,
+        reported: Option<&cc_lb_lifecycle::MediaUsage>,
+    ) -> Option<cc_lb_lifecycle::MediaUsage> {
+        if self.audio_generations.is_none() {
+            return reported.cloned();
+        }
+        Some(cc_lb_lifecycle::MediaUsage {
+            audio_generations: self.audio_generations,
+            ..reported.cloned().unwrap_or_default()
+        })
+    }
 }
 
 #[derive(Default)]
@@ -211,6 +228,7 @@ struct Partial {
     upstream_response_status: Option<u16>,
     usage: UsageSnapshot,
     usage_seen: bool,
+    audio_returned: bool,
     stream_success: Option<u64>,
     stream_error_type: Option<String>,
     stream_error_message: Option<String>,
@@ -446,6 +464,7 @@ impl Partial {
             cost_cache_write_micros: cost.cache_write,
             cost_cache_write_30m_micros: cost.cache_write_30m,
             cost_cache_write_12h_micros: cost.cache_write_12h,
+            media_usage: cost.media_usage(self.usage.media_usage.as_ref()),
             cost_source: cost.cost_source,
             server_side_tool_usage: cost.server_side_tool_usage.or_else(|| {
                 self.usage
@@ -454,7 +473,6 @@ impl Partial {
                     .filter(|map| !map.is_empty())
                     .cloned()
             }),
-            media_usage: self.usage.media_usage.clone(),
             thinking_budget_tokens: self.thinking_budget_tokens,
             reasoning_effort: self.reasoning_effort.clone(),
             thinking_level: self.thinking_level.clone(),
@@ -560,6 +578,7 @@ impl Partial {
                             .filter(|map| !map.is_empty())
                             .cloned()
                     }),
+                audio_generations: cost.audio_generations,
             };
         }
         self.estimated_cost_options().unwrap_or_default()
@@ -602,14 +621,14 @@ impl Partial {
             .as_ref()
             .is_some_and(|route| route.vertex_regional_endpoint);
         self.estimated_cost_options_with(|model, usage| {
-            cc_lb_pricing::compute_usage_snapshot_cost_for_endpoint(
+            cc_lb_pricing::compute_response_cost(
                 model,
                 usage,
-                true,
+                self.usage_seen,
+                self.audio_returned,
                 pricing_context,
                 vertex_regional_endpoint,
             )
-            .into()
         })
     }
 
@@ -617,7 +636,7 @@ impl Partial {
         &self,
         estimate: impl FnOnce(&str, &UsageSnapshot) -> LifecycleCostBreakdown,
     ) -> Option<CostBreakdownOptions> {
-        if !self.usage_seen {
+        if !self.usage_seen && !self.audio_returned {
             return None;
         }
         let model = self.model()?;
@@ -708,6 +727,7 @@ impl From<LifecycleCostBreakdown> for CostBreakdownOptions {
             cache_write_12h: cost.cache_write_12h_micros,
             cost_source: cost.cost_source,
             server_side_tool_usage: cost.server_side_tool_usage.filter(|map| !map.is_empty()),
+            audio_generations: cost.audio_generations,
         }
     }
 }
@@ -1368,6 +1388,7 @@ async fn handle_event(
         funding_response_id,
         upstream_kind,
         protocol,
+        audio_returned,
         ..
     } = &event
     {
@@ -1463,8 +1484,10 @@ async fn handle_event(
         if let Some(upstream_kind) = upstream_kind {
             partial.terminal_upstream_kind = Some(upstream_kind.clone());
         }
-        let expects_priced =
-            partial.usage_seen && partial.model().is_some() && partial.cost.is_none();
+        partial.audio_returned = *audio_returned;
+        let expects_priced = (partial.usage_seen || partial.audio_returned)
+            && partial.model().is_some()
+            && partial.cost.is_none();
         let termination = TerminationInfo {
             reason: reason.clone(),
             client_status: *client_status,
@@ -2095,6 +2118,7 @@ fn finalize_base(
         cost_cache_write_micros: cost.cache_write,
         cost_cache_write_30m_micros: cost.cache_write_30m,
         cost_cache_write_12h_micros: cost.cache_write_12h,
+        media_usage: cost.media_usage(partial.usage.media_usage.as_ref()),
         cost_source: cost.cost_source,
         server_side_tool_usage: cost.server_side_tool_usage.or_else(|| {
             partial
@@ -2104,7 +2128,6 @@ fn finalize_base(
                 .filter(|map| !map.is_empty())
                 .cloned()
         }),
-        media_usage: partial.usage.media_usage.clone(),
         thinking_tokens: (partial.usage.thinking_tokens > 0)
             .then_some(partial.usage.thinking_tokens),
         service_tier: partial.usage.service_tier.clone(),
@@ -3072,6 +3095,7 @@ mod tests {
                         upstream_kind: Some("openai_oauth".to_owned()),
                         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: None,
+                        audio_returned: false,
                     },
                 )
                 .await;
@@ -3167,6 +3191,7 @@ mod tests {
                         upstream_kind: Some("openai_key".to_owned()),
                         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: None,
+                        audio_returned: false,
                     },
                 )
                 .await;
@@ -3283,6 +3308,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             })
             .await
             .unwrap();
@@ -3507,6 +3533,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         )
         .await;
@@ -3585,6 +3612,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         )
         .await;
@@ -3620,6 +3648,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         )
         .await;
@@ -3714,6 +3743,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -3789,6 +3819,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             })
             .await
             .expect("send termination");
@@ -3854,6 +3885,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .expect("send request terminated");
@@ -4062,6 +4094,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .expect("send request terminated");
@@ -4118,6 +4151,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .expect("send request terminated");
@@ -4162,6 +4196,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4209,6 +4244,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4260,6 +4296,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4317,6 +4354,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .expect("send request terminated");
@@ -4381,6 +4419,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4449,6 +4488,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4501,6 +4541,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         }
     }
 
@@ -4811,6 +4852,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4853,6 +4895,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4913,6 +4956,7 @@ mod tests {
                 ..Default::default()
             },
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -4993,6 +5037,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -5042,6 +5087,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -5293,6 +5339,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         )
         .await;
@@ -5610,6 +5657,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         )
         .await;
@@ -5686,6 +5734,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -5915,6 +5964,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             })
             .await
             .unwrap();
@@ -6039,6 +6089,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -6304,6 +6355,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -6502,6 +6554,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -6636,6 +6689,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         });
 
         handle.shutdown().await;
@@ -7016,6 +7070,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         }
     }
 
@@ -8108,6 +8163,7 @@ mod tests {
                     upstream_kind: None,
                     attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                     protocol,
+                    audio_returned: false,
                 },
             )
             .await;
@@ -8176,6 +8232,7 @@ mod tests {
                     funding_response_id: None,
                     upstream_kind: None,
                     protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
+                    audio_returned: false,
                 },
             )
             .await;
@@ -8266,6 +8323,7 @@ mod tests {
             funding_response_id: None,
             upstream_kind: None,
             protocol: None,
+            audio_returned: false,
         });
         assert_eq!(bus.assembler_overflow_in_flight(), 5);
 
@@ -8451,6 +8509,7 @@ mod tests {
                         upstream_kind: Some("openai_oauth".to_owned()),
                         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
+                        audio_returned: false,
                     },
                 ] {
                     handle_event(
@@ -8529,6 +8588,7 @@ mod tests {
                         upstream_kind: Some("openai_oauth".to_owned()),
                         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                        audio_returned: false,
                     },
                 ] {
                     handle_event(
@@ -8592,6 +8652,7 @@ mod tests {
                         upstream_kind: Some("openai_oauth".to_owned()),
                         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                        audio_returned: false,
                     },
                 ] {
                     handle_event(
@@ -8717,6 +8778,7 @@ mod tests {
             upstream_kind: Some("xai_oauth".into()),
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -8837,6 +8899,7 @@ mod tests {
             funding_response_id: None,
             upstream_kind: Some("muse_api_key".into()),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -8933,6 +8996,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -8998,6 +9062,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();

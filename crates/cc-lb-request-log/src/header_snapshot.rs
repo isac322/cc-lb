@@ -73,4 +73,7 @@ pub struct CostBreakdown {
     /// Per-tool server-side invocation counts reported by the provider (e.g. xAI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// Generations charged a flat fee, which is part of the total only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_generations: Option<u64>,
 }

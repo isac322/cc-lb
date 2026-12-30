@@ -569,6 +569,7 @@ struct TerminalState {
     funding_response_id: Option<String>,
     funding_2xx_seen: bool,
     funding_header_seen: bool,
+    audio_returned: bool,
     upstream_kind: Option<String>,
     /// Lifecycle events emitted before the request reached authentication.
     /// Flushed to the bus in order by `mark_authn_reached`, or discarded if
@@ -1165,6 +1166,10 @@ impl LifecycleContext {
         self.inner.emit_or_buffer(event);
     }
 
+    pub(crate) fn set_audio_returned(&self) {
+        self.lock_state().audio_returned = true;
+    }
+
     /// Attach or replace the admitted `LimitEngine` reservation directly so
     /// stream activity heartbeats refresh its idle TTL losslessly even across
     /// failover attempts or saturated subscriber channels.
@@ -1697,6 +1702,7 @@ impl Inner {
                     funding_response_id,
                     upstream_kind: state.upstream_kind.clone(),
                     protocol: state.protocol,
+                    audio_returned: state.audio_returned,
                 });
         }
     }

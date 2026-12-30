@@ -4992,7 +4992,6 @@ impl Lifecycle {
             gemini_prediction: None,
             usage_shape: None,
             precomputed_usage: None,
-            billed_per_generation: false,
             openai_oauth_sent_service_tier: None,
             store: self.upstream_affinity_store.clone(),
             principal_id: auth.principal_id().to_owned(),
@@ -9341,15 +9340,6 @@ impl Lifecycle {
                 && routed.record.kind == StorageUpstreamKind::OpenaiOauth)
                 .then_some(crate::provider_capability::UsageShape::OpenaiResponses),
             precomputed_usage: precomputed_usage.clone(),
-            billed_per_generation: matches!(
-                request_capability,
-                ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiInteractions
-            ) && cc_lb_pricing::global_catalog()
-                .gemini_generation_fee_micros(
-                    &ctx.canonical_model_id,
-                    cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None),
-                )
-                .is_some(),
             openai_oauth_sent_service_tier,
             store: self.upstream_affinity_store.clone(),
             principal_id: principal.id.clone(),
@@ -10339,8 +10329,14 @@ impl Lifecycle {
             .as_ref()
             .and_then(usage_parser::detect_abnormal_stop_non_stream);
         let mut usage = observation.usage;
-        if response_affinity_context.billed_per_generation && status.is_success() {
-            usage.bill_returned_audio();
+        if usage.gemini_audio_returned
+            && status.is_success()
+            && response_affinity_context
+                .capability
+                .generates_gemini_content()
+            && let Some(o) = observer.as_ref()
+        {
+            o.set_audio_returned();
         }
         let muse_limit = (response_affinity_context.capability.provider() == Provider::Muse)
             .then(|| {
@@ -13147,6 +13143,7 @@ impl Lifecycle {
                                 } else {
                                     usage_parser::ServiceTierMergePolicy::Standard
                                 };
+                                let audio_seen = usage.gemini_audio_returned;
                                 let usage_update =
                                     usage_parser::accumulate_sse_usage_for_shape_with_policy(
                                         &parsed_event,
@@ -13174,8 +13171,17 @@ impl Lifecycle {
                                         sent.as_deref(),
                                     );
                                 }
-                                if response_affinity_context.billed_per_generation {
-                                    usage.bill_returned_audio();
+                                if usage.gemini_audio_returned
+                                    && !audio_seen
+                                    && response_affinity_context
+                                        .capability
+                                        .generates_gemini_content()
+                                    && status.is_success()
+                                {
+                                    downstream_drop_guard.mark_response_content_started();
+                                    if let Some(o) = observer.as_ref() {
+                                        o.set_audio_returned();
+                                    }
                                 }
                                 muse_accounting.observe(
                                     &parsed_event,
@@ -14348,6 +14354,7 @@ impl Lifecycle {
                             } else {
                                 usage_parser::ServiceTierMergePolicy::Standard
                             };
+                            let audio_seen = usage.gemini_audio_returned;
                             let usage_update =
                                 usage_parser::accumulate_sse_usage_for_shape_with_policy(
                                     &parsed_event,
@@ -14373,8 +14380,15 @@ impl Lifecycle {
                                     sent.as_deref(),
                                 );
                             }
-                            if response_affinity_context.billed_per_generation {
-                                usage.bill_returned_audio();
+                            if usage.gemini_audio_returned
+                                && !audio_seen
+                                && response_affinity_context.capability.generates_gemini_content()
+                                && status.is_success()
+                            {
+                                downstream_drop_guard.mark_response_content_started();
+                                if let Some(o) = observer.as_ref() {
+                                    o.set_audio_returned();
+                                }
                             }
                             muse_accounting.observe(
                                 &parsed_event,

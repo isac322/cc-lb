@@ -329,6 +329,7 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         },
     }
 }

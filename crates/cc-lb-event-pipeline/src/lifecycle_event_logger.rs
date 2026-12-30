@@ -904,6 +904,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         }
     }
 
@@ -1545,6 +1546,7 @@ mod tests {
                     ..Default::default()
                 },
                 protocol: None,
+                audio_returned: false,
             },
         ]);
 

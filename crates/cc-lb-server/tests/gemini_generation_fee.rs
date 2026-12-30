@@ -1,5 +1,6 @@
 //! Models billed per request: real server, catalog loader, request log and durable limits.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -8,9 +9,11 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use cc_lb_storage_api::principal::{Limit, LimitKind};
+use cc_lb_storage_api::{MetaStore, PriceCatalogCache};
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 use crate::common;
 
@@ -38,7 +41,10 @@ fn catalog() -> Value {
 }
 
 /// Answers with the case named by the request's prompt.
-async fn provider(State(catalog): State<Value>, request: Request) -> Response {
+async fn provider(
+    State((catalog, repriced)): State<(Value, Arc<Notify>)>,
+    request: Request,
+) -> Response {
     if request.uri().path() == "/catalog.json" {
         return Json(catalog).into_response();
     }
@@ -83,6 +89,25 @@ async fn provider(State(catalog): State<Value>, request: Request) -> Response {
             )),
         )
             .into_response(),
+        // The rest of the song waits until the test has changed the catalog.
+        Some(case @ ("repriced" | "repriced unmeasured")) => {
+            let last = if case == "repriced" {
+                with_usage(audio, 10)
+            } else {
+                audio
+            };
+            let body = async_stream::stream! {
+                let lyrics = json!({"candidates": [{"content": {"parts": [{"text": "[Verse]"}]}}]});
+                yield Ok::<_, std::convert::Infallible>(format!("data: {lyrics}\n\n"));
+                repriced.notified().await;
+                yield Ok(format!("data: {last}\n\n"));
+            };
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(body),
+            )
+                .into_response()
+        }
         other => panic!("unexpected case {other:?}"),
     }
 }
@@ -102,9 +127,12 @@ async fn poll<T, F: Future<Output = Option<T>>>(what: &str, mut read: impl FnMut
 async fn a_request_that_returns_a_song_costs_its_flat_fee_once() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let guard = common::lock_custom_catalog().await;
+    let repriced = Arc::new(Notify::new());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let base_url = format!("http://{}/", listener.local_addr().expect("address"));
-    let router = Router::new().fallback(provider).with_state(catalog());
+    let router = Router::new()
+        .fallback(provider)
+        .with_state((catalog(), Arc::clone(&repriced)));
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await });
     let directory = tempfile::tempdir().expect("catalog directory");
     let path = directory.path().join("catalog.json");
@@ -143,26 +171,95 @@ async fn a_request_that_returns_a_song_costs_its_flat_fee_once() {
         .await
         .expect("open request log");
 
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite(
+            &format!(
+                "sqlite://{}",
+                directory.path().join("prices.sqlite").display()
+            ),
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+        .await
+        .expect("open price storage"),
+    );
+    storage.initialize().await.expect("create price storage");
+    let loader = cc_lb_pricing::LiteLlmLoader::new(
+        cc_lb_pricing::global_catalog().clone(),
+        storage.clone(),
+        base_url.clone(),
+        path.clone(),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let flat = catalog();
+    let mut by_token = catalog();
+    for (field, price) in [
+        ("input_cost_per_token", json!(1e-6)),
+        ("output_cost_per_token", json!(1e-5)),
+        ("output_cost_per_image", Value::Null),
+    ] {
+        by_token["gemini/lyria-4"][field] = price;
+    }
+    // Storage serves the catalog with the latest fetch time.
+    let mut fetched_at_ms = 0;
+    let mut install = async |prices: &Value| {
+        fetched_at_ms += 1;
+        let raw = prices.to_string();
+        storage
+            .put_price_snapshot(raw.as_bytes(), fetched_at_ms)
+            .await
+            .expect("store catalog");
+        loader
+            .install_latest_local()
+            .await
+            .expect("install catalog");
+        let installed = cc_lb_pricing::global_catalog().current();
+        assert_eq!(installed.raw_json, raw.as_bytes());
+    };
+
     let mut spent = 0;
-    // case, model, status, recorded cost, billed generations
-    for (index, (case, model, status, cost, generations)) in [
-        ("song", SONG, 200, Some(FEE), Some(1)),
-        ("unmeasured", SONG, 200, Some(FEE), Some(1)),
-        ("stream", SONG, 200, Some(FEE), Some(1)),
-        ("blocked", SONG, 200, Some(0), None),
-        ("refused", SONG, 400, None, None),
+    // case, model, prices at the request and at the end of its response,
+    // status, recorded cost, billed generations
+    for (index, (case, model, before, after, status, cost, generations)) in [
+        ("song", SONG, &flat, &flat, 200, Some(FEE), Some(1)),
+        ("unmeasured", SONG, &flat, &flat, 200, Some(FEE), Some(1)),
+        ("stream", SONG, &flat, &flat, 200, Some(FEE), Some(1)),
+        ("blocked", SONG, &flat, &flat, 200, Some(0), None),
+        ("refused", SONG, &flat, &flat, 400, None, None),
         // Audio billed by token keeps its token price and reports no unit.
-        ("speech", SPEECH, 200, Some(5 + 100), None),
+        ("speech", SPEECH, &flat, &flat, 200, Some(5 + 100), None),
+        ("unmeasured", SPEECH, &flat, &flat, 200, None, None),
+        // The prices at the end of the response decide.
+        ("repriced", SONG, &flat, &by_token, 200, Some(5 + 100), None),
+        (
+            "repriced unmeasured",
+            SONG,
+            &flat,
+            &by_token,
+            200,
+            None,
+            None,
+        ),
+        ("repriced", SONG, &by_token, &flat, 200, Some(FEE), Some(1)),
+        (
+            "repriced unmeasured",
+            SONG,
+            &by_token,
+            &flat,
+            200,
+            Some(FEE),
+            Some(1),
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let action = if case == "stream" {
+        install(before).await;
+        let action = if case == "stream" || case.starts_with("repriced") {
             "streamGenerateContent?alt=sse"
         } else {
             "generateContent"
         };
-        let response = client
+        let mut response = client
             .post(format!(
                 "http://{}/gemini/v1beta/models/{model}:{action}",
                 server.proxy_addr
@@ -174,6 +271,12 @@ async fn a_request_that_returns_a_song_costs_its_flat_fee_once() {
             .await
             .expect("proxy response");
         assert_eq!(response.status().as_u16(), status, "{case}");
+        if case.starts_with("repriced") {
+            let first = response.chunk().await.expect("first chunk");
+            assert!(first.is_some_and(|chunk| !chunk.is_empty()), "{case}");
+            install(after).await;
+            repriced.notify_one();
+        }
         response.bytes().await.expect("complete body");
 
         let row = poll(case, || async {
@@ -188,7 +291,7 @@ async fn a_request_that_returns_a_song_costs_its_flat_fee_once() {
         assert_eq!(
             row.get::<Option<i64>, _>("list_cost_usd_micros"),
             cost,
-            "{case}"
+            "{index}: {case}"
         );
         let media = row
             .get::<Option<String>, _>("media_usage_json")
@@ -196,7 +299,7 @@ async fn a_request_that_returns_a_song_costs_its_flat_fee_once() {
         assert_eq!(
             media.and_then(|media| media["audio_generations"].as_i64()),
             generations,
-            "{case}"
+            "{index}: {case}"
         );
         spent += cost.unwrap_or_default();
     }

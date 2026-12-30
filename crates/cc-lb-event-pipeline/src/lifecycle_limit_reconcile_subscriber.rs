@@ -152,6 +152,9 @@ struct Partial {
     reservation_id: Option<String>,
     usage: UsageSnapshot,
     usage_seen: bool,
+    audio_returned: bool,
+    /// A flat fee was charged, so the cost is measured without token counts.
+    fee_charged: bool,
     websocket: bool,
     cost_micros: Option<i64>,
     priced_seen: bool,
@@ -282,7 +285,12 @@ fn handle_event(
         return;
     }
 
-    if let LifecycleEvent::RequestTerminated { reason, .. } = &event {
+    if let LifecycleEvent::RequestTerminated {
+        reason,
+        audio_returned,
+        ..
+    } = &event
+    {
         let existing = partials.remove(&event_id);
         let Some(mut partial) = existing else {
             metrics::counter!(
@@ -292,13 +300,14 @@ fn handle_event(
             .increment(1);
             return;
         };
+        partial.audio_returned = *audio_returned;
         // Measured WebSocket failures and HTTP client disconnects are billable too.
         // Wait for their existing background pricing event, while unmeasured
         // errors refund immediately (or commit reserved on post-content 499).
         let expects_priced = (partial.websocket
             || matches!(reason, TerminationReason::Success)
             || is_client_closed(reason))
-            && partial.usage_seen
+            && (partial.usage_seen || partial.audio_returned)
             && !partial.priced_seen;
         let termination = TerminationInfo {
             reason: reason.clone(),
@@ -380,6 +389,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
         }
         LifecycleEvent::Priced { cost, .. } => {
             partial.cost_micros = cost.total_micros;
+            partial.fee_charged = cost.audio_generations.is_some();
             partial.priced_seen = true;
         }
         _ => {}
@@ -403,12 +413,17 @@ fn finalize(engine: &impl ReservationSettlement, partial: Partial, reason: &Term
         .increment(1);
         return;
     }
+    // Audio whose price never arrived may carry a flat fee, so it keeps the
+    // admitted cost. A price without a fee leaves it unmeasured.
+    let measured = partial.usage_seen
+        || partial.fee_charged
+        || (partial.audio_returned && !partial.priced_seen);
     // HTTP keeps its existing full-refund error policy except on `client_closed_request`,
     // where post-usage disconnects reconcile observed work and post-content no-usage
     // disconnects commit the reservation instead of granting a 100% refund. WebSocket
     // turns settle measured work even when their transport or response ended unsuccessfully.
     if !partial.websocket && is_client_closed(reason) {
-        if !partial.usage_seen {
+        if !measured {
             let committed = engine.commit_reserved_by_id(&reservation_id);
             let outcome = if committed {
                 "committed_client_closed"
@@ -422,9 +437,7 @@ fn finalize(engine: &impl ReservationSettlement, partial: Partial, reason: &Term
             .increment(1);
             return;
         }
-    } else if !partial.usage_seen
-        || (!partial.websocket && !matches!(reason, TerminationReason::Success))
-    {
+    } else if !measured || (!partial.websocket && !matches!(reason, TerminationReason::Success)) {
         let refunded = engine.refund_by_id(&reservation_id);
         let outcome = match (refunded, matches!(reason, TerminationReason::Success)) {
             (false, _) => "already_released",
@@ -873,6 +886,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         );
         assert_eq!(concurrency.current(&record.key_hash_b64), 1);
@@ -947,6 +961,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -994,6 +1009,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -1031,6 +1047,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -1096,6 +1113,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         }
     }
 
@@ -1187,6 +1205,61 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn returned_audio_without_token_counts_settles_by_its_price() {
+        let closed = || TerminationReason::ErrorCode("client_closed_request".to_owned());
+        let failed = || TerminationReason::ErrorCode("upstream_error".to_owned());
+        // reason, price if it arrives, expected (reconciles, commits, refunds)
+        for (reason, price, expected) in [
+            (TerminationReason::Success, Some(Some(25)), (1, 0, 0)),
+            (TerminationReason::Success, Some(None), (0, 0, 1)),
+            (TerminationReason::Success, None, (1, 0, 0)),
+            (closed(), Some(Some(25)), (1, 0, 0)),
+            (closed(), Some(None), (0, 1, 0)),
+            (failed(), Some(Some(25)), (0, 0, 1)),
+        ] {
+            let (engine, view, record, _) = accounting_fixture();
+            let partial = reserved_partial(&engine, &view, &record, "POST", None);
+            let observer = CountingSettlement {
+                engine: engine.as_ref(),
+                refunds: std::cell::Cell::new(0),
+                commits: std::cell::Cell::new(0),
+                reconciles: std::cell::Cell::new(0),
+            };
+            let event_id = "returned-audio".to_owned();
+            let mut partials = HashMap::from([(event_id.clone(), partial)]);
+            let mut terminal = terminal_event(&event_id, reason.clone());
+            let LifecycleEvent::RequestTerminated { audio_returned, .. } = &mut terminal else {
+                panic!("expected a terminal event");
+            };
+            *audio_returned = true;
+            handle_event(&observer, &mut partials, 16, terminal);
+            if let Some(fee) = price {
+                let priced = LifecycleEvent::Priced {
+                    event_id: event_id.clone(),
+                    cost: cc_lb_request_log::CostBreakdown {
+                        total_micros: fee,
+                        audio_generations: fee.map(|_| 1),
+                        ..Default::default()
+                    },
+                };
+                handle_event(&observer, &mut partials, 16, priced);
+            } else {
+                let partial = partials.remove(&event_id).expect("waits for the price");
+                finalize(&observer, partial, &reason);
+            }
+            assert_eq!(
+                (
+                    observer.reconciles.get(),
+                    observer.commits.get(),
+                    observer.refunds.get()
+                ),
+                expected,
+                "{reason:?} {price:?}"
+            );
+        }
+    }
+
     #[test]
     fn unknown_priced_cost_is_terminal_before_or_after_termination() {
         // `Priced { total_micros: None }` is an explicit completed-but-unknown

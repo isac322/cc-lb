@@ -16,6 +16,10 @@ All notable changes to this project will be documented in this file.
 
 - Streams whose events hold megabytes on one line, such as generated images, music and other audio, use far less CPU. cc-lb no longer searches the whole pending event again for every chunk it receives.
 
+### Fixed
+
+- A Gemini music request no longer loses its cost when the price catalog refreshes during the response and changes that model between a flat fee and token prices. The prices in effect when the request ends now decide both. ([#1701](https://github.com/isac322/cc-lb/issues/1701))
+
 ## [3.0.0] - 2026-12-30
 
 ### Breaking

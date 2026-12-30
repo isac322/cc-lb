@@ -259,6 +259,7 @@ async fn local_final_and_cross_replica_tail_carry_the_same_relational_row() {
         upstream_kind: None,
         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
+        audio_returned: false,
     })
     .await
     .expect("assembler is running");

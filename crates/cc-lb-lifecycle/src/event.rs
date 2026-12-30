@@ -367,6 +367,11 @@ pub enum LifecycleEvent {
         upstream_kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<cc_lb_request_log::RequestProtocol>,
+        /// The response carried generated audio. Pricing decides whether the
+        /// model bills a flat fee for it, even without token counts. Carried on
+        /// termination so that a full subscriber inbox cannot drop it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        audio_returned: bool,
     },
     /// Emitted by the pricing subscriber after cost is computed from usage
     /// counts, model, and upstream kind. The assembler merges these micros

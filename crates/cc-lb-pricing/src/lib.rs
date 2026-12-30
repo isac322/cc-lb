@@ -201,7 +201,6 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
                             modalities: slice.modalities,
                             tool_input_tokens,
                             thinking_tokens: slice.thinking_tokens.unwrap_or_default(),
-                            audio_generations: audio_generations(slice.media_usage.as_ref()),
                             context_tokens: slice.pricing_context_tokens,
                         },
                     )
@@ -263,12 +262,6 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             catalog_total_micros.saturating_add(xai_ticks_to_micros_usd_u128(ticks_only_sum)),
         )
     }
-}
-
-fn audio_generations(media: Option<&cc_lb_request_log::MediaUsage>) -> u64 {
-    media
-        .and_then(|media| media.audio_generations)
-        .unwrap_or_default()
 }
 
 fn now_unix_secs() -> u64 {
@@ -431,8 +424,83 @@ pub fn compute_usage_snapshot_cost_for_endpoint(
     )
 }
 
+/// Prices a response, including the flat fee when it returned audio from a
+/// model billed per request. One catalog epoch decides both how the model is
+/// billed and at which rates, whatever the catalog said when the request began.
+pub fn compute_response_cost(
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    usage_present: bool,
+    audio_returned: bool,
+    pricing_context: PricingContext,
+    vertex_regional_endpoint: bool,
+) -> cc_lb_request_log::CostBreakdown {
+    let installed = global_catalog().active();
+    let fee = audio_returned
+        .then(|| generation_fee_micros(&installed, model, pricing_context))
+        .flatten();
+    // The fee is owed even when the provider reports no token counts.
+    let mut breakdown = compute_usage_snapshot_cost_in_epoch(
+        &installed,
+        model,
+        usage,
+        usage_present || fee.is_some(),
+        pricing_context,
+        vertex_regional_endpoint,
+    );
+    let mut audio_generations = None;
+    if let Some(fee) = fee.filter(|_| breakdown.pricing_status == PricingStatus::Known) {
+        // Like grounding, the fee is not the price of a token component.
+        breakdown.total_micros = breakdown.total_micros.saturating_add(fee);
+        audio_generations = Some(1);
+    }
+    cc_lb_request_log::CostBreakdown {
+        audio_generations,
+        ..breakdown.into()
+    }
+}
+
+fn generation_fee_micros(
+    installed: &catalog_parser::PricingEpoch,
+    model: &str,
+    pricing_context: PricingContext,
+) -> Option<i64> {
+    if !matches!(
+        pricing_context,
+        PricingContext::Gemini | PricingContext::Vertex
+    ) {
+        return None;
+    }
+    let entry = installed
+        .catalog
+        .resolve_model_entry_for_context(model, pricing_context)?;
+    let fee = installed
+        .gemini_rates
+        .get(entry.model_key.as_ref())?
+        .generation_micros?;
+    Some(i64::try_from(fee).unwrap_or(i64::MAX))
+}
+
 fn compute_usage_snapshot_cost_in_catalog(
     catalog: &PriceCatalog,
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    usage_present: bool,
+    pricing_context: PricingContext,
+    vertex_regional_endpoint: bool,
+) -> ComputedCostBreakdown {
+    compute_usage_snapshot_cost_in_epoch(
+        &catalog.active(),
+        model,
+        usage,
+        usage_present,
+        pricing_context,
+        vertex_regional_endpoint,
+    )
+}
+
+fn compute_usage_snapshot_cost_in_epoch(
+    installed: &catalog_parser::PricingEpoch,
     model: &str,
     usage: &cc_lb_lifecycle::UsageSnapshot,
     usage_present: bool,
@@ -444,7 +512,6 @@ fn compute_usage_snapshot_cost_in_catalog(
     {
         return ComputedCostBreakdown::unknown();
     }
-    let installed = catalog.active();
     let snapshot = &installed.catalog;
     if !usage.pricing_slices.is_empty() {
         return compute_usage_slices_cost_in_snapshot(
@@ -499,7 +566,6 @@ fn compute_usage_snapshot_cost_in_catalog(
                 modalities: usage.modalities,
                 tool_input_tokens: usage.tool_use_prompt_tokens.unwrap_or_default(),
                 thinking_tokens: usage.thinking_tokens,
-                audio_generations: audio_generations(usage.media_usage.as_ref()),
                 context_tokens: None,
             },
         )
@@ -904,6 +970,7 @@ impl From<ComputedCostBreakdown> for cc_lb_request_log::CostBreakdown {
                 cache_write_12h_micros: breakdown.cache_write_12h_micros,
                 cost_source: Some("catalog".to_owned()),
                 server_side_tool_usage: None,
+                audio_generations: None,
             },
             PricingStatus::Unknown => Self::default(),
         }
@@ -2216,21 +2283,7 @@ impl PriceCatalog {
         model: &str,
         pricing_context: PricingContext,
     ) -> Option<i64> {
-        if !matches!(
-            pricing_context,
-            PricingContext::Gemini | PricingContext::Vertex
-        ) {
-            return None;
-        }
-        let installed = self.active();
-        let entry = installed
-            .catalog
-            .resolve_model_entry_for_context(model, pricing_context)?;
-        let fee = installed
-            .gemini_rates
-            .get(entry.model_key.as_ref())?
-            .generation_micros?;
-        Some(i64::try_from(fee).unwrap_or(i64::MAX))
+        generation_fee_micros(&self.active(), model, pricing_context)
     }
 
     /// Admission price of one Google Search, without a regional surcharge.

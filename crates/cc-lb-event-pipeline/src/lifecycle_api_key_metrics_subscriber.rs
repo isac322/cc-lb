@@ -79,6 +79,7 @@ struct Partial {
     cache_read_input_tokens: u64,
     modalities: Option<ModalityUsage>,
     usage_seen: bool,
+    audio_returned: bool,
     cost_micros: Option<u64>,
     priced_seen: bool,
     terminated: bool,
@@ -145,17 +146,23 @@ fn handle_event(partials: &mut HashMap<EventId, Partial>, map_cap: usize, event:
         return;
     }
 
-    if let LifecycleEvent::RequestTerminated { client_status, .. } = &event {
+    if let LifecycleEvent::RequestTerminated {
+        client_status,
+        audio_returned,
+        ..
+    } = &event
+    {
         let status = *client_status;
         if let Some(partial) = partials.get_mut(&event_id) {
             if partial.terminated {
                 return;
             }
             emit_metrics(partial, status);
+            partial.audio_returned = *audio_returned;
             partial.terminated = true;
             partial.touch(now);
             if partial.priced_seen
-                || !partial.usage_seen
+                || !(partial.usage_seen || partial.audio_returned)
                 || partial.model.is_none()
                 || partial.key_id.is_none()
             {
@@ -350,7 +357,7 @@ fn emit_cost_metrics(partial: &Partial) {
     let (Some(key_id), Some(cost_micros)) = (partial.key_id.as_deref(), partial.cost_micros) else {
         return;
     };
-    if !partial.usage_seen {
+    if !partial.usage_seen && !partial.audio_returned {
         return;
     }
     if cost_micros > 0 {
@@ -466,6 +473,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         }
     }
 

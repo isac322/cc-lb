@@ -716,6 +716,7 @@ fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         },
     );
     let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced event emitted") else {
@@ -1242,6 +1243,7 @@ fn openai_oauth_terminal_funding_recovers_dropped_quota_frame_when_response_id_m
                     upstream_kind: None,
                     attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                     protocol: None,
+                    audio_returned: false,
                 },
             );
             let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -1393,6 +1395,7 @@ fn openai_oauth_terminal_funding_prices_credits_when_stream_completed_is_dropped
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -1595,6 +1598,7 @@ fn openai_oauth_terminal_routed_context_recovers_dropped_route_and_rejects_unest
                 upstream_kind: terminal_upstream_kind.map(str::to_owned),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -1731,6 +1735,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover() {
                 upstream_kind: Some("openai_key".to_owned()),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -1836,6 +1841,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover() {
                 upstream_kind: Some("openai_key".to_owned()),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -1946,6 +1952,7 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 upstream_kind: Some("openai_oauth".to_owned()),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -2080,6 +2087,7 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 upstream_kind: Some("openai_oauth".to_owned()),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: Some(cc_lb_request_log::RequestProtocol::Http),
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -2290,6 +2298,7 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                 upstream_kind: Some("openai_oauth".to_owned()),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -2367,6 +2376,7 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                 upstream_kind: Some("openai_oauth".to_owned()),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
@@ -2441,6 +2451,7 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                 upstream_kind: Some("openai_oauth".to_owned()),
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                audio_returned: false,
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
