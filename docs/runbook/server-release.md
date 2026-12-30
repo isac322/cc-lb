@@ -26,7 +26,11 @@ Server source tags use `cc-lb-vX.Y.Z`. Docker and Helm use the plain `X.Y.Z` ver
 
 On the release PR, `verify server release artifacts` builds the release notes, smoke-tests the amd64 production image, verifies the source-stamped chart, and runs actionlint. `release docker build` builds the image from the Docker context on all four architectures, and the split `proxy` and `admin` targets on amd64. `CI gate` requires both.
 
+`publish-auth-cli` also builds the `cc-lb-auth` archives on the release PR. Both macOS archives are built on Intel runners, because hosted arm64 runners are often unavailable. `smoke test (aarch64-apple-darwin)` then runs the arm64 binary on an arm64 runner. It is not a required check and does not run while publishing. If GitHub cancels it for lack of a runner, the release can go on, but run the arm64 binary on a Mac before you merge.
+
 After merge, `release-server` verifies that the workspace version changed and invokes release-plz. Release-plz creates immutable tag `cc-lb-vX.Y.Z` and a draft GitHub Release. Separate GHA jobs then run in parallel from that tag: `publish-docker` (followed by `publish-chart`) and `publish-auth-cli` (builds 5 platform archives + `SHA256SUMS.txt` and attaches them to the draft Release), and finally `publish-release` prepends the changelog and un-drafts the Release.
+
+After the Release is public, `smoke test published cc-lb-auth (aarch64-apple-darwin)` installs the published arm64 binary and runs it. If only this job failed or was cancelled, the release is complete and `resume` does not apply. Run the installer below on an Apple silicon Mac instead. If the binary does not run, cut the next patch version.
 
 Stable versions publish immutable Docker tag `X.Y.Z`. Moving tags `X.Y` and `X` update only if this is the newest published stable server release for that prefix. Prereleases publish only their exact tag.
 

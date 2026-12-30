@@ -299,3 +299,31 @@ jobs:
             exit 1
           fi
           gh release edit "$TAG" --draft=false --notes-file "$RUNNER_TEMP/release-notes.md"
+
+  # The arm64 CLI is cross-built on Intel, so this is the first run of the
+  # published binary. It comes after publishing on purpose: GitHub often has no
+  # macOS arm64 runner, and that must not leave a release half published.
+  smoke-published-auth-cli:
+    name: smoke test published cc-lb-auth (aarch64-apple-darwin)
+    needs: [prepare, publish-release]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && needs.prepare.outputs.has_auth_cli == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+      - name: Install and run the published binary
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          sh scripts/install-auth.sh --version "$VERSION" --install-dir "$RUNNER_TEMP/bin"
+          ver_out=$("$RUNNER_TEMP/bin/cc-lb-auth" --version)
+          if [[ "$ver_out" != *"$VERSION"* ]]; then
+            echo "::error::expected '$VERSION' in --version output: $ver_out"
+            exit 1
+          fi
