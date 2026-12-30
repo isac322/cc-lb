@@ -4,9 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-30
+
 ### Upgrade notes
 
-- **Back up the database before you upgrade.** This version adds a migration on SQLite and PostgreSQL that cannot be reversed, and 3.0.0 does not start on an upgraded database. See [Upgrading](docs/runtime-management.md#upgrading).
+- **Back up the database before you upgrade.** This version adds a migration on SQLite and PostgreSQL that cannot be reversed, and 3.0.0 does not start on an upgraded database. See [Upgrading](https://github.com/isac322/cc-lb/blob/cc-lb-v3.1.0/docs/runtime-management.md#upgrading).
 
 ### Added
 
@@ -14,6 +16,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- When Google returns a song without token counts, its request-log token fields are now `null` and it adds no `cc_lb_tokens_total` series. 3.0.0 recorded zero tokens. The cost is the same.
 - Streams whose events hold megabytes on one line, such as generated images, music and other audio, use far less CPU. cc-lb no longer searches the whole pending event again for every chunk it receives.
 
 ### Fixed
@@ -923,7 +926,8 @@ Read the upgrade notes before upgrading: the migrations drop columns and tables,
 - Admin `/status` JSON response now includes a `principals` map showing active overrides with redacted configuration hashes.
 - Backward compatibility is fully preserved: zero-principal-plugin configurations remain unchanged, producing a byte-identical observe stream.
 
-[Unreleased]: https://github.com/isac322/cc-lb/compare/cc-lb-v3.0.0...HEAD
+[Unreleased]: https://github.com/isac322/cc-lb/compare/cc-lb-v3.1.0...HEAD
+[3.1.0]: https://github.com/isac322/cc-lb/compare/cc-lb-v3.0.0...cc-lb-v3.1.0
 [3.0.0]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.2.1...cc-lb-v3.0.0
 [2.2.1]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.2.0...cc-lb-v2.2.1
 [2.2.0]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.1.0...cc-lb-v2.2.0
