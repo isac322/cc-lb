@@ -561,7 +561,8 @@ jobs:
           if-no-files-found: error
 
   # Never part of a publishing run: a missing runner must not stop a release.
-  # Every release pull request changes Cargo.toml, so it runs there.
+  # Every release pull request changes Cargo.toml, so it runs there, and
+  # release-server.yml runs the published binary after the release is public.
   smoke_macos_arm64:
     name: smoke test (aarch64-apple-darwin)
     needs: [validate, build]

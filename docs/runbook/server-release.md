@@ -30,6 +30,8 @@ On the release PR, `verify server release artifacts` builds the release notes, s
 
 After merge, `release-server` verifies that the workspace version changed and invokes release-plz. Release-plz creates immutable tag `cc-lb-vX.Y.Z` and a draft GitHub Release. Separate GHA jobs then run in parallel from that tag: `publish-docker` (followed by `publish-chart`) and `publish-auth-cli` (builds 5 platform archives + `SHA256SUMS.txt` and attaches them to the draft Release), and finally `publish-release` prepends the changelog and un-drafts the Release.
 
+After the Release is public, `smoke test published cc-lb-auth (aarch64-apple-darwin)` installs the published arm64 binary and runs it. If only this job failed or was cancelled, the release is complete and `resume` does not apply. Run the installer below on an Apple silicon Mac instead. If the binary does not run, cut the next patch version.
+
 Stable versions publish immutable Docker tag `X.Y.Z`. Moving tags `X.Y` and `X` update only if this is the newest published stable server release for that prefix. Prereleases publish only their exact tag.
 
 ## Development image
