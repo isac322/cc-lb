@@ -136,6 +136,9 @@ pub struct SseDecoder {
     max_block_bytes: usize,
     /// Start of the next unparsed line inside `pending`.
     scan_from: usize,
+    /// End of the pending bytes already searched for a line terminator, so a
+    /// long line is not searched again with every chunk.
+    searched_to: usize,
     /// Stream start not yet checked for a UTF-8 BOM.
     bom_pending: bool,
     /// Previous block ended with a lone `\r` at chunk end; absorb a following `\n`.
@@ -157,6 +160,7 @@ impl SseDecoder {
             pending: BytesMut::new(),
             max_block_bytes,
             scan_from: 0,
+            searched_to: 0,
             bom_pending: true,
             swallow_lf: false,
             swallowed_lf_pending: false,
@@ -206,12 +210,15 @@ impl SseDecoder {
                 }
                 self.swallow_lf = false;
             }
-            let rest = self.pending.get(self.scan_from..).unwrap_or(&[]);
+            let search_from = self.scan_from.max(self.searched_to);
+            let rest = self.pending.get(search_from..).unwrap_or(&[]);
             let Some(offset) = rest.iter().position(|b| matches!(b, b'\r' | b'\n')) else {
+                self.searched_to = self.pending.len();
                 return self.need_more();
             };
-            let line_end = self.scan_from + offset;
-            let line_empty = offset == 0;
+            let line_end = search_from + offset;
+            self.searched_to = line_end;
+            let line_empty = line_end == self.scan_from;
             let next = match self.pending.get(line_end) {
                 Some(b'\r') => match self.pending.get(line_end + 1) {
                     Some(b'\n') => line_end + 2,
@@ -278,6 +285,7 @@ impl SseDecoder {
     fn dispatch(&mut self, block_end: usize) -> SseBlock {
         let raw = self.pending.split_to(block_end).freeze();
         self.scan_from = 0;
+        self.searched_to = 0;
         self.swallowed_lf_pending = false;
         let event_type = self.event_type.take();
         let last_event_id = self.last_event_id.take();
@@ -338,6 +346,7 @@ impl SseDecoder {
         if self.swallowed_lf_pending && self.pending.as_ref() == b"\n" {
             self.pending.clear();
             self.scan_from = 0;
+            self.searched_to = 0;
             self.swallowed_lf_pending = false;
             Some(Bytes::from_static(b"\n"))
         } else {
@@ -351,6 +360,7 @@ impl SseDecoder {
     pub fn clear(&mut self) {
         self.pending.clear();
         self.scan_from = 0;
+        self.searched_to = 0;
         self.swallow_lf = false;
         self.swallowed_lf_pending = false;
         self.data_ranges.clear();
@@ -596,6 +606,26 @@ event: a\r\nevent: b\r\ndata: x\r\n\n: c\r\n\r\ndata: y\n\r\ndata: tail";
             raw.extend_from_slice(&tail);
         }
         (summary, raw)
+    }
+
+    #[test]
+    fn every_split_of_each_line_ending_gives_the_same_events() {
+        for ending in ["\n", "\r", "\r\n"] {
+            let input = "event: a\ndata: one\ndata: two\n\n: c\n\ndata: three\n\ndata: tail"
+                .replace('\n', ending);
+            let input = input.as_bytes();
+            let whole = summarize(&[input]);
+            let events: Vec<_> = whole.0.iter().filter(|block| block.0).collect();
+            assert_eq!(events.len(), 2, "{ending:?}");
+            assert_eq!(events[0].2, b"one\ntwo", "{ending:?}");
+            assert_eq!(whole.1, input, "{ending:?}");
+            for cut in 0..=input.len() {
+                let (head, tail) = input.split_at(cut);
+                assert_eq!(summarize(&[head, tail]), whole, "{ending:?} at {cut}");
+            }
+            let bytes: Vec<_> = input.chunks(1).collect();
+            assert_eq!(summarize(&bytes), whole, "{ending:?} by byte");
+        }
     }
 
     proptest! {

@@ -5,7 +5,7 @@ use http::{HeaderValue, Response, StatusCode};
 use serde_json::{Map, Value, json};
 
 use crate::builtin_filters::subscription_preference::ExhaustedSubscriptionPool;
-use crate::provider_capability::ProviderCapability;
+use crate::provider_capability::{ProviderCapability, is_gemini_interactions_path};
 pub fn anthropic_error_body(error_type: &str, message: &str) -> Bytes {
     cc_lb_providers::builtin_provider_registry()
         .for_wire_provider(cc_lb_domain::Provider::Anthropic)
@@ -50,6 +50,9 @@ pub(crate) fn provider_error_body(
         ProviderCapability::MuseMessages | ProviderCapability::MuseCountTokens
     ) {
         return cc_lb_provider_muse::format_messages_error_body(request);
+    }
+    if capability.is_interactions() {
+        return cc_lb_provider_gemini::format_interactions_error_body(request);
     }
     cc_lb_providers::builtin_provider_registry()
         .for_wire_provider(capability.provider())
@@ -124,16 +127,16 @@ pub fn provider_route_error_response(
     error_type: &str,
     message: &str,
 ) -> Response<Body> {
-    if provider == cc_lb_domain::Provider::Muse && crate::muse::is_messages_path(path) {
-        return provider_error_response(
-            ProviderCapability::MuseMessages,
-            status,
-            error_type,
-            message,
-            None,
-        );
-    }
-    provider_scope_error_response(provider, status, error_type, message)
+    let capability = match provider {
+        cc_lb_domain::Provider::Muse if crate::muse::is_messages_path(path) => {
+            ProviderCapability::MuseMessages
+        }
+        cc_lb_domain::Provider::Gemini if is_gemini_interactions_path(path) => {
+            ProviderCapability::GeminiInteractions
+        }
+        _ => return provider_scope_error_response(provider, status, error_type, message),
+    };
+    provider_error_response(capability, status, error_type, message, None)
 }
 
 pub(crate) fn provider_error_response_with_retry_after(

@@ -616,6 +616,20 @@ async fn gemini_http_timeouts_emit_deadline_exceeded_json_while_controls_hold() 
 }
 
 #[tokio::test]
+async fn an_interaction_timeout_uses_the_interactions_error_shape() -> TestResult<()> {
+    let harness = Harness::new(ProviderMode::Held).await?;
+    let response = harness
+        .send(harness.post("/gemini/v1beta/interactions", true)?)
+        .await?;
+    assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        response.json(),
+        json!({"error": {"message": "request timed out", "code": "deadline_exceeded"}})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn gemini_live_unsupported_uri_persists_operation_not_supported_row() -> TestResult<()> {
     let harness = Harness::new(ProviderMode::Fast).await?;
     let response = harness

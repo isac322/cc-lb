@@ -438,6 +438,17 @@ pub enum JobInput {
     Unbounded,
 }
 
+/// How an admission relates to the token and cost limits.
+#[derive(Clone, Copy)]
+enum AdmittedWork {
+    /// Measured usage replaces the estimate later.
+    Estimated,
+    /// The estimate is the final charge.
+    Job(JobInput),
+    /// The operation spends nothing, so these limits do not apply to it.
+    None,
+}
+
 /// One amount of session work, in the units that limits count.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SessionAmounts {
@@ -724,7 +735,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
-            None,
+            AdmittedWork::Estimated,
         )?;
         let caps = self.compute_admission_caps(
             plan.durable_usage.as_ref(),
@@ -811,7 +822,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
-            None,
+            AdmittedWork::Estimated,
         )
         .await
     }
@@ -838,7 +849,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
-            None,
+            AdmittedWork::Estimated,
         )
         .await
     }
@@ -869,7 +880,30 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
-            Some(job),
+            AdmittedWork::Job(job),
+        )
+        .await
+    }
+
+    /// Reserve for an operation that spends no tokens and costs nothing, such
+    /// as reading a stored object. Token and cost limits do not apply to it,
+    /// even when they are exceeded; request and concurrency limits do.
+    pub async fn reserve_async_without_work(
+        self: &Arc<Self>,
+        view: &PrincipalView,
+        record: &StoredApiKeyRecord,
+        principal_id: &str,
+    ) -> Result<Reservation, RejectReason> {
+        self.reserve_async_inner(
+            view,
+            record,
+            principal_id,
+            "",
+            false,
+            Some(0),
+            0,
+            Some(0),
+            AdmittedWork::None,
         )
         .await
     }
@@ -885,7 +919,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
-        job: Option<JobInput>,
+        work: AdmittedWork,
     ) -> Result<Reservation, RejectReason> {
         let plan = self.prepare_reservation_plan(
             view,
@@ -896,7 +930,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
-            job,
+            work,
         )?;
         if let Some(state) = plan.durable_usage.as_ref()
             && !plan.planned_rolling.is_empty()
@@ -983,10 +1017,14 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
-        job: Option<JobInput>,
+        work: AdmittedWork,
     ) -> Result<ReservationPlan, RejectReason> {
         let now_sec = unix_secs(self.inner.clock.now());
         let key_id = key_id_for(record);
+        let job = match work {
+            AdmittedWork::Job(job) => Some(job),
+            AdmittedWork::Estimated | AdmittedWork::None => None,
+        };
 
         match view.principal_status(principal_id) {
             PrincipalStatus::Missing => return Err(RejectReason::PrincipalMissing),
@@ -1100,6 +1138,9 @@ impl LimitEngine {
         let mut planned_rolling = Vec::new();
         let mut concurrent_caps = Vec::new();
         for limit in &effective_limits {
+            if matches!(work, AdmittedWork::None) && counts_work(limit.kind) {
+                continue;
+            }
             match limit.kind {
                 LimitKind::Requests => planned_rolling.push((*limit, 1)),
                 LimitKind::OutputTokens => {
@@ -1386,7 +1427,7 @@ impl LimitEngine {
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
-            None,
+            AdmittedWork::Estimated,
         )?;
         let caps = self.compute_admission_caps(
             plan.durable_usage.as_ref(),
@@ -3665,6 +3706,61 @@ mod tests {
         assert!(matches!(
             engine.reserve(&view, &record, "missing-principal", "", Some(0), 0, Some(0)),
             Err(RejectReason::PrincipalMissing)
+        ));
+    }
+
+    #[tokio::test]
+    async fn work_free_operations_skip_only_token_and_cost_limits() {
+        let engine = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(cc_lb_clock::SystemClock),
+        );
+        let limit = |kind, cap_micros| Limit {
+            kind,
+            window_secs: 3_600,
+            cap_micros,
+        };
+        let view = PrincipalView::for_tests(
+            "principal-a",
+            true,
+            Vec::new(),
+            vec![
+                limit(LimitKind::InputTokens, 10),
+                limit(LimitKind::OutputTokens, 10),
+                limit(LimitKind::TotalTokens, 10),
+                limit(LimitKind::CostUsd, 10),
+                limit(LimitKind::Requests, 3),
+                limit(LimitKind::Concurrent, 1),
+            ],
+            HashMap::new(),
+        );
+        let record = StoredApiKeyRecord {
+            index_hash: [9; 32],
+            ..Default::default()
+        };
+        let work_free = || engine.reserve_async_without_work(&view, &record, "principal-a");
+        let spent = engine
+            .reserve(&view, &record, "principal-a", "", Some(1), 1, Some(1))
+            .expect("the first request is admitted");
+        engine.reconcile(spent, 50, 50, Some(50));
+        assert!(
+            engine
+                .reserve(&view, &record, "principal-a", "", Some(0), 0, Some(0))
+                .is_err(),
+            "every other operation is refused over the caps"
+        );
+
+        let held = work_free().await.expect("admitted over the caps");
+        assert!(matches!(
+            work_free().await,
+            Err(RejectReason::ConcurrentRateLimit)
+        ));
+        assert!(engine.commit_reserved_by_id(held.id()));
+        let last = work_free().await.expect("one request is left");
+        assert!(engine.commit_reserved_by_id(last.id()));
+        assert!(matches!(
+            work_free().await,
+            Err(RejectReason::RequestsRateLimit)
         ));
     }
 

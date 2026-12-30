@@ -41,6 +41,8 @@ pub enum RequestKind {
     GeminiGenerateContent,
     GeminiCachedContentsCreate,
     GeminiCountTokens,
+    GeminiInteractions,
+    GeminiInteractionResource,
     AnthropicModels,
     AnthropicComplete,
     OpenaiResponsesInputTokens,
@@ -172,6 +174,8 @@ impl RequestKind {
             Self::GeminiGenerateContent => ProviderCapability::GeminiGenerateContent,
             Self::GeminiCachedContentsCreate => ProviderCapability::GeminiCachedContentsCreate,
             Self::GeminiCountTokens => ProviderCapability::GeminiCountTokens,
+            Self::GeminiInteractions => ProviderCapability::GeminiInteractions,
+            Self::GeminiInteractionResource => ProviderCapability::GeminiInteractionResource,
             Self::AnthropicModels => ProviderCapability::AnthropicModels,
             Self::AnthropicComplete => ProviderCapability::AnthropicComplete,
             Self::OpenaiResponsesInputTokens => ProviderCapability::OpenaiResponsesInputTokens,
@@ -240,6 +244,8 @@ impl From<ProviderCapability> for RequestKind {
             ProviderCapability::GeminiGenerateContent => Self::GeminiGenerateContent,
             ProviderCapability::GeminiCachedContentsCreate => Self::GeminiCachedContentsCreate,
             ProviderCapability::GeminiCountTokens => Self::GeminiCountTokens,
+            ProviderCapability::GeminiInteractions => Self::GeminiInteractions,
+            ProviderCapability::GeminiInteractionResource => Self::GeminiInteractionResource,
             ProviderCapability::AnthropicModels => Self::AnthropicModels,
             ProviderCapability::AnthropicComplete => Self::AnthropicComplete,
             ProviderCapability::OpenaiResponses => Self::OpenaiResponses,
@@ -1150,6 +1156,8 @@ fn upstream_affinity_bindings(
     // Anthropic containers and stored Responses objects can outlive the
     // fallback affinity TTL. Fallback-only keys (including reasoning) cannot.
     const PROVIDER_STATE_RETENTION_SECS: u64 = 30 * 86_400;
+    /// Google keeps an interaction of a paid project for 55 days.
+    const INTERACTION_RETENTION_SECS: u64 = 55 * 86_400;
     /// 9999-12-31T23:59:59Z. A missing expiry means the fallback TTL, so
     /// resources that last until deletion carry this one instead.
     const NO_EXPIRY_UNIX_SECS: u64 = 253_402_300_799;
@@ -1174,6 +1182,10 @@ fn upstream_affinity_bindings(
                         Some(durable_expiry)
                     }
                     UpstreamAffinityKind::GeminiCachedContent => cached_content_expiry,
+                    UpstreamAffinityKind::GeminiInteractionId => Some(
+                        now_unix_secs
+                            .saturating_add(context.ttl_secs.max(INTERACTION_RETENTION_SECS)),
+                    ),
                     // Meta keeps a video for 30 days after it finishes; the
                     // extra day covers the render.
                     UpstreamAffinityKind::MuseVideoId => {

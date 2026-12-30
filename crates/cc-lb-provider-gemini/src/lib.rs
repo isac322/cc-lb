@@ -102,6 +102,20 @@ impl ProviderAdapter for GeminiProviderAdapter {
     }
 }
 
+/// Formats the envelope of the Interactions API, whose `code` is a string.
+pub fn format_interactions_error_body(req: ErrorFormatRequest<'_>) -> Bytes {
+    let code = match req.status {
+        StatusCode::BAD_REQUEST => "invalid_request".to_owned(),
+        StatusCode::PAYLOAD_TOO_LARGE => "request_too_large".to_owned(),
+        status => gemini_status_str(status).to_ascii_lowercase(),
+    };
+    let mut error = json!({"message": req.message, "code": code});
+    if let Some(limit_kind) = req.limit_kind {
+        error["limit_kind"] = json!(limit_kind);
+    }
+    Bytes::from(json!({"error": error}).to_string())
+}
+
 fn gemini_status_str(status: StatusCode) -> &'static str {
     match status {
         StatusCode::BAD_REQUEST => "INVALID_ARGUMENT",

@@ -86,6 +86,31 @@ impl ParsedSseFrame {
             .and_then(|name| std::str::from_utf8(name).ok())
     }
 
+    /// The JSON `event_type` field of an Interactions API event, falling back
+    /// to the `event:` field.
+    pub(crate) fn interaction_event_type(&self) -> Option<&str> {
+        if let SsePayload::Json(value) = &self.payload
+            && let Some(kind) = value.get("event_type").and_then(Value::as_str)
+        {
+            return Some(kind);
+        }
+        self.event_name()
+            .and_then(|name| std::str::from_utf8(name).ok())
+    }
+
+    /// The outcome of a finished interaction: whether the provider reports it
+    /// as failed. `None` for every other event. `[DONE]` proves nothing.
+    pub(crate) fn finished_interaction_failed(&self) -> Option<bool> {
+        let SsePayload::Json(value) = &self.payload else {
+            return None;
+        };
+        if self.interaction_event_type() != Some("interaction.completed") {
+            return None;
+        }
+        let interaction = value.get("interaction")?.as_object()?;
+        Some(interaction.get("status").and_then(Value::as_str) == Some("failed"))
+    }
+
     /// JSON value, `None` for `[DONE]`/empty data, error for invalid data.
     pub(crate) fn value(&self) -> Result<Option<&Value>, SseEventParseError> {
         match &self.payload {

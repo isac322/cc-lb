@@ -128,7 +128,8 @@ pub use lifecycle::{
 pub use muse::{is_muse_code_client, is_muse_http_route};
 #[cfg(not(loom))]
 pub use provider_capability::{
-    is_forwardable_path, is_unscoped_gemini_http_route, is_xai_http_route,
+    is_forwardable_path, is_gemini_interactions_path, is_unscoped_gemini_http_route,
+    is_xai_http_route,
 };
 #[cfg(not(loom))]
 pub use subscription_quota_events::{SubscriptionQuotaEnqueueError, SubscriptionQuotaSink};

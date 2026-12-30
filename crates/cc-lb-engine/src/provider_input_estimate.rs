@@ -62,6 +62,8 @@ enum Position {
     GeminiFunctionPart,
     ImageUrl,
     GeminiMediaSource,
+    /// Interaction input: content, or a step that holds content.
+    Interaction,
     Payload,
 }
 
@@ -89,6 +91,7 @@ pub(crate) fn estimate_provider_input(
 ) -> Option<ProviderInputEstimate> {
     let capability = capability?;
     let embedding = capability == ProviderCapability::GeminiEmbedContent;
+    let interaction = capability == ProviderCapability::GeminiInteractions;
     let (contract, responses, chat, gemini) = match capability {
         ProviderCapability::OpenaiResponses
         | ProviderCapability::OpenaiResponsesCompact
@@ -122,6 +125,7 @@ pub(crate) fn estimate_provider_input(
         ProviderCapability::GeminiGenerateContent
         | ProviderCapability::GeminiCountTokens
         | ProviderCapability::GeminiCachedContentsCreate
+        | ProviderCapability::GeminiInteractions
         | ProviderCapability::GeminiEmbedContent => (Contract::Gemini, false, false, true),
         _ => return None,
     };
@@ -149,6 +153,7 @@ pub(crate) fn estimate_provider_input(
         let position = match key {
             "messages" if chat => Position::Messages,
             "input" if responses => Position::Responses,
+            "input" if interaction => Position::Interaction,
             _ => Position::Generic,
         };
         if let Some(selected) = value.get(key) {
@@ -202,6 +207,17 @@ pub(crate) fn gemini_search_requested(value: &Value) -> bool {
         .filter_map(Value::as_object)
         .flatten()
         .any(|(name, config)| is_search_tool(name) && !config.is_null())
+}
+
+/// Like [`gemini_search_requested`], for a tool list that names each `type`.
+pub(crate) fn interaction_search_requested(value: &Value) -> bool {
+    value
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool.get("type").and_then(Value::as_str))
+        .any(is_search_tool)
 }
 
 fn is_search_tool(name: &str) -> bool {
@@ -401,6 +417,22 @@ impl Estimator<'_> {
         }
     }
 
+    /// Returns whether `content` is an image or audio clip with its own estimate.
+    fn add_interaction_media(&mut self, content: &Value, kind: Option<&str>) -> bool {
+        let data = content.get("data").and_then(Value::as_str);
+        match kind {
+            Some("image") => {
+                self.add_image(content.get("resolution"), data.and_then(dimensions_base64));
+            }
+            Some("audio") => {
+                let mime = source_mime(content).unwrap_or_default();
+                self.add_audio(data.map(|data| audio::inline_millis(data, mime)), None);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn walk(&mut self, value: &Value, position: Position) {
         if self.exhausted() {
             return;
@@ -425,6 +457,7 @@ impl Estimator<'_> {
                     Position::GeminiContents => Position::GeminiContent,
                     Position::GeminiParts => Position::GeminiPart,
                     Position::GeminiFunctionParts => Position::GeminiFunctionPart,
+                    Position::Interaction => Position::Interaction,
                     _ => Position::Generic,
                 };
                 for item in items {
@@ -457,6 +490,8 @@ impl Estimator<'_> {
                     };
                     self.add_image(detail, dimensions);
                 }
+                let interaction_media = matches!(position, Position::Interaction)
+                    && self.add_interaction_media(value, native_type);
                 for (key, child) in fields {
                     if self.exhausted() {
                         break;
@@ -470,6 +505,22 @@ impl Estimator<'_> {
                             }
                         }
                         _ if response_image && key == "file_id" => Position::Payload,
+                        Position::Interaction
+                            if interaction_media && matches!(key.as_str(), "data" | "uri") =>
+                        {
+                            Position::Payload
+                        }
+                        // Google counts a replayed thought by its tokens, not
+                        // by the length of its signature.
+                        Position::Interaction if key == "signature" => Position::Payload,
+                        Position::Interaction
+                            if child.is_array()
+                                && (key == "content"
+                                    || (key == "result"
+                                        && native_type == Some("function_result"))) =>
+                        {
+                            Position::Interaction
+                        }
                         Position::ImageUrl if key == "url" => Position::Payload,
                         Position::Message if key == "content" && child.is_array() => {
                             Position::ChatParts

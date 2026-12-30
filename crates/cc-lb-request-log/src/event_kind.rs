@@ -136,6 +136,8 @@ impl RequestEventKind {
             | "/v1/images/variations"
             | "/v1beta/openai/images/generations" => Self::Images,
             "/v1/alpha/search" => Self::CodexAuxiliary,
+            // Operations on a stored interaction stay `Other`: they generate nothing.
+            "/v1beta/interactions" | "/v1/interactions" => Self::GeminiGenerateContent,
             p if p == "/v1beta/models"
                 || p.starts_with("/v1beta/models/") && !p.contains(':')
                 || p == "/v1beta/openai/models"
@@ -274,6 +276,16 @@ mod tests {
             ("/v1/live", RequestEventKind::OpenaiResponses),
             ("/v1/live/rtc_123", RequestEventKind::OpenaiResponses),
             ("/openai/v1/live/rtc_123", RequestEventKind::OpenaiResponses),
+            (
+                "/gemini/v1beta/interactions",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            ("/v1/interactions", RequestEventKind::GeminiGenerateContent),
+            ("/v1beta/interactions/v1_abc", RequestEventKind::Other),
+            (
+                "/v1beta/interactions/v1_abc/cancel",
+                RequestEventKind::Other,
+            ),
             (
                 "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
                 RequestEventKind::GeminiGenerateContent,

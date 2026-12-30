@@ -3,7 +3,9 @@ mod gemini;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use crate::provider_capability::{ProviderCapability, safe_openai_resource_path};
+use crate::provider_capability::{
+    ProviderCapability, gemini_interaction_id, safe_openai_resource_path,
+};
 use crate::sse_frame::ParsedSseFrame;
 use crate::usage_decoder::decode_full_body;
 use cc_lb_storage_api::{UpstreamAffinityKey, UpstreamAffinityKind};
@@ -103,7 +105,9 @@ pub(crate) fn request_observes_response_affinity(
         | ProviderCapability::XaiResponsesCompact
         | ProviderCapability::XaiVideos
         | ProviderCapability::MuseResponses => true,
-        ProviderCapability::GeminiCachedContentsCreate => true,
+        ProviderCapability::GeminiCachedContentsCreate | ProviderCapability::GeminiInteractions => {
+            true
+        }
         _ => false,
     }
 }
@@ -155,6 +159,7 @@ pub(crate) fn extract_request_affinity_keys_with_scope(
         | ProviderCapability::GeminiCachedContentsCreate => {
             collector.gemini_references(capability, value)?;
         }
+        ProviderCapability::GeminiInteractions => collector.interaction_references(value)?,
         ProviderCapability::GeminiOpenaiChatCompletions => {
             collector.reference(
                 UpstreamAffinityKind::GeminiCachedContent,
@@ -302,8 +307,9 @@ pub(crate) fn live_handle_affinity_key(
 
 /// Build the affinity key a resource path names: the realtime call a hangup
 /// targets, the response a stored-response operation reads, the video
-/// request a video poll targets, or the Muse resource a route names. Returns `None` for every other operation or for
-/// a malformed id segment.
+/// request a video poll targets, or the Gemini interaction or Muse resource a
+/// route names. Returns `None` for every other operation or for a malformed id
+/// segment.
 pub(crate) fn path_affinity_key(
     capability: ProviderCapability,
     path: &str,
@@ -318,6 +324,10 @@ pub(crate) fn path_affinity_key(
         ProviderCapability::OpenaiStoredResponse => (
             UpstreamAffinityKind::OpenaiResponseId,
             path.strip_prefix("/v1/responses/")?.split('/').next()?,
+        ),
+        ProviderCapability::GeminiInteractionResource => (
+            UpstreamAffinityKind::GeminiInteractionId,
+            gemini_interaction_id(path)?,
         ),
         ProviderCapability::XaiVideoPoll => (
             UpstreamAffinityKind::XaiVideoRequest,
@@ -405,6 +415,12 @@ pub(crate) fn extract_response_affinity_keys(
                 value.get("request_id"),
             )?;
         }
+        // Google leaves the ID out of an interaction it does not store.
+        ProviderCapability::GeminiInteractions => {
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                collector.push(UpstreamAffinityKind::GeminiInteractionId, id)?;
+            }
+        }
         ProviderCapability::GeminiCachedContentsCreate => {
             let name = value
                 .get("name")
@@ -453,6 +469,8 @@ pub(crate) struct SseAffinityExtractor {
     /// Input JSON received so far for each open Muse server tool call, by
     /// content block index.
     muse_tool_inputs: HashMap<u64, String>,
+    /// The interaction the stream creates, once an event has named it.
+    interaction_id: Option<[u8; 32]>,
 }
 
 impl SseAffinityExtractor {
@@ -462,6 +480,9 @@ impl SseAffinityExtractor {
         event: &ParsedSseFrame,
         principal_id: &str,
     ) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
+        if capability == ProviderCapability::GeminiInteractions {
+            return self.created_interaction(event, principal_id);
+        }
         let mut extracted =
             extract_response_affinity_keys_from_sse_event(capability, event, principal_id)?;
         if capability == ProviderCapability::MuseMessages
@@ -475,6 +496,42 @@ impl SseAffinityExtractor {
             extracted.keys.append(&mut collector.keys);
         }
         Ok(extracted)
+    }
+
+    /// The interaction ID in the first event that carries it, whichever event
+    /// that is. A stream that names another one cannot be bound safely.
+    fn created_interaction(
+        &mut self,
+        event: &ParsedSseFrame,
+        principal_id: &str,
+    ) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
+        let mut collector = KeyCollector::new(ProviderCapability::GeminiInteractions, principal_id);
+        let Some(value) = event
+            .value()
+            .map_err(|_| UpstreamAffinityExtractionError::InvalidSseData)?
+        else {
+            return Ok(ResponseAffinityKeys::default());
+        };
+        let nested = value
+            .get("interaction")
+            .and_then(|interaction| interaction.get("id"));
+        for id in [nested, value.get("interaction_id")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            let digest = Sha256::digest(id.as_bytes()).into();
+            match self.interaction_id {
+                None => {
+                    self.interaction_id = Some(digest);
+                    collector.push_digest(UpstreamAffinityKind::GeminiInteractionId, digest)?;
+                }
+                Some(known) if known == digest => {}
+                Some(_) => return Err(UpstreamAffinityExtractionError::InvalidResponseAffinity),
+            }
+        }
+        Ok(collector.into_response_keys())
     }
 
     fn finished_muse_tool_input(&mut self, event: &ParsedSseFrame) -> Option<Value> {

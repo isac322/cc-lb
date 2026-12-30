@@ -554,6 +554,15 @@ pub(super) fn is_semantic_content_frame(
                     })
                 })
         }
+        crate::provider_capability::UsageShape::GeminiInteractions => value
+            .filter(|_| event.interaction_event_type() == Some("step.delta"))
+            .and_then(|value| value.get("delta"))
+            .is_some_and(|delta| {
+                ["text", "data", "uri", "arguments"]
+                    .into_iter()
+                    .any(|field| non_empty_string(delta.get(field)))
+                    || non_empty_string(delta.pointer("/content/text"))
+            }),
         _ => false,
     }
 }
@@ -613,6 +622,13 @@ pub(crate) fn sse_event_completes_response(
         | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions => {
             event.is_done() || event.has_finished_choices()
+        }
+        crate::provider_capability::UsageShape::GeminiInteractions => {
+            event.finished_interaction_failed() == Some(false)
+        }
+        // A replayed interaction ends like a new one but reports no usage.
+        crate::provider_capability::UsageShape::None if capability.is_interactions() => {
+            event.finished_interaction_failed() == Some(false)
         }
         crate::provider_capability::UsageShape::GeminiGenerateContent
         | crate::provider_capability::UsageShape::GeminiEmbed
@@ -688,6 +704,7 @@ pub(super) fn keepalive_http_end_is_terminal(
             crate::provider_capability::UsageShape::OpenaiChatCompletions
                 | crate::provider_capability::UsageShape::XaiChatCompletions
                 | crate::provider_capability::UsageShape::OpenaiCompletions
+                | crate::provider_capability::UsageShape::GeminiInteractions
         ) && finished_choices_seen)
         || matches!(
             capability.usage_shape(),
@@ -705,7 +722,8 @@ pub(super) fn keepalive_http_end_is_terminal(
 }
 
 /// JSON `type` of the provider's terminal success SSE event, used by the #663
-/// accept-with-warning path. Gemini streams have no terminal event.
+/// accept-with-warning path. Interactions name it `event_type`. Gemini
+/// `streamGenerateContent` has no terminal event.
 pub(super) const fn semantic_terminal_event_type(
     capability: ProviderCapability,
 ) -> Option<&'static str> {
@@ -715,6 +733,10 @@ pub(super) const fn semantic_terminal_event_type(
         crate::provider_capability::UsageShape::OpenaiResponses
         | crate::provider_capability::UsageShape::XaiResponses
         | crate::provider_capability::UsageShape::MuseResponses => Some("response.completed"),
+        crate::provider_capability::UsageShape::GeminiInteractions => Some("interaction.completed"),
+        crate::provider_capability::UsageShape::None if capability.is_interactions() => {
+            Some("interaction.completed")
+        }
         crate::provider_capability::UsageShape::OpenaiChatCompletions
         | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions
@@ -761,8 +783,11 @@ pub(super) fn observe_sse_terminal_event(
         && semantic_event_type.is_some_and(|event_type| {
             event_type == "response.completed" || event_type == "response.incomplete"
         });
+    let interaction_stop =
+        capability.is_interactions() && sse_event_completes_response(capability, event);
     *semantic_message_stop_seen |= event_name_terminal
         || response_terminal_type
+        || interaction_stop
         || semantic_terminal_event_type(capability)
             .is_some_and(|terminal| semantic_event_type == Some(terminal));
     let response_failed_stop = responses_wire
@@ -808,6 +833,7 @@ pub(super) fn observe_sse_terminal_event(
             || response_terminal_type
             || response_failed_stop
             || openai_chat_stop
+            || interaction_stop
             || gemini_stop)
             && message_stop_at.is_none())
     {
@@ -884,6 +910,20 @@ pub(super) fn observe_sse_lifecycle_markers(
                 {
                     *content_block_start_at = Some(now);
                 }
+            }
+        }
+        crate::provider_capability::UsageShape::GeminiInteractions => {
+            match event.interaction_event_type() {
+                Some("interaction.created") if message_start_at.is_none() => {
+                    *message_start_at = Some(now);
+                    if let Some(guard) = downstream_drop_guard {
+                        guard.set_keepalive_anchor_at(now);
+                    }
+                }
+                Some("step.start") if content_block_start_at.is_none() => {
+                    *content_block_start_at = Some(now);
+                }
+                _ => {}
             }
         }
         crate::provider_capability::UsageShape::GeminiGenerateContent => {

@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Back up the database before you upgrade.** This version adds a migration on SQLite and PostgreSQL that cannot be reversed, and 3.0.0 does not start on an upgraded database. See [Upgrading](docs/runtime-management.md#upgrading).
+
+### Added
+
+- Gemini Interactions API for Gemini API-key upstreams, including Lyria music: `POST /gemini/v1beta/interactions`, with or without streaming, and `GET`, `DELETE` and `cancel` for one interaction, also under `/gemini/v1`. A stored interaction stays with the upstream and the principal that created it, so an ID created outside cc-lb is refused: `400` in a new interaction, `404` in the path. Only a new interaction is billed; Lyria costs its flat fee for each turn that returns audio. Not supported: `background`, `agent`, listing interactions, and Vertex AI or Gemini subscription upstreams.
+
+### Changed
+
+- Streams whose events hold megabytes on one line, such as generated images, music and other audio, use far less CPU. cc-lb no longer searches the whole pending event again for every chunk it receives.
+
 ## [3.0.0] - 2026-12-30
 
 ### Breaking

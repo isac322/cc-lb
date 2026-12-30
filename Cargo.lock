@@ -944,6 +944,7 @@ dependencies = [
  "cc-lb-observability",
  "cc-lb-oidc",
  "cc-lb-pricing",
+ "cc-lb-provider-gemini",
  "cc-lb-provider-muse",
  "cc-lb-provider-spi",
  "cc-lb-provider-xai",

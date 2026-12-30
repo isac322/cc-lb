@@ -38,7 +38,7 @@ fn api_session(
                     .flatten()
             }),
         XaiChatCompletions => header_identity(headers, "x-grok-conv-id"),
-        GeminiGenerateContent | GeminiCountTokens => {
+        GeminiGenerateContent | GeminiCountTokens | GeminiInteractions => {
             header_identity(headers, "x-client-session-id").or_else(|| {
                 body.and_then(gemini_body_session_identity)
                     .map(|(value, _)| value)

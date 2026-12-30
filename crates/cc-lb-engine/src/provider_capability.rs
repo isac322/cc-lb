@@ -1,6 +1,8 @@
 use cc_lb_domain::Provider;
 use http::Method;
 use percent_encoding::{percent_decode, percent_decode_str};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 /// Provider operations that may be routed across credentials and upstreams.
@@ -14,6 +16,10 @@ pub(crate) enum ProviderCapability {
     GeminiGenerateContent,
     GeminiCountTokens,
     GeminiCachedContentsCreate,
+    /// Creates a Gemini interaction, which is one billed model turn.
+    GeminiInteractions,
+    /// Reads, cancels or deletes an interaction that was already billed.
+    GeminiInteractionResource,
     AnthropicModels,
     AnthropicComplete,
     OpenaiResponsesInputTokens,
@@ -99,6 +105,7 @@ pub(crate) enum UsageShape {
     MuseVideo,
     MuseTranscribe,
     GeminiGenerateContent,
+    GeminiInteractions,
     GeminiEmbed,
     None,
 }
@@ -129,6 +136,8 @@ impl ProviderCapability {
             Self::GeminiGenerateContent
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
+            | Self::GeminiInteractions
+            | Self::GeminiInteractionResource
             | Self::GeminiEmbedContent
             | Self::GeminiPredict
             | Self::GeminiModels
@@ -164,6 +173,14 @@ impl ProviderCapability {
             | Self::Muse3dGeneration
             | Self::Muse3dJob => Provider::Muse,
         }
+    }
+
+    /// The Interactions API has its own error envelope and stream events.
+    pub(crate) const fn is_interactions(self) -> bool {
+        matches!(
+            self,
+            Self::GeminiInteractions | Self::GeminiInteractionResource
+        )
     }
 
     pub(crate) const fn is_chat_completions_wire(self) -> bool {
@@ -222,6 +239,7 @@ impl ProviderCapability {
             Self::GeminiGenerateContent
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
+            | Self::GeminiInteractions
             | Self::GeminiEmbedContent
             | Self::GeminiPredict => WireFamily::GeminiNative,
             Self::AnthropicModels
@@ -232,7 +250,8 @@ impl ProviderCapability {
             | Self::XaiImageModels
             | Self::MuseModels
             | Self::MuseStatus
-            | Self::MuseClientModels => WireFamily::None,
+            | Self::MuseClientModels
+            | Self::GeminiInteractionResource => WireFamily::None,
         }
     }
 
@@ -262,6 +281,8 @@ impl ProviderCapability {
             | Self::GeminiGenerateContent
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
+            | Self::GeminiInteractions
+            | Self::GeminiInteractionResource
             | Self::GeminiEmbedContent
             | Self::GeminiPredict
             | Self::GeminiModels
@@ -319,6 +340,7 @@ impl ProviderCapability {
             | Self::OpenaiAudio
             | Self::OpenaiImages
             | Self::GeminiGenerateContent
+            | Self::GeminiInteractions
             | Self::GeminiEmbedContent
             | Self::GeminiPredict
             | Self::GeminiOpenaiChatCompletions
@@ -347,6 +369,7 @@ impl ProviderCapability {
             | Self::OpenaiCodexAuxiliary
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
+            | Self::GeminiInteractionResource
             | Self::GeminiModels
             | Self::GeminiOpenaiModels
             | Self::XaiVideoPoll
@@ -386,6 +409,7 @@ impl ProviderCapability {
             Self::OpenaiImages => UsageShape::OpenaiImages,
             Self::XaiImages => UsageShape::XaiImages,
             Self::GeminiGenerateContent => UsageShape::GeminiGenerateContent,
+            Self::GeminiInteractions => UsageShape::GeminiInteractions,
             Self::GeminiEmbedContent => UsageShape::GeminiEmbed,
             Self::AnthropicCountTokens
             | Self::AnthropicModels
@@ -400,6 +424,8 @@ impl ProviderCapability {
             | Self::OpenaiStoredResponse
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
+            // An interaction repeats the usage its creation was billed for.
+            | Self::GeminiInteractionResource
             | Self::GeminiPredict
             | Self::GeminiModels
             | Self::GeminiOpenaiImages
@@ -549,6 +575,12 @@ pub(crate) fn classify_spelling(
         },
         Provider::Gemini => match (method, path) {
             (&Method::POST, "/v1beta/cachedContents") => Some(C::GeminiCachedContentsCreate),
+            (&Method::POST, "/v1beta/interactions" | "/v1/interactions") => {
+                Some(C::GeminiInteractions)
+            }
+            (method, path) if is_gemini_interaction_resource(method, path) => {
+                Some(C::GeminiInteractionResource)
+            }
             (&Method::POST, path)
                 if gemini_action(path, "embedContent")
                     || gemini_action(path, "batchEmbedContents") =>
@@ -573,6 +605,95 @@ pub(crate) fn classify_spelling(
             _ => None,
         },
     }
+}
+
+/// The part of an Interactions API path below the collection.
+fn gemini_interactions_suffix(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1beta/interactions")
+        .or_else(|| path.strip_prefix("/v1/interactions"))
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
+/// Whether a path relative to the `/gemini` scope belongs to the Interactions
+/// API, whose error envelope differs from every other Gemini route.
+pub fn is_gemini_interactions_path(path: &str) -> bool {
+    gemini_interactions_suffix(path).is_some()
+}
+
+/// The ID and the action that an interaction path names.
+fn gemini_interaction_target(path: &str) -> Option<(&str, Option<&str>)> {
+    let target = gemini_interactions_suffix(path)?.strip_prefix('/')?;
+    if !safe_openai_resource_path(path) {
+        return None;
+    }
+    Some(match target.split_once('/') {
+        Some((id, action)) => (id, Some(action)),
+        None => (target, None),
+    })
+}
+
+pub(crate) fn gemini_interaction_id(path: &str) -> Option<&str> {
+    gemini_interaction_target(path).map(|(id, _)| id)
+}
+
+fn is_gemini_interaction_resource(method: &Method, path: &str) -> bool {
+    matches!(
+        (method.as_str(), gemini_interaction_target(path)),
+        ("GET" | "DELETE", Some((_, None))) | ("POST", Some((_, Some("cancel"))))
+    )
+}
+
+/// The fields that decide how cc-lb routes, limits and bills an interaction.
+/// Deserializing fails when one of them is repeated, however it is escaped.
+#[derive(Deserialize)]
+#[expect(dead_code, reason = "only the presence of each field matters")]
+struct InteractionControls {
+    model: Option<IgnoredAny>,
+    agent: Option<IgnoredAny>,
+    background: Option<IgnoredAny>,
+    store: Option<IgnoredAny>,
+    stream: Option<IgnoredAny>,
+    previous_interaction_id: Option<IgnoredAny>,
+    cached_content: Option<IgnoredAny>,
+}
+
+/// Why cc-lb refuses an interaction it could route. `body` is `raw` parsed.
+///
+/// Background work and agent runs outlive the request that cc-lb bills and
+/// limits. Google receives `raw`, so a field that `body` holds only once must
+/// not appear there twice.
+pub(crate) fn unsupported_interaction_message(body: &Value, raw: &[u8]) -> Option<&'static str> {
+    if body.get("background").and_then(Value::as_bool) == Some(true) {
+        return Some("`background: true` is not supported by cc-lb for Gemini interactions");
+    }
+    if body.get("agent").is_some_and(|agent| !agent.is_null()) {
+        return Some("`agent` is not supported by cc-lb for Gemini interactions; use `model`");
+    }
+    // `raw` is valid JSON and every field is optional, so only a repeated
+    // field can fail.
+    if body.is_object() && sonic_rs::from_slice::<InteractionControls>(raw).is_err() {
+        return Some(
+            "`model`, `agent`, `background`, `store`, `stream`, `previous_interaction_id` and \
+             `cached_content` may each appear only once",
+        );
+    }
+    None
+}
+
+/// Streaming intent of a stored-object retrieval, which is in the query.
+pub(crate) fn query_requests_stream(
+    capability: Option<ProviderCapability>,
+    query: Option<&str>,
+) -> bool {
+    matches!(
+        capability,
+        Some(
+            ProviderCapability::MuseStoredResponse | ProviderCapability::GeminiInteractionResource
+        )
+    ) && query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(name, value)| name == "stream" && value == "true")
+    })
 }
 
 fn classify_muse(method: &Method, path: &str) -> Option<ProviderCapability> {
@@ -1311,6 +1432,76 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_interaction_can_be_read_deleted_and_cancelled() {
+        for (method, path) in [
+            (Method::GET, "/v1beta/interactions/v1_a-B"),
+            (Method::GET, "/v1/interactions/v1_a-B"),
+            (Method::DELETE, "/v1/interactions/v1_a-B"),
+            (Method::POST, "/v1beta/interactions/v1_a-B/cancel"),
+        ] {
+            assert_eq!(
+                classify(&method, path, Some(cc_lb_domain::Provider::Gemini)),
+                Some(super::ProviderCapability::GeminiInteractionResource),
+                "{method} {path}"
+            );
+            assert_eq!(super::gemini_interaction_id(path), Some("v1_a-B"));
+            for scope in [None, Some(cc_lb_domain::Provider::Openai)] {
+                assert_eq!(classify(&method, path, scope), None, "{scope:?} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_interaction_operations_are_refused_with_their_error_envelope() {
+        for (method, path) in [
+            (Method::GET, "/v1beta/interactions"),
+            (Method::GET, "/v1beta/interactions/"),
+            (Method::DELETE, "/v1/interactions"),
+            (Method::POST, "/v1beta/interactions/a"),
+            (Method::PATCH, "/v1beta/interactions/a"),
+            (Method::GET, "/v1beta/interactions/a/cancel"),
+            (Method::POST, "/v1beta/interactions/a/cancel/b"),
+            (Method::GET, "/v1beta/interactions/a/b"),
+            (Method::GET, "/v1beta/interactions/.."),
+            (Method::GET, "/v1beta/interactions/a%2Fb"),
+        ] {
+            assert_eq!(
+                classify(&method, path, Some(cc_lb_domain::Provider::Gemini)),
+                None,
+                "{method} {path}"
+            );
+            assert!(super::is_gemini_interactions_path(path), "{path}");
+        }
+        for path in ["/v1beta/interactionsx", "/v1beta/models", "/interactions"] {
+            assert!(!super::is_gemini_interactions_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_background_and_agent_interactions_are_unsupported() {
+        for body in [
+            json!({"model": "m", "input": "hi", "background": false, "agent": null}),
+            json!({"model": "m", "input": "agent", "store": false}),
+        ] {
+            let raw = body.to_string();
+            assert_eq!(
+                super::unsupported_interaction_message(&body, raw.as_bytes()),
+                None
+            );
+        }
+        for (body, field) in [
+            (json!({"model": "m", "background": true}), "`background"),
+            (json!({"agent": "deep-research"}), "`agent`"),
+            (json!({"model": "m", "agent": {"name": "a"}}), "`agent`"),
+        ] {
+            let raw = body.to_string();
+            let message =
+                super::unsupported_interaction_message(&body, raw.as_bytes()).expect("refused");
+            assert!(message.starts_with(field), "{message}");
+        }
+    }
+
+    #[test]
     fn new_operations_are_scoped_and_method_specific() {
         use ProviderCapability as C;
         use cc_lb_domain::Provider;
@@ -1354,6 +1545,8 @@ mod tests {
                 "/v1beta/cachedContents",
                 C::GeminiCachedContentsCreate,
             ),
+            (Method::POST, "/v1beta/interactions", C::GeminiInteractions),
+            (Method::POST, "/v1/interactions", C::GeminiInteractions),
             (
                 Method::POST,
                 "/v1beta/models/gemini:embedContent",
@@ -1562,7 +1755,7 @@ mod tests {
                 "/v1beta/models/veo:predictLongRunning",
             ),
             (Provider::Gemini, Method::POST, "/v1beta/fileSearchStores"),
-            (Provider::Gemini, Method::POST, "/v1beta/interactions"),
+            (Provider::Gemini, Method::GET, "/v1beta/interactions"),
             (Provider::Gemini, Method::POST, "/v1beta/agents"),
             (Provider::Gemini, Method::POST, "/v1beta/auth_tokens"),
             (Provider::Gemini, Method::POST, "/v1beta/openai/files"),

@@ -26,6 +26,8 @@ const UPSTREAM_ERROR_MESSAGE_MAX_BYTES: usize = 1024;
 /// the cap is still whole when it is masked.
 const UPSTREAM_ERROR_MESSAGE_COLLECT_BYTES: usize = UPSTREAM_ERROR_MESSAGE_MAX_BYTES + 512;
 const UPSTREAM_ERROR_TYPE_MAX_BYTES: usize = 256;
+/// Recorded for a failed interaction whose provider names no error.
+const INTERACTION_FAILED: &str = "interaction_failed";
 const TRUNCATION_MARKER: &str = "...";
 
 /// Authority level for the currently recorded `service_tier`.
@@ -484,6 +486,9 @@ fn usage_value_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&Va
                     .and_then(|response| response.get("usageMetadata"))
             })
             .or_else(|| value.get("usage")),
+        Some(UsageShape::GeminiInteractions) => {
+            value.get("interaction").unwrap_or(value).get("usage")
+        }
         Some(UsageShape::GeminiEmbed) => value.get("usageMetadata").or_else(|| {
             value
                 .get("response")
@@ -687,6 +692,9 @@ fn merge_media_event(
         | UsageShape::GeminiGenerateContent
         | UsageShape::GeminiEmbed
         | UsageShape::None => {}
+        UsageShape::GeminiInteractions => {
+            usage.gemini_audio_returned |= interaction_returns_audio(value);
+        }
         UsageShape::OpenaiAudio => merge_openai_audio_seconds(usage, value),
     }
 }
@@ -725,6 +733,9 @@ fn merge_media_body(usage: &mut UsageCounts, value: &Value, shape: UsageShape) {
         | UsageShape::GeminiGenerateContent
         | UsageShape::GeminiEmbed
         | UsageShape::None => {}
+        UsageShape::GeminiInteractions => {
+            usage.gemini_audio_returned |= interaction_returns_audio(value);
+        }
         UsageShape::OpenaiAudio => merge_openai_audio_seconds(usage, value),
     }
 }
@@ -999,7 +1010,11 @@ pub(crate) fn service_tier_from_object(value: &Value) -> Option<&str> {
 fn service_tier_for_shape(tier: &str, shape: Option<UsageShape>) -> &str {
     if matches!(
         shape,
-        Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiEmbed)
+        Some(
+            UsageShape::GeminiGenerateContent
+                | UsageShape::GeminiInteractions
+                | UsageShape::GeminiEmbed
+        )
     ) {
         for canonical in [
             "priority",
@@ -1187,6 +1202,10 @@ pub(crate) fn service_tier_from_envelope(value: &Value) -> Option<&str> {
 }
 
 fn service_tier_from_envelope_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&str> {
+    let value = match shape {
+        Some(UsageShape::GeminiInteractions) => value.get("interaction").unwrap_or(value),
+        _ => value,
+    };
     service_tier_from_envelope(value).map(|tier| service_tier_for_shape(tier, shape))
 }
 
@@ -1312,6 +1331,10 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     shape: Option<UsageShape>,
     policy: ServiceTierMergePolicy,
 ) {
+    if shape == Some(UsageShape::GeminiInteractions) {
+        merge_interaction_usage(usage, reported);
+        return;
+    }
     let anthropic_cache_creation_evidence = cache_creation_evidence(reported);
     usage
         .cache_creation_evidence
@@ -1632,27 +1655,114 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     }
 }
 
+/// Merges one cumulative Interactions API snapshot. Its input includes cached
+/// tokens and its output excludes thoughts, like `generateContent` counts.
+fn merge_interaction_usage(usage: &mut UsageCounts, reported: &Value) {
+    let count = |name: &str| reported.get(name).and_then(Value::as_u64);
+    if let Some(input) = count("total_input_tokens") {
+        usage.gross_input_tokens = Some(input);
+        usage.input_includes_cached = true;
+    }
+    if let Some(cached) = reported
+        .get("total_cached_tokens")
+        .filter(|cached| !cached.is_null())
+    {
+        usage
+            .cache_read_evidence
+            .merge(CacheTokenEvidence::from_value(cached));
+        if let Some(cached) = cached.as_u64() {
+            usage.cache_read_input_tokens = cached;
+        }
+    }
+    if let Some(gross) = usage.gross_input_tokens {
+        usage.input_tokens = gross.saturating_sub(usage.cache_read_input_tokens);
+    }
+    if let Some(tool_use) = count("total_tool_use_tokens") {
+        usage.tool_use_prompt_tokens = Some(tool_use);
+    }
+    if let Some(thoughts) = count("total_thought_tokens") {
+        usage.thinking_tokens = thoughts;
+    }
+    if let Some(output) = count("total_output_tokens") {
+        usage.last_candidates_tokens = output;
+    }
+    usage.output_tokens = usage
+        .last_candidates_tokens
+        .saturating_add(usage.thinking_tokens);
+    if let Some(tokens) = gemini_image_tokens(reported.get("output_tokens_by_modality")) {
+        usage.output_image_tokens = Some(tokens);
+    }
+    merge_modality_usage(usage, reported, Some(UsageShape::GeminiInteractions));
+    // Google also counts tools that are not priced as a web search.
+    let searches = reported
+        .get("grounding_tool_count")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("google_search"))
+        .filter_map(|tool| tool.get("count").and_then(Value::as_u64))
+        .fold(0_u64, u64::saturating_add);
+    if searches > 0 {
+        usage
+            .server_side_tool_usage
+            .get_or_insert_default()
+            .insert("web_search".to_owned(), searches);
+    }
+}
+
+/// Whether the model returned audio in this interaction or stream event.
+fn interaction_returns_audio(value: &Value) -> bool {
+    let is_audio = |content: &Value| {
+        content.get("type").and_then(Value::as_str) == Some("audio")
+            && ["data", "uri"].into_iter().any(|source| {
+                content
+                    .get(source)
+                    .and_then(Value::as_str)
+                    .is_some_and(|source| !source.is_empty())
+            })
+    };
+    let steps = value.get("steps").and_then(Value::as_array);
+    value.get("delta").is_some_and(is_audio)
+        || steps
+            .into_iter()
+            .flatten()
+            .chain(value.get("step"))
+            .filter(|step| step.get("type").and_then(Value::as_str) == Some("model_output"))
+            .filter_map(|step| step.get("content")?.as_array())
+            .flatten()
+            .any(is_audio)
+}
+
 /// Whether a usage object measures its request. Gemini attaches
 /// `usageMetadata` holding only `trafficType` to every streamed chunk; that is
 /// not a measured zero. Neither is a zero for one part of the request: only
 /// input and output, or input and the total, prove that nothing was used. A
 /// positive total beside zero parts leaves tokens unexplained.
 fn is_measured_usage(reported: &Value, shape: Option<UsageShape>) -> bool {
-    const INPUT: [&str; 3] = ["promptTokenCount", "prompt_tokens", "input_tokens"];
-    const OUTPUT: [&str; 4] = [
+    const INPUT: [&str; 4] = [
+        "promptTokenCount",
+        "prompt_tokens",
+        "input_tokens",
+        "total_input_tokens",
+    ];
+    const OUTPUT: [&str; 5] = [
         "candidatesTokenCount",
         "responseTokenCount",
         "completion_tokens",
         "output_tokens",
+        "total_output_tokens",
     ];
-    const PARTS: [&str; 3] = [
+    const PARTS: [&str; 6] = [
         "thoughtsTokenCount",
         "cachedContentTokenCount",
         "toolUsePromptTokenCount",
+        "total_thought_tokens",
+        "total_cached_tokens",
+        "total_tool_use_tokens",
     ];
     let count = |name: &&str| reported.get(*name).and_then(Value::as_u64);
     let embeds = match shape {
-        Some(UsageShape::GeminiGenerateContent) => false,
+        Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiInteractions) => false,
         Some(UsageShape::GeminiEmbed) => true,
         _ => return true,
     };
@@ -1756,18 +1866,23 @@ fn gemini_output_details(reported: &Value) -> Option<&Value> {
         .find_map(|name| reported.get(name).filter(|details| details.is_array()))
 }
 
+/// `generateContent` and interactions spell the same breakdown differently.
 fn gemini_modality_buckets(details: Option<&Value>) -> Option<ModalityBuckets> {
     let mut buckets = ModalityBuckets::default();
     for detail in details?.as_array()? {
         let index = match detail.get("modality").and_then(Value::as_str) {
-            Some("TEXT") => 0,
-            Some("AUDIO") => 1,
-            Some("IMAGE") => 2,
-            Some("VIDEO") => 3,
-            Some("DOCUMENT") => 4,
+            Some("TEXT" | "text") => 0,
+            Some("AUDIO" | "audio") => 1,
+            Some("IMAGE" | "image") => 2,
+            Some("VIDEO" | "video") => 3,
+            Some("DOCUMENT" | "document") => 4,
             _ => continue,
         };
-        if let Some(count) = detail.get("tokenCount").and_then(Value::as_u64) {
+        if let Some(count) = detail
+            .get("tokenCount")
+            .or_else(|| detail.get("tokens"))
+            .and_then(Value::as_u64)
+        {
             let bucket: &mut Option<u64> = &mut buckets[index];
             *bucket = Some(bucket.unwrap_or_default().saturating_add(count));
         }
@@ -1797,6 +1912,13 @@ fn merge_modality_usage(usage: &mut UsageCounts, reported: &Value, shape: Option
             gemini_modality_buckets(reported.get("cacheTokensDetails")),
             gemini_modality_buckets(reported.get("toolUsePromptTokensDetails")),
             gemini_modality_buckets(gemini_output_details(reported)),
+            usage.last_candidates_tokens,
+        ),
+        Some(UsageShape::GeminiInteractions) => (
+            gemini_modality_buckets(reported.get("input_tokens_by_modality")),
+            gemini_modality_buckets(reported.get("cached_tokens_by_modality")),
+            gemini_modality_buckets(reported.get("tool_use_tokens_by_modality")),
+            gemini_modality_buckets(reported.get("output_tokens_by_modality")),
             usage.last_candidates_tokens,
         ),
         // The Developer API spells the embedding breakdown `promptTokenDetails`.
@@ -1873,7 +1995,11 @@ fn merge_modality_usage(usage: &mut UsageCounts, reported: &Value, shape: Option
         tool_input: modality_counts(within(tool, tool_total)),
         output: modality_counts(within(output, output_total)),
     };
-    if shape == Some(UsageShape::GeminiGenerateContent) && modalities.input.image.is_some() {
+    if matches!(
+        shape,
+        Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiInteractions)
+    ) && modalities.input.image.is_some()
+    {
         usage.input_image_tokens = modalities.input.image;
     }
     usage.modalities = Some(modalities);
@@ -1931,15 +2057,8 @@ fn partition_prompt(
 }
 
 fn gemini_image_tokens(details: Option<&Value>) -> Option<u64> {
-    let mut tokens = None::<u64>;
-    for detail in details?.as_array()? {
-        if detail.get("modality").and_then(Value::as_str) == Some("IMAGE")
-            && let Some(count) = detail.get("tokenCount").and_then(Value::as_u64)
-        {
-            tokens = Some(tokens.unwrap_or_default().saturating_add(count));
-        }
-    }
-    tokens
+    let [_, _, image, _, _] = gemini_modality_buckets(details)?;
+    image
 }
 
 fn gemini_candidates(value: &Value) -> Option<&[Value]> {
@@ -2066,6 +2185,19 @@ fn xai_outer_server_side_tool_usage(value: &Value) -> Option<BTreeMap<String, u6
 }
 
 fn canonical_upstream_error_from_value(value: &Value) -> Option<CanonicalUpstreamError> {
+    if value.get("object").and_then(Value::as_str) == Some("interaction")
+        && value.get("status").and_then(Value::as_str) == Some("failed")
+    {
+        // The failure is certain even when the provider does not explain it.
+        return Some(
+            observe_http_error_value(value).unwrap_or_else(|| CanonicalUpstreamError {
+                error_type: BoundedErrorType::parse(INTERACTION_FAILED),
+                error_code: None,
+                error_message: None,
+                retry_after: None,
+            }),
+        );
+    }
     let is_native_failed_response = value.get("object").and_then(Value::as_str) == Some("response")
         && value.get("status").and_then(Value::as_str) == Some("failed");
     if is_native_failed_response {
@@ -2208,6 +2340,9 @@ fn detect_mid_stream_error_with(
     let value = event.value().ok().flatten()?;
     let type_str = value.get("type").and_then(Value::as_str);
     let top_level_error = value.get("error").filter(|error| !error.is_null());
+    let interaction_failed = event.finished_interaction_failed() == Some(true);
+    let interaction_error =
+        interaction_failed || value.get("event_type").and_then(Value::as_str) == Some("error");
     let is_response_failed = type_str == Some("response.failed")
         || event.event_name() == Some(b"response.failed")
         || (value.get("object").and_then(Value::as_str) == Some("response")
@@ -2221,6 +2356,7 @@ fn detect_mid_stream_error_with(
         && top_level_error.is_none()
         && !is_response_failed
         && nested_response_error.is_none()
+        && !interaction_error
     {
         return None;
     }
@@ -2231,6 +2367,8 @@ fn detect_mid_stream_error_with(
         .filter(|r| r.get("error").is_some_and(|error| !error.is_null()))
     {
         response_obj
+    } else if let Some(interaction) = value.get("interaction").filter(|_| interaction_failed) {
+        interaction
     } else {
         value
     };
@@ -2248,7 +2386,10 @@ fn detect_mid_stream_error_with(
         .and_then(BoundedErrorCode::parse)
         .map(|code| scrub_string(signer, code.into_string()));
     if error_type.is_none() {
-        let candidate_keys: &[&str] = if is_response_failed || nested_response_error.is_some() {
+        let candidate_keys: &[&str] = if interaction_failed && error_source.get("error").is_none() {
+            // The status of the interaction itself is no error name.
+            &[]
+        } else if is_response_failed || nested_response_error.is_some() || interaction_error {
             &["code", "status"]
         } else {
             &["status"]
@@ -2267,6 +2408,9 @@ fn detect_mid_stream_error_with(
     }
     if error_type.is_none() && is_response_failed {
         error_type = BoundedErrorType::parse("response_failed");
+    }
+    if error_type.is_none() && interaction_failed {
+        error_type = BoundedErrorType::parse(INTERACTION_FAILED);
     }
     Some(UpstreamStreamError {
         error_type: error_type.map(|error_type| scrub_string(signer, error_type.into_string())),
@@ -2513,6 +2657,7 @@ pub(crate) fn cache_creation_split(flat: u64, nested: Option<&Value>) -> (u64, u
 mod tests {
     use super::*;
     use crate::sse_frame::SseEventParseError;
+    use serde_json::json;
 
     fn parse_sse_event(raw: &[u8]) -> ParsedSseFrame {
         ParsedSseFrame::parse_raw_event(raw)
@@ -6609,6 +6754,112 @@ mod tests {
             usage.server_side_tool_usage,
             Some(BTreeMap::from([("web_search".to_owned(), 2)]))
         );
+    }
+
+    #[test]
+    fn interaction_usage_distinguishes_missing_zero_and_invalid_cache_counts() {
+        for (cached, evidence, input) in [
+            (None, CacheTokenEvidence::Unreported, 100),
+            (Some(json!(null)), CacheTokenEvidence::Unreported, 100),
+            (Some(json!(0)), CacheTokenEvidence::Zero, 100),
+            (Some(json!(40)), CacheTokenEvidence::Positive, 60),
+            (Some(json!("40")), CacheTokenEvidence::Invalid, 100),
+        ] {
+            let mut body = json!({"usage": {"total_input_tokens": 100, "total_output_tokens": 1}});
+            if let Some(cached) = &cached {
+                body["usage"]["total_cached_tokens"] = cached.clone();
+            }
+            let usage =
+                observe_non_stream_json_value_for_shape(&body, UsageShape::GeminiInteractions)
+                    .usage;
+            assert_eq!(usage.cache_read_evidence, evidence, "{cached:?}");
+            assert_eq!(usage.input_tokens, input, "{cached:?}");
+            assert_eq!(usage.gross_input_tokens, Some(100), "{cached:?}");
+        }
+    }
+
+    #[test]
+    fn interaction_usage_splits_modalities_and_tool_input() {
+        let usage = observe_non_stream_json_value_for_shape(
+            &json!({"usage": {
+                "total_input_tokens": 100,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 60}, {"modality": "image", "tokens": 40}],
+                "total_cached_tokens": 10,
+                "cached_tokens_by_modality": [{"modality": "image", "tokens": 10}],
+                "total_output_tokens": 25,
+                "output_tokens_by_modality": [
+                    {"modality": "text", "tokens": 5}, {"modality": "audio", "tokens": 20}],
+                "total_thought_tokens": 7,
+                "total_tool_use_tokens": 9,
+                // Google bills neither of these as a web search.
+                "grounding_tool_count": [
+                    {"type": "google_maps", "count": 3}, {"type": "google_search", "count": 0}],
+            }}),
+            UsageShape::GeminiInteractions,
+        )
+        .usage;
+        let modalities = usage.modalities.expect("split");
+        assert_eq!(modalities.input.text, Some(60));
+        assert_eq!(modalities.input.image, Some(30));
+        assert_eq!(modalities.cache_read.image, Some(10));
+        assert_eq!(modalities.output.audio, Some(20));
+        assert_eq!(usage.input_image_tokens, Some(30));
+        assert_eq!(usage.output_tokens, 32);
+        assert_eq!(usage.tool_use_prompt_tokens, Some(9));
+        assert_eq!(usage.server_side_tool_usage, None);
+    }
+
+    #[test]
+    fn only_audio_the_model_returned_is_billed_as_a_generation() {
+        let audio = json!({"type": "audio", "data": "SUQz"});
+        let empty = json!({"type": "audio", "data": ""});
+        for (body, returned) in [
+            (
+                json!({"steps": [{"type": "model_output", "content": [audio]}]}),
+                true,
+            ),
+            (
+                json!({"steps": [{"type": "model_output", "content": [empty]}]}),
+                false,
+            ),
+            (
+                json!({"steps": [{"type": "user_input", "content": [audio]}]}),
+                false,
+            ),
+            (
+                json!({"steps": [{"type": "function_call", "arguments": audio}]}),
+                false,
+            ),
+        ] {
+            // Audio counts even when the provider reports no usage.
+            let mut usage =
+                observe_non_stream_json_value_for_shape(&body, UsageShape::GeminiInteractions)
+                    .usage;
+            usage.bill_returned_audio();
+            assert_eq!(usage.has_billable_usage(), returned, "{body}");
+        }
+        for (event, returned) in [
+            (json!({"event_type": "step.delta", "delta": audio}), true),
+            (json!({"event_type": "step.delta", "delta": empty}), false),
+            (
+                json!({"event_type": "step.start",
+                       "step": {"type": "model_output", "content": [audio]}}),
+                true,
+            ),
+            (
+                json!({"event_type": "step.start", "step": {"type": "model_output"}}),
+                false,
+            ),
+            (
+                json!({"event_type": "step.delta",
+                       "delta": {"type": "thought_signature", "signature": "SUQz"}}),
+                false,
+            ),
+        ] {
+            let usage = stream_muse(std::slice::from_ref(&event), UsageShape::GeminiInteractions);
+            assert_eq!(usage.gemini_audio_returned, returned, "{event}");
+        }
     }
 
     fn observe_muse(value: &Value, shape: UsageShape) -> UsageCounts {

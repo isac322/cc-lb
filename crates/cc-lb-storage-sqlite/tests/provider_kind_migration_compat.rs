@@ -415,6 +415,7 @@ async fn startup_rejects_genuinely_unknown_migration() -> TestResult {
 
 const PRE_MUSE_VERSION: i64 = 158;
 const PRE_GEMINI_RESOURCE_VERSION: i64 = 162;
+const PRE_GEMINI_INTERACTION_VERSION: i64 = 165;
 
 /// Every upstream kind that existed before the Muse migration, plus a deleted
 /// record and a federated one, with nondefault revisions and one row in every
@@ -708,11 +709,30 @@ async fn muse_upgrade_accepts_muse_rows_and_rejects_invalid_values() -> TestResu
 /// Bindings of every kind the previous schema knew survive the upgrade.
 #[tokio::test]
 async fn gemini_resource_upgrade_keeps_every_affinity_kind() -> TestResult {
-    let storage = open_at(PRE_GEMINI_RESOURCE_VERSION).await?;
+    affinity_kind_upgrade_keeps_every_binding(
+        PRE_GEMINI_RESOURCE_VERSION,
+        &["gemini_file_id", "gemini_voice", "gemini_interaction_id"],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn gemini_interaction_upgrade_keeps_every_affinity_kind() -> TestResult {
+    affinity_kind_upgrade_keeps_every_binding(
+        PRE_GEMINI_INTERACTION_VERSION,
+        &["gemini_interaction_id"],
+    )
+    .await
+}
+
+async fn affinity_kind_upgrade_keeps_every_binding(
+    previous_version: i64,
+    new_kinds: &[&str],
+) -> TestResult {
+    let storage = open_at(previous_version).await?;
     sqlx::raw_sql(PRE_MUSE_ROWS).execute(storage.pool()).await?;
     let insert = "INSERT INTO upstream_affinity_v1 (principal_id, provider, kind, value_sha256, upstream_id, owner_epoch, observed_at_unix_secs, expires_at_unix_secs) \
                   VALUES ('upgrade', 'any', ?, zeroblob(32), 'v-cred', 4, 5, ?)";
-    let new_kinds = ["gemini_file_id", "gemini_voice"];
     for (index, kind) in UpstreamAffinityKind::ALL.into_iter().enumerate() {
         let result = sqlx::query(insert)
             .bind(kind.as_str())
@@ -726,7 +746,10 @@ async fn gemini_resource_upgrade_keeps_every_affinity_kind() -> TestResult {
         );
     }
     let before = dump_table(&storage, "upstream_affinity_v1").await?;
-    assert_eq!(before.len(), UpstreamAffinityKind::ALL.len() - 2 + 1);
+    assert_eq!(
+        before.len(),
+        UpstreamAffinityKind::ALL.len() - new_kinds.len() + 1
+    );
     let objects = indexes_and_triggers(&storage).await?;
 
     storage.initialize().await?;
@@ -736,7 +759,7 @@ async fn gemini_resource_upgrade_keeps_every_affinity_kind() -> TestResult {
     assert_foreign_keys(&storage).await?;
     for kind in new_kinds {
         sqlx::query(insert)
-            .bind(kind)
+            .bind(*kind)
             .bind(None::<i64>)
             .execute(storage.pool())
             .await?;

@@ -21,6 +21,8 @@ pub enum UpstreamAffinityKind {
     GeminiFileId,
     /// A custom voice or a voice key.
     GeminiVoice,
+    /// A stored Interactions API turn.
+    GeminiInteractionId,
     XaiVideoRequest,
     MuseFileId,
     MuseContainerId,
@@ -37,12 +39,13 @@ impl UpstreamAffinityKey {
             UpstreamAffinityKind::GeminiCachedContent
                 | UpstreamAffinityKind::GeminiFileId
                 | UpstreamAffinityKind::GeminiVoice
+                | UpstreamAffinityKind::GeminiInteractionId
         ) || self.provider == "muse"
     }
 }
 
 impl UpstreamAffinityKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::AnthropicWebSearchEncryptedContent,
         Self::AnthropicFileId,
         Self::AnthropicContainerId,
@@ -53,6 +56,7 @@ impl UpstreamAffinityKind {
         Self::GeminiLiveHandle,
         Self::GeminiFileId,
         Self::GeminiVoice,
+        Self::GeminiInteractionId,
         Self::XaiVideoRequest,
         Self::MuseFileId,
         Self::MuseContainerId,
@@ -72,6 +76,7 @@ impl UpstreamAffinityKind {
             Self::GeminiLiveHandle => "gemini_live_handle",
             Self::GeminiFileId => "gemini_file_id",
             Self::GeminiVoice => "gemini_voice",
+            Self::GeminiInteractionId => "gemini_interaction_id",
             Self::XaiVideoRequest => "xai_video_request",
             Self::MuseFileId => "muse_file_id",
             Self::MuseContainerId => "muse_container_id",
