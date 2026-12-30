@@ -11,6 +11,8 @@
 
 [workspace]
 release = false
+# GitHub's "Latest" release belongs to the cc-lb server, not to a plugin crate.
+git_release_latest = false
 
 [[package]]
 name = "cc-lb-plugin-wire"

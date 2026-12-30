@@ -122,11 +122,11 @@ evidence:
   counts:
     - key: published_contract_crates
       value: 5
-      source: release-plz.toml:15-38
+      source: release-plz.toml:17-40
       shown_on: [/docs/plugins/]
     - key: release_track_crates
       value: 5
-      source: release-plz.toml:15-38
+      source: release-plz.toml:17-40
       shown_on: []
   validation:
     - claim: supports the published filter and shape plugin contract
