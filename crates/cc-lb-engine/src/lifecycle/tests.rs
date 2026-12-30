@@ -3438,6 +3438,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         gemini_prediction: None,
         usage_shape: None,
         precomputed_usage: None,
+        billed_per_generation: false,
         openai_oauth_sent_service_tier: None,
         store: None,
         principal_id: "principal-test".to_owned(),

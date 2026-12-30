@@ -907,6 +907,16 @@ pub trait LimitCostEstimator: Send + Sync {
         cost_micros
     }
 
+    /// Flat fee of one generation, or zero for models billed by token.
+    fn gemini_generation_fee_micros(
+        &self,
+        model: &str,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> i64 {
+        let _ = (model, pricing_context);
+        0
+    }
+
     /// Price of one Google Search, or zero without a search rate.
     fn gemini_search_micros(
         &self,
@@ -1014,6 +1024,8 @@ pub(super) struct ResponseAffinityContext {
     pub(super) capability: ProviderCapability,
     pub(super) usage_shape: Option<crate::provider_capability::UsageShape>,
     pub(super) precomputed_usage: Option<UsageCounts>,
+    /// The model is billed per request that returns audio, not by token.
+    pub(super) billed_per_generation: bool,
     /// Present (`Some(sent_tier)`) only when the routed upstream is `StorageUpstreamKind::OpenaiOauth`.
     pub(super) openai_oauth_sent_service_tier: Option<Option<String>>,
     pub(super) store: Option<Arc<dyn UpstreamAffinityStore>>,

@@ -87,7 +87,7 @@ use self::streaming::{
     upstream_end_after_message_stop_is_acceptable,
 };
 pub(crate) use self::streaming::{
-    abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal,
+    abnormal_stop_error_message, gemini_part_has_audio, keepalive_event_reaches_upstream_terminal,
     sse_event_completes_response,
 };
 use self::types::{
@@ -4987,6 +4987,7 @@ impl Lifecycle {
             gemini_prediction: None,
             usage_shape: None,
             precomputed_usage: None,
+            billed_per_generation: false,
             openai_oauth_sent_service_tier: None,
             store: self.upstream_affinity_store.clone(),
             principal_id: auth.principal_id().to_owned(),
@@ -9300,6 +9301,13 @@ impl Lifecycle {
                 && routed.record.kind == StorageUpstreamKind::OpenaiOauth)
                 .then_some(crate::provider_capability::UsageShape::OpenaiResponses),
             precomputed_usage: precomputed_usage.clone(),
+            billed_per_generation: request_capability == ProviderCapability::GeminiGenerateContent
+                && cc_lb_pricing::global_catalog()
+                    .gemini_generation_fee_micros(
+                        &ctx.canonical_model_id,
+                        cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None),
+                    )
+                    .is_some(),
             openai_oauth_sent_service_tier,
             store: self.upstream_affinity_store.clone(),
             principal_id: principal.id.clone(),
@@ -9533,13 +9541,18 @@ impl Lifecycle {
                 } else {
                     tokens
                 };
-                // The regional surcharge covers tokens, not searches.
+                // The regional surcharge covers tokens, not searches or fees.
                 let search = if limit_request.may_search {
                     estimator.gemini_search_micros(model, pricing_context)
                 } else {
                     0
                 };
-                Some(tokens.saturating_add(search))
+                let fee = if capability == Some(ProviderCapability::GeminiGenerateContent) {
+                    estimator.gemini_generation_fee_micros(model, pricing_context)
+                } else {
+                    0
+                };
+                Some(tokens.saturating_add(search).saturating_add(fee))
             }
             (cost, _) => cost,
         };
@@ -10267,6 +10280,9 @@ impl Lifecycle {
             .as_ref()
             .and_then(usage_parser::detect_abnormal_stop_non_stream);
         let mut usage = observation.usage;
+        if response_affinity_context.billed_per_generation && status.is_success() {
+            usage.bill_returned_audio();
+        }
         let muse_limit = (response_affinity_context.capability.provider() == Provider::Muse)
             .then(|| {
                 crate::muse::settlement::LimitHold::new(
@@ -13094,6 +13110,9 @@ impl Lifecycle {
                                         sent.as_deref(),
                                     );
                                 }
+                                if response_affinity_context.billed_per_generation {
+                                    usage.bill_returned_audio();
+                                }
                                 muse_accounting.observe(
                                     &parsed_event,
                                     signer.as_ref(),
@@ -14289,6 +14308,9 @@ impl Lifecycle {
                                     &mut usage,
                                     sent.as_deref(),
                                 );
+                            }
+                            if response_affinity_context.billed_per_generation {
+                                usage.bill_returned_audio();
                             }
                             muse_accounting.observe(
                                 &parsed_event,
