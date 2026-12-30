@@ -96,6 +96,8 @@ function persistTimeRange(next: TimePreset) {
 
 /** Shows the range of a link on every page of this tab until one is chosen. */
 export function followLinkedTimeRange(next: TimePreset) {
+  // The reader's own choice is in the address too, and is no link's.
+  if (readStoredTimeRange() === next) return;
   try {
     window.sessionStorage.setItem(LINKED_TIME_RANGE_KEY, next);
   } catch {

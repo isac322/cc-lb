@@ -166,3 +166,26 @@ test('a range linked to the list of upstreams reaches the next page', async ({
     '24h',
   );
 });
+
+test('a range chosen here still follows a later choice in another tab', async ({
+  context,
+  page,
+}) => {
+  await installFixtures(page, { theme: 'dark' });
+  await page.goto('/');
+  await page.getByRole('radio', { name: '1h' }).click();
+  await expect(page).toHaveURL(/range=1h/);
+
+  const other = await context.newPage();
+  await installFixtures(other, { theme: 'dark' });
+  await other.goto('/');
+  await other.getByRole('radio', { name: '6h' }).click();
+  await expect(other).toHaveURL(/range=6h/);
+
+  await page
+    .getByRole('navigation', { name: 'Main' })
+    .locator('a[href="/providers/openai"]')
+    .click();
+  await expect(page).toHaveURL(/\/providers\/openai$/);
+  await expect(page.getByRole('radio', { checked: true })).toHaveText('6h');
+});
