@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{Method, header};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use bytes::Bytes;
@@ -154,6 +154,11 @@ async fn provider(State(state): State<Provider>, request: Request) -> Response {
         return Json(state.catalog).into_response();
     }
     let method = request.method().clone();
+    // The scheduler lists the models of every API key at each five-minute mark
+    // of the clock. No client sent that, so it is not one of the `calls`.
+    if method == Method::GET && path == "/v1beta/models" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let replay = request.uri().query() == Some("stream=true");
     let call = {
         let mut calls = state.calls.lock().unwrap();
