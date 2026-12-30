@@ -28,8 +28,8 @@ not need allocator boilerplate.
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-pdk-wasmtime = "0.3"
-cc-lb-plugin-wire = "0.10"
+cc-lb-pdk-wasmtime = "0.4"
+cc-lb-plugin-wire = "0.11"
 ```
 
 Do not declare another global allocator in the same plugin unless you intend to
@@ -106,16 +106,16 @@ mod accept_all {
 The host keeps a candidate only when `decision` is `"accept"`. Every candidate
 absent from `results` is rejected, so an empty `results` rejects the whole set.
 
-Filter handlers also receive the requested service tier on V3 and V4 requests as
+Filter handlers also receive the requested service tier on V3, V4 and V5 requests as
 `FilterRequest.service_tier`, an `Option<Box<str>>`. `service_tier` is the
 optional tier requested in the inbound request body; a pre-request filter
 cannot observe the tier ultimately reported by an upstream response. For a
 tier-aware filter handler, see the filter example in the [plugin author
 guide](https://github.com/isac322/cc-lb/blob/master/docs/plugin-author-guide.md#hook-contracts).
 
-V4 requests also include `now_unix_millis: u64`, the host's decision timestamp
-in milliseconds since the Unix epoch. It stays fixed for one filter pipeline
-decision and is refreshed for failover. Archived V4 handlers can read it as
+V4 and V5 requests also include `now_unix_millis: u64`, the host's decision
+timestamp in milliseconds since the Unix epoch. It stays fixed for one filter
+pipeline decision and is refreshed for failover. Archived handlers can read it as
 `request.now_unix_millis.to_native()`.
 
 ## Links
