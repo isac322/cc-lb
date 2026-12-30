@@ -279,12 +279,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Hosted macOS arm64 runners are often unavailable, and GitHub cancels
+          # a job that waits about 15 minutes, which stops a release half
+          # published. Cross-build on Intel; smoke_macos_arm64 runs the binary.
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-26-intel
             os: macos
             archive: tar.gz
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: macos-26-intel
             os: macos
             archive: tar.gz
           - target: x86_64-unknown-linux-musl
@@ -400,6 +403,12 @@ jobs:
                   ;;
               esac
             done < <(otool -L "$bin" | tail -n +2)
+            if [ "$expected_arch" != "$(uname -m)" ]; then
+              # This host cannot run the binary. Apple silicon refuses unsigned
+              # code, so at least prove the linker's ad-hoc signature.
+              codesign --verify --strict --verbose=2 "$bin"
+              exit 0
+            fi
           fi
 
           ver_out=$("$bin" --version)
@@ -550,6 +559,33 @@ jobs:
           name: auth-cli-${{ matrix.target }}
           path: ${{ runner.temp }}/out-${{ matrix.target }}/cc-lb-auth-v${{ needs.validate.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
           if-no-files-found: error
+
+  # Never part of a publishing run: a missing runner must not stop a release.
+  # Every release pull request changes Cargo.toml, so it runs there.
+  smoke_macos_arm64:
+    name: smoke test (aarch64-apple-darwin)
+    needs: [validate, build]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.validate.outputs.publish_authorized != 'true' && needs.build.result == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: auth-cli-aarch64-apple-darwin
+      - name: Run the packaged binary
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          tar -xzf "cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
+          ver_out=$(./cc-lb-auth --version)
+          echo "--version: $ver_out"
+          if [[ "$ver_out" != *"cc-lb-auth"* ]] || [[ "$ver_out" != *"$VERSION"* ]]; then
+            echo "::error::expected 'cc-lb-auth' and '$VERSION' in --version output: $ver_out"
+            exit 1
+          fi
+          ./cc-lb-auth --help >/dev/null
 
   verify:
     name: checksum & installer verify
