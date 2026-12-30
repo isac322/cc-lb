@@ -64,6 +64,8 @@ fn file_name(uri: &str) -> Option<&str> {
 fn custom_voices(request: &Value) -> impl Iterator<Item = &str> {
     fields(request, GENERATION_CONFIG)
         .flat_map(|config| fields(config, SPEECH_CONFIG))
+        // An interaction lists one entry per speaker.
+        .flat_map(items)
         .flat_map(|speech| {
             let speakers = fields(speech, MULTI_SPEAKER)
                 .flat_map(|multi| fields(multi, SPEAKERS))
@@ -120,6 +122,55 @@ impl KeyCollector<'_> {
             if let Some(content) = request.get("content") {
                 self.gemini_content(content)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Every resource that an interaction names. Its input is text, content,
+    /// a step that holds content, or a list of these.
+    pub(super) fn interaction_references(
+        &mut self,
+        body: &Value,
+    ) -> Result<(), UpstreamAffinityExtractionError> {
+        if let Some(previous) = body.get("previous_interaction_id").and_then(Value::as_str) {
+            self.push(UpstreamAffinityKind::GeminiInteractionId, previous)?;
+        }
+        for cache in fields(body, CACHED_CONTENT) {
+            self.reference(UpstreamAffinityKind::GeminiCachedContent, Some(cache))?;
+        }
+        for step in repeated(body, "input") {
+            self.interaction_file(step)?;
+            let nested = match step.get("type").and_then(Value::as_str) {
+                // Any other result is the function's own data.
+                Some("function_result") => step
+                    .get("result")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice),
+                _ => repeated(step, "content"),
+            };
+            for content in nested {
+                self.interaction_file(content)?;
+            }
+        }
+        for content in repeated(body, "system_instruction") {
+            self.interaction_file(content)?;
+        }
+        for voice in custom_voices(body) {
+            self.push(UpstreamAffinityKind::GeminiVoice, voice)?;
+        }
+        Ok(())
+    }
+
+    fn interaction_file(&mut self, content: &Value) -> Result<(), UpstreamAffinityExtractionError> {
+        if matches!(
+            content.get("type").and_then(Value::as_str),
+            Some("image" | "audio" | "video" | "document")
+        ) && let Some(name) = content
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(file_name)
+        {
+            self.push(UpstreamAffinityKind::GeminiFileId, name)?;
         }
         Ok(())
     }
@@ -211,7 +262,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use UpstreamAffinityKind::{GeminiCachedContent, GeminiFileId, GeminiVoice};
+    use UpstreamAffinityKind::{
+        GeminiCachedContent, GeminiFileId, GeminiInteractionId, GeminiVoice,
+    };
 
     fn keys(capability: ProviderCapability, body: &Value) -> Vec<(UpstreamAffinityKind, [u8; 32])> {
         extract_request_affinity_keys(capability, body, "principal")
@@ -285,6 +338,67 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_interaction_names_its_history_files_cache_and_voices() {
+        let audio = |id: &str| json!({"type": "audio", "uri": format!("files/{id}")});
+        let body = json!({
+            "model": "gemini-3.8-flash",
+            "previous_interaction_id": "v1_a",
+            "cached_content": "cachedContents/a",
+            "input": [
+                audio("a"),
+                {"type": "user_input", "content": [
+                    {"type": "text", "text": "files/no"},
+                    {"type": "document",
+                     "uri": "https://generativelanguage.googleapis.com/v1beta/files/b"},
+                ]},
+                {"type": "function_result", "call_id": "c", "result": [audio("c")]},
+            ],
+            "generation_config": {"speech_config": [
+                {"speaker": "x", "voice": "voice_a"},
+                {"speaker": "y", "voice": "Kore"},
+            ]},
+        });
+        assert_eq!(
+            keys(ProviderCapability::GeminiInteractions, &body),
+            named(&[
+                (GeminiInteractionId, "v1_a"),
+                (GeminiCachedContent, "cachedContents/a"),
+                (GeminiFileId, "files/a"),
+                (GeminiFileId, "files/b"),
+                (GeminiFileId, "files/c"),
+                (GeminiVoice, "voice_a"),
+            ])
+        );
+    }
+
+    #[test]
+    fn opaque_interaction_values_are_not_references() {
+        let file = json!({"type": "image", "uri": "files/a", "id": "v1_a"});
+        for input in [
+            json!("files/a"),
+            json!({"type": "image", "uri": "https://example.com/files/a"}),
+            json!([
+                {"type": "text", "text": "x", "uri": "files/a"},
+                {"type": "thought", "signature": "files/a"},
+                {"type": "function_call", "id": "v1_a", "arguments": file},
+                {"type": "function_result", "result": {"image": file}},
+                {"type": "model_output", "id": "v1_a", "content": [{"type": "text", "text": "x"}]},
+            ]),
+        ] {
+            let body = json!({
+                "input": input,
+                "tools": [{"type": "function", "parameters": file}],
+                "previous_interaction_id": null,
+            });
+            assert_eq!(
+                keys(ProviderCapability::GeminiInteractions, &body),
+                vec![],
+                "{body}"
+            );
         }
     }
 

@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use super::cache::{gemini_generation_config, request_service_tier};
 use super::*;
-use crate::provider_input_estimate::{gemini_search_requested, wrapped_gemini_request};
+use crate::provider_input_estimate::{
+    gemini_search_requested, interaction_search_requested, wrapped_gemini_request,
+};
 
 pub(super) fn use_image_rates_for_admission(
     capability: Option<ProviderCapability>,
@@ -45,6 +47,7 @@ fn admission_model_is_optional(capability: Option<ProviderCapability>) -> bool {
                 | ProviderCapability::XaiModels
                 | ProviderCapability::XaiImageModels
                 | ProviderCapability::XaiVideoPoll
+                | ProviderCapability::GeminiInteractionResource
                 | ProviderCapability::XaiTts
                 | ProviderCapability::MuseStoredResponse
                 | ProviderCapability::MuseVideoResource
@@ -172,7 +175,9 @@ pub(super) fn extract_requested_max_tokens(
         Some(ProviderCapability::OpenaiCompletions) => value
             .and_then(|v| v.get("max_tokens"))
             .and_then(Value::as_i64),
-        Some(ProviderCapability::GeminiGenerateContent) => value
+        Some(
+            ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiInteractions,
+        ) => value
             .and_then(gemini_generation_config)
             .and_then(|config| {
                 config
@@ -184,6 +189,26 @@ pub(super) fn extract_requested_max_tokens(
         Some(ProviderCapability::XaiResponsesCompact) => None,
         _ => Some(0),
     }
+}
+
+/// The output formats an interaction asks for. `response_format` holds one
+/// format or a list of them.
+fn interaction_output_formats(value: &Value) -> impl Iterator<Item = &str> {
+    let formats = value.get("response_format").map_or(&[][..], |formats| {
+        formats
+            .as_array()
+            .map_or(std::slice::from_ref(formats), Vec::as_slice)
+    });
+    let modalities = value
+        .get("response_modalities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    formats
+        .iter()
+        .filter_map(|format| format.get("type"))
+        .chain(modalities)
+        .filter_map(Value::as_str)
 }
 
 /// Whether the response may contain audio, by request or by the model's default.
@@ -202,6 +227,12 @@ fn gemini_output_may_be_audio(
                     .or_else(|| config.get("response_modalities"))
             }),
         Some(ProviderCapability::GeminiOpenaiChatCompletions) => value.get("modalities"),
+        Some(ProviderCapability::GeminiInteractions) => {
+            if interaction_output_formats(value).any(|kind| kind.eq_ignore_ascii_case("audio")) {
+                return true;
+            }
+            None
+        }
         _ => return false,
     };
     match modalities.and_then(Value::as_array) {
@@ -368,8 +399,11 @@ impl LimitRequest {
             .unwrap_or(0);
         let output_may_be_audio =
             value.is_some_and(|value| gemini_output_may_be_audio(value, &model, capability, live));
-        let may_search = capability == Some(ProviderCapability::GeminiGenerateContent)
-            && value.is_some_and(gemini_search_requested);
+        let may_search = value.is_some_and(|value| match capability {
+            Some(ProviderCapability::GeminiGenerateContent) => gemini_search_requested(value),
+            Some(ProviderCapability::GeminiInteractions) => interaction_search_requested(value),
+            _ => false,
+        });
         let media = provider_input.unwrap_or_default();
         let modality_estimate = (media.audio > 0 || output_may_be_audio).then(|| {
             // The request floor's surplus counts as text.
@@ -529,8 +563,9 @@ fn gemini_snake_case_admission_limits_match_camel_case() {
 
 /// Request fields that reference provider-held content outside the request
 /// body, so the billed prompt cannot be bounded from the body alone.
-const OPAQUE_CACHE_REFERENCE_FIELDS: [&str; 5] = [
+const OPAQUE_CACHE_REFERENCE_FIELDS: [&str; 6] = [
     "previous_response_id",
+    "previous_interaction_id",
     "conversation",
     "cachedContent",
     "cached_content",
@@ -1448,6 +1483,123 @@ mod limit_request_estimate_tests {
             assert_eq!(estimate.max_output_tokens, 512);
             assert!(bounded.may_search);
         }
+    }
+
+    #[test]
+    fn interaction_admission_reads_its_own_fields() {
+        let limit = |body: serde_json::Value| {
+            LimitRequest::from_value(
+                Some(&body),
+                "",
+                Some(ProviderCapability::GeminiInteractions),
+                &[],
+                false,
+            )
+        };
+        let plain = limit(json!({"model": "models/gemini-3.8-flash", "input": "hi"}));
+        assert_eq!(plain.model, "gemini-3.8-flash");
+        assert_eq!(plain.max_tokens, None);
+        assert_eq!(plain.modality_estimate, None);
+        assert!(!plain.may_search && !plain.can_cross_cache_cliff);
+
+        let full = limit(json!({
+            "model": "gemini-3.8-flash",
+            "previous_interaction_id": "v1_a",
+            "input": [{"type": "user_input", "content": [{"type": "text", "text": "x".repeat(20_000)}]}],
+            "system_instruction": "y".repeat(4_000),
+            "tools": [{"type": "google_search"}],
+            "generation_config": {"max_output_tokens": 512},
+            "service_tier": "flex",
+        }));
+        assert_eq!(full.max_tokens, Some(512));
+        assert!(full.input_tokens_estimate >= 6_000);
+        assert!(full.may_search && full.can_cross_cache_cliff);
+        assert_eq!(full.service_tier.as_deref(), Some("flex"));
+
+        assert!(
+            !limit(json!({"model": "m", "tools": [{"type": "function", "name": "google_search"}]}))
+                .may_search
+        );
+        for (body, audio) in [
+            (json!({"model": "gemini-3.8-flash-tts"}), true),
+            (
+                json!({"model": "m", "response_format": {"type": "audio"}}),
+                true,
+            ),
+            (
+                json!({"model": "m", "response_format": [{"type": "text"}, {"type": "audio"}]}),
+                true,
+            ),
+            (
+                json!({"model": "m", "response_modalities": ["audio"]}),
+                true,
+            ),
+            (
+                json!({"model": "m", "response_format": {"type": "text"}}),
+                false,
+            ),
+        ] {
+            let estimate = limit(body.clone()).modality_estimate;
+            assert_eq!(
+                estimate.is_some_and(|estimate| estimate.output_may_be_audio),
+                audio,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn interaction_media_is_not_estimated_from_its_encoding() {
+        let encoded = "A".repeat(4 << 20);
+        for (content, expected) in [
+            (
+                json!({"type": "image", "mime_type": "image/png", "data": encoded}),
+                4_000,
+            ),
+            (json!({"type": "thought", "signature": encoded}), 4_000),
+            // Only Google can read how long a referenced clip is.
+            (
+                json!({"type": "audio", "uri": "files/a"}),
+                i64::try_from(cc_lb_pricing::OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS).unwrap(),
+            ),
+        ] {
+            for input in [
+                content.clone(),
+                json!([content]),
+                json!([{"type": "user_input", "content": [content]}]),
+            ] {
+                let limit = LimitRequest::from_value(
+                    Some(&json!({"model": "gemini-3.8-flash", "input": input})),
+                    "",
+                    Some(ProviderCapability::GeminiInteractions),
+                    &[],
+                    false,
+                );
+                // The short field values around the media still count as text.
+                assert!(
+                    (expected..expected + 10).contains(&limit.input_tokens_estimate),
+                    "{} {}",
+                    content["type"],
+                    limit.input_tokens_estimate
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn operations_on_an_interaction_reserve_no_tokens() {
+        let limit = LimitRequest::from_value(
+            None,
+            "",
+            Some(ProviderCapability::GeminiInteractionResource),
+            &[],
+            false,
+        );
+        assert_eq!(limit.model, "");
+        assert_eq!(
+            (limit.max_tokens, limit.input_tokens_estimate),
+            (Some(0), 0)
+        );
     }
 
     #[test]

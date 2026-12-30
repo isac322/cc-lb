@@ -1944,7 +1944,11 @@ pub(super) fn request_service_tier(
             .flatten()
     })?;
     let tier = tier.as_str()?;
-    if capability == Some(ProviderCapability::GeminiGenerateContent) && tier.trim().is_empty() {
+    if matches!(
+        capability,
+        Some(ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiInteractions)
+    ) && tier.trim().is_empty()
+    {
         return None;
     }
     Some(tier)
@@ -2331,10 +2335,14 @@ pub(super) fn request_cache_metadata_from_value_with_routing_analysis(
         message_count,
         thinking_budget_tokens,
         reasoning_effort,
-        thinking_level: if capability == Some(ProviderCapability::GeminiGenerateContent) {
-            gemini_thinking_level(request_gemini_thinking_config(value))
-        } else {
-            None
+        thinking_level: match capability {
+            Some(ProviderCapability::GeminiGenerateContent) => {
+                gemini_thinking_level(request_gemini_thinking_config(value))
+            }
+            Some(ProviderCapability::GeminiInteractions) => {
+                gemini_thinking_level(gemini_generation_config(value))
+            }
+            _ => None,
         },
         cache_control_message_indices,
         cache_breakpoints,

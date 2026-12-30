@@ -189,11 +189,15 @@ pub(crate) fn make_provider_error_frame(
     message: &str,
     limit_kind: Option<&str>,
 ) -> Bytes {
-    let Ok(json) = serde_json::from_slice(&provider_error_body(
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&provider_error_body(
         capability, status, error_type, message, limit_kind,
     )) else {
         return make_error_frame(error_type, message);
     };
+    if capability.is_interactions() {
+        // Interactions clients dispatch on this field, not on the event name.
+        json["event_type"] = json!("error");
+    }
     make_error_frame_from_json(&json)
 }
 

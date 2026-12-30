@@ -230,7 +230,7 @@ where
     .await
 }
 
-/// Gemini files and voices belong to the identity that created them.
+/// Gemini files, voices and interactions belong to the identity that created them.
 pub async fn gemini_resources_follow_the_owner_identity<B>(backend: Arc<B>) -> Result<()>
 where
     B: ConformanceBackend,
@@ -269,6 +269,7 @@ where
         let kinds = [
             UpstreamAffinityKind::GeminiFileId,
             UpstreamAffinityKind::GeminiVoice,
+            UpstreamAffinityKind::GeminiInteractionId,
         ];
         let first = kinds.map(|kind| binding(kind, 0, 1));
         let keys: Vec<_> = first.iter().map(|binding| binding.key.clone()).collect();
@@ -280,7 +281,7 @@ where
                 .resolve_upstream_affinities(&keys, NOW, TTL_SECS)
                 .await?
                 .len()
-                == 2
+                == kinds.len()
         );
 
         store

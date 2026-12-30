@@ -108,21 +108,10 @@ pub(crate) fn is_opaque_content_download(
         )
 }
 
-/// Streaming intent of a stored-response retrieval, which is in the query.
-pub(crate) fn query_requests_stream(
-    capability: Option<ProviderCapability>,
-    query: Option<&str>,
-) -> bool {
-    capability == Some(ProviderCapability::MuseStoredResponse)
-        && query.is_some_and(|query| {
-            url::form_urlencoded::parse(query.as_bytes())
-                .any(|(name, value)| name == "stream" && value == "true")
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_capability::query_requests_stream;
 
     fn headers(client_id: Option<&'static str>, user_agent: &'static str) -> HeaderMap {
         let mut headers = HeaderMap::new();

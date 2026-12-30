@@ -32,7 +32,9 @@ use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, StatusCode};
 
 use crate::error_format::{provider_error_response, provider_error_response_with_retry_after};
-use crate::provider_capability::{ProviderCapability, classify_spelling};
+use crate::provider_capability::{
+    ProviderCapability, classify_spelling, is_gemini_interactions_path,
+};
 use crate::terminal_observer::{LifecycleContext, error_codes};
 
 fn auth_capability(provider: Option<Provider>) -> ProviderCapability {
@@ -55,6 +57,9 @@ fn auth_capability_for_route(
     match provider {
         Some(Provider::Muse) if crate::muse::is_messages_path(path) => {
             ProviderCapability::MuseMessages
+        }
+        Some(Provider::Gemini) if is_gemini_interactions_path(path) => {
+            ProviderCapability::GeminiInteractions
         }
         Some(provider) => auth_capability(Some(provider)),
         // The shared Responses WebSocket route is GET-only and therefore

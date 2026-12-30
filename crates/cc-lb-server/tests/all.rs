@@ -54,6 +54,8 @@ mod dynamic_view_rebuild_serialization;
 mod federated_auth;
 #[path = "gemini_generation_fee.rs"]
 mod gemini_generation_fee;
+#[path = "gemini_interactions.rs"]
+mod gemini_interactions;
 #[path = "load_bad_cert.rs"]
 mod load_bad_cert;
 #[path = "load_certs_ok.rs"]

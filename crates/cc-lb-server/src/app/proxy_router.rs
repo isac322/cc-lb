@@ -95,6 +95,16 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
             Some("/v1/files/{id}/content")
         }
         _ if path.starts_with("/v1/files/") => Some("/v1/files/{id}"),
+        "/v1/interactions" => Some("/v1/interactions"),
+        _ if path.starts_with("/v1/interactions/") && path.ends_with("/cancel") => {
+            Some("/v1/interactions/{id}/cancel")
+        }
+        _ if path.starts_with("/v1/interactions/") => Some("/v1/interactions/{id}"),
+        "/v1beta/interactions" => Some("/v1beta/interactions"),
+        _ if path.starts_with("/v1beta/interactions/") && path.ends_with("/cancel") => {
+            Some("/v1beta/interactions/{id}/cancel")
+        }
+        _ if path.starts_with("/v1beta/interactions/") => Some("/v1beta/interactions/{id}"),
         _ if path.starts_with("/v1beta/models/") && path.ends_with(":generateContent") => {
             Some("/v1beta/models/{model}:generateContent")
         }
@@ -799,16 +809,27 @@ pub(super) async fn proxy_timeout_middleware(
         }
         _ => None,
     };
-    let messages_path = (native_error_provider == Some(cc_lb_domain::Provider::Muse)
-        && cc_lb_engine::muse::is_messages_path(request.uri().path()))
-    .then_some("/v1/messages");
+    // The request is moved below, so keep only what selects the error envelope.
+    let error_path = match native_error_provider {
+        Some(cc_lb_domain::Provider::Muse)
+            if cc_lb_engine::muse::is_messages_path(request.uri().path()) =>
+        {
+            "/v1/messages"
+        }
+        Some(cc_lb_domain::Provider::Gemini)
+            if cc_lb_engine::is_gemini_interactions_path(request.uri().path()) =>
+        {
+            "/v1/interactions"
+        }
+        _ => "",
+    };
     match tokio::time::timeout(timeout_state.timeout, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
             let mut response = if let Some(provider) = native_error_provider {
                 provider_route_error_response(
                     provider,
-                    messages_path.unwrap_or_default(),
+                    error_path,
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout_error",
                     "request timed out",

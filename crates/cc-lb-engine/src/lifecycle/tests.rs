@@ -7624,6 +7624,71 @@ fn usage_shape_completion_keeps_provider_and_payload_boundaries() {
 }
 
 #[test]
+fn only_a_completed_interaction_proves_success() {
+    let event = |raw: &str| parse_sse_event(format!("{raw}\n\n").as_bytes());
+    let completed = |status: &str| {
+        event(&format!(
+            "data: {{\"event_type\":\"interaction.completed\",\"interaction\":{{\"status\":\"{status}\"}}}}"
+        ))
+    };
+    for capability in [
+        ProviderCapability::GeminiInteractions,
+        ProviderCapability::GeminiInteractionResource,
+    ] {
+        for status in [
+            "completed",
+            "incomplete",
+            "requires_action",
+            "requires_continuation",
+        ] {
+            assert!(
+                sse_event_completes_response(capability, &completed(status)),
+                "{status}"
+            );
+        }
+        for unproven in [
+            completed("failed"),
+            event("event: done\ndata: [DONE]"),
+            event("event: interaction.completed\ndata: [DONE]"),
+            event("event: interaction.completed\ndata: {}"),
+            event("event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0}"),
+        ] {
+            assert!(!sse_event_completes_response(capability, &unproven));
+        }
+        // The event name decides when the data does not repeat it.
+        assert!(sse_event_completes_response(
+            capability,
+            &event("event: interaction.completed\ndata: {\"interaction\":{}}")
+        ));
+    }
+}
+
+#[test]
+fn interaction_content_excludes_signatures_and_empty_markers() {
+    for (delta, content) in [
+        (json!({"type": "text", "text": "hi"}), true),
+        (json!({"type": "text", "text": ""}), false),
+        (json!({"type": "audio", "data": "SUQz"}), true),
+        (
+            json!({"type": "thought_summary", "content": {"type": "text", "text": "hm"}}),
+            true,
+        ),
+        (
+            json!({"type": "thought_signature", "signature": "EpED"}),
+            false,
+        ),
+    ] {
+        let event = json!({"event_type": "step.delta", "delta": delta});
+        let event = parse_sse_event(format!("data: {event}\n\n").as_bytes());
+        assert_eq!(
+            is_semantic_content_frame(ProviderCapability::GeminiInteractions, &event),
+            content,
+            "{delta}"
+        );
+    }
+}
+
+#[test]
 fn semantic_content_classifier_matches_provider_wire_shapes() {
     let anthropic = parse_sse_event(
             b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n",

@@ -473,10 +473,13 @@ pub(super) async fn lifecycle_handler(
             if let Some(observer) = observer.as_ref() {
                 observer.set_request_body_timing(body_read_ms, None);
             }
-            let mut response = if let Some(
-                provider @ (cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse),
-            ) = provider_scope
-            {
+            let mut response = if let Some(provider) = provider_scope.filter(|provider| {
+                matches!(
+                    provider,
+                    cc_lb_domain::Provider::Xai | cc_lb_domain::Provider::Muse
+                ) || (*provider == cc_lb_domain::Provider::Gemini
+                    && cc_lb_engine::is_gemini_interactions_path(parts.uri.path()))
+            }) {
                 provider_route_error_response(
                     provider,
                     parts.uri.path(),

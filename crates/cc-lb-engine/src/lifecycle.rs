@@ -217,7 +217,8 @@ use crate::prompt_cache_simulator::{
 use crate::provider_cache;
 use crate::provider_capability::{
     ProviderCapability, body_is_consistency_safe, canonical_gemini_model_id,
-    classify as classify_provider_capability,
+    classify as classify_provider_capability, query_requests_stream,
+    unsupported_interaction_message,
 };
 use crate::provider_input_estimate::estimate_provider_input;
 use crate::request_classification::codex::CodexRequestSignals;
@@ -352,6 +353,10 @@ enum HttpUnknownReasoningRecovery {
 
 const MULTIPLE_UPSTREAMS_AFFINITY_MESSAGE: &str =
     "opaque request content resolves to multiple upstreams";
+const INTERACTION_REFERENCE_UNKNOWN_MESSAGE: &str = "`previous_interaction_id` or `cached_content` \
+     was not created through cc-lb with a key of this principal, or it has expired";
+const INTERACTION_REFERENCES_CONFLICT_MESSAGE: &str = "the interaction, cached content, files and \
+     voices that this request names belong to different upstreams";
 
 fn recorded_openai_oauth(view: &DynamicView, id: Uuid) -> bool {
     view.upstreams_snapshot()
@@ -5126,7 +5131,8 @@ impl Lifecycle {
             });
         // Reading a job takes no request body. One sent anyway must not choose
         // the model or the streaming mode the job is settled with.
-        let job_retrieval = request_capability.is_some_and(crate::muse::settlement::defers_usage);
+        let job_retrieval = request_capability.is_some_and(crate::muse::settlement::defers_usage)
+            || request_capability == Some(ProviderCapability::GeminiInteractionResource);
         let non_json_body = multipart || realtime_call_envelope || job_retrieval;
         let empty_body = Bytes::new();
         let mut body_view = RequestBodyView::new(if non_json_body {
@@ -5182,8 +5188,8 @@ impl Lifecycle {
             json_parse_ms: Some(body_view.json_parse_ms()),
             ..cc_lb_lifecycle::RequestSetupTimings::default()
         };
-        let stream_requested = body_view.stream()
-            || crate::muse::query_requests_stream(request_capability, ctx.query.as_deref());
+        let stream_requested =
+            body_view.stream() || query_requests_stream(request_capability, ctx.query.as_deref());
         let handle_span = tracing::Span::current();
         handle_span.record("cc_lb.request.id", ctx.request_id.as_str());
         handle_span.record("http.request.method", ctx.method.as_str());
@@ -5316,6 +5322,30 @@ impl Lifecycle {
                 o.terminate_local(TerminalClassification::OPERATION_NOT_SUPPORTED);
             }
             return Ok(response);
+        }
+        if request_capability == ProviderCapability::GeminiInteractions
+            && let Some(message) = body_view
+                .value()
+                .and_then(|body| unsupported_interaction_message(body, &ctx.body_bytes))
+        {
+            if let Some(o) = observer.as_ref() {
+                o.terminate_failure(InternalFailure {
+                    status: StatusCode::BAD_REQUEST,
+                    error_code: error_codes::OPERATION_NOT_SUPPORTED,
+                    error: InternalError {
+                        stage: InternalErrorStage::Ingress,
+                        kind: InternalErrorKind::InvalidInput,
+                        message: Some(message.to_owned()),
+                    },
+                });
+            }
+            return Ok(provider_error_response(
+                request_capability,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+                None,
+            ));
         }
         let request_kind = if request_capability == ProviderCapability::OpenaiImages
             && ctx.path == "/v1/images/variations"
@@ -5802,6 +5832,8 @@ impl Lifecycle {
         };
         let resolved_affinity_outcome = if request_capability.provider() == Provider::Muse {
             enforce_muse_ownership(resolved_affinity_outcome, muse_references_required)
+        } else if request_capability == ProviderCapability::GeminiInteractions {
+            resolved_affinity_outcome.map_err(interaction_reference_failure)
         } else {
             resolved_affinity_outcome
         };
@@ -5841,12 +5873,13 @@ impl Lifecycle {
                     && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE;
                 let xai_video_missing = request_capability == ProviderCapability::XaiVideoPoll
                     && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE;
-                let muse_resource_missing = failure.message
-                    == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE
-                    && request_capability.provider() == Provider::Muse
+                let resource_missing = failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE
+                    && matches!(
+                        request_capability.provider(),
+                        Provider::Muse | Provider::Gemini
+                    )
                     && path_affinity_key(request_capability, &ctx.path, &principal.id).is_some();
-                let status = if realtime_call_missing || xai_video_missing || muse_resource_missing
-                {
+                let status = if realtime_call_missing || xai_video_missing || resource_missing {
                     StatusCode::NOT_FOUND
                 } else {
                     failure.status
@@ -5880,7 +5913,7 @@ impl Lifecycle {
                         None,
                     ));
                 }
-                if muse_resource_missing {
+                if resource_missing {
                     return Ok(provider_error_response(
                         request_capability,
                         StatusCode::NOT_FOUND,
@@ -7496,10 +7529,12 @@ impl Lifecycle {
         let mut fanout_responses: Option<Vec<FanoutAttemptResponse>>;
         let mut openai_oauth_sent_service_tier: Option<Option<String>>;
         let mut response_transform_directive: ResponseTransformDirective;
-        let affinity_owner_epoch_required = request_capability
-            == ProviderCapability::GeminiCachedContentsCreate
-            || (request_capability.provider() == cc_lb_domain::Provider::Gemini
-                && request_affinity.is_some());
+        let affinity_owner_epoch_required = matches!(
+            request_capability,
+            ProviderCapability::GeminiCachedContentsCreate | ProviderCapability::GeminiInteractions
+        ) || (request_capability.provider()
+            == cc_lb_domain::Provider::Gemini
+            && request_affinity.is_some());
         let mut routed_owner_epoch;
         let mut hybrid_unknown_retried = false;
         let mut same_upstream_hybrid_retry = false;
@@ -8388,7 +8423,12 @@ impl Lifecycle {
             let http_rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
             let failed_rate_limit_upstream_id = routed.route.upstream_id;
             let mut gemini_rate_limit = None;
-            if http_rate_limited && request_capability.provider() == Provider::Gemini {
+            // An operation on a stored interaction names no model, and its
+            // limit says nothing about generation.
+            if http_rate_limited
+                && request_capability.provider() == Provider::Gemini
+                && request_capability != ProviderCapability::GeminiInteractionResource
+            {
                 let now = i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX);
                 gemini_rate_limit = Some(GeminiRateLimit::record(
                     &self.availability,
@@ -9301,13 +9341,15 @@ impl Lifecycle {
                 && routed.record.kind == StorageUpstreamKind::OpenaiOauth)
                 .then_some(crate::provider_capability::UsageShape::OpenaiResponses),
             precomputed_usage: precomputed_usage.clone(),
-            billed_per_generation: request_capability == ProviderCapability::GeminiGenerateContent
-                && cc_lb_pricing::global_catalog()
-                    .gemini_generation_fee_micros(
-                        &ctx.canonical_model_id,
-                        cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None),
-                    )
-                    .is_some(),
+            billed_per_generation: matches!(
+                request_capability,
+                ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiInteractions
+            ) && cc_lb_pricing::global_catalog()
+                .gemini_generation_fee_micros(
+                    &ctx.canonical_model_id,
+                    cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None),
+                )
+                .is_some(),
             openai_oauth_sent_service_tier,
             store: self.upstream_affinity_store.clone(),
             principal_id: principal.id.clone(),
@@ -9547,7 +9589,13 @@ impl Lifecycle {
                 } else {
                     0
                 };
-                let fee = if capability == Some(ProviderCapability::GeminiGenerateContent) {
+                let fee = if matches!(
+                    capability,
+                    Some(
+                        ProviderCapability::GeminiGenerateContent
+                            | ProviderCapability::GeminiInteractions
+                    )
+                ) {
                     estimator.gemini_generation_fee_micros(model, pricing_context)
                 } else {
                     0
@@ -9692,45 +9740,52 @@ impl Lifecycle {
         // The limit subject and effective model must also match.
         let model_verified = verified_admission_model == Some(limit_request.model.as_str())
             && subject.principal_id == principal.id;
-        let result = if let Some(job) = limit_request.muse_background {
-            limit_engine
-                .reserve_async_for_job(
-                    view,
-                    &subject.record,
-                    &subject.principal_id,
-                    &limit_request.model,
-                    model_verified,
-                    limit_request.max_tokens,
-                    max_input_estimate,
-                    cost_estimate,
-                    job,
-                )
-                .await
-        } else if model_verified {
-            limit_engine
-                .reserve_async_with_verified_model(
-                    view,
-                    &subject.record,
-                    &subject.principal_id,
-                    &limit_request.model,
-                    limit_request.max_tokens,
-                    max_input_estimate,
-                    cost_estimate,
-                )
-                .await
-        } else {
-            limit_engine
-                .reserve_async(
-                    view,
-                    &subject.record,
-                    &subject.principal_id,
-                    &limit_request.model,
-                    limit_request.max_tokens,
-                    max_input_estimate,
-                    cost_estimate,
-                )
-                .await
-        };
+        let result =
+            if crate::provider_capability::classify(&ctx.method, &ctx.path, ctx.provider_scope)
+                == Some(ProviderCapability::GeminiInteractionResource)
+            {
+                limit_engine
+                    .reserve_async_without_work(view, &subject.record, &subject.principal_id)
+                    .await
+            } else if let Some(job) = limit_request.muse_background {
+                limit_engine
+                    .reserve_async_for_job(
+                        view,
+                        &subject.record,
+                        &subject.principal_id,
+                        &limit_request.model,
+                        model_verified,
+                        limit_request.max_tokens,
+                        max_input_estimate,
+                        cost_estimate,
+                        job,
+                    )
+                    .await
+            } else if model_verified {
+                limit_engine
+                    .reserve_async_with_verified_model(
+                        view,
+                        &subject.record,
+                        &subject.principal_id,
+                        &limit_request.model,
+                        limit_request.max_tokens,
+                        max_input_estimate,
+                        cost_estimate,
+                    )
+                    .await
+            } else {
+                limit_engine
+                    .reserve_async(
+                        view,
+                        &subject.record,
+                        &subject.principal_id,
+                        &limit_request.model,
+                        limit_request.max_tokens,
+                        max_input_estimate,
+                        cost_estimate,
+                    )
+                    .await
+            };
         match result {
             Ok(reservation) => {
                 tracing::Span::current().record("cc_lb.limit.decision", "allowed");
@@ -9983,7 +10038,11 @@ impl Lifecycle {
             || muse_account_list
             || (gemini_catalog && status.is_success())
             || response_affinity_context.capability
-                == ProviderCapability::GeminiCachedContentsCreate;
+                == ProviderCapability::GeminiCachedContentsCreate
+            // The ID in a JSON answer must be bound before the client sees it,
+            // even when the request asked for a stream.
+            || (response_affinity_context.capability == ProviderCapability::GeminiInteractions
+                && !response_is_sse);
         if native_sse_framing_error
             || (!force_buffered_response
                 && (response_is_sse || (stream_response && !buffered_transform_required)))
@@ -10372,8 +10431,10 @@ impl Lifecycle {
             usage_parser::apply_openai_oauth_service_tier(&mut usage, sent.as_deref());
         }
         let native_response_failed = response_body_json.as_ref().is_some_and(|value| {
-            value.get("object").and_then(Value::as_str) == Some("response")
-                && value.get("status").and_then(Value::as_str) == Some("failed")
+            matches!(
+                value.get("object").and_then(Value::as_str),
+                Some("response" | "interaction")
+            ) && value.get("status").and_then(Value::as_str) == Some("failed")
         });
         let declared_provider_error = matches!(
             response_body_json
@@ -10925,8 +10986,11 @@ impl Lifecycle {
                     Err(_) => true,
                 }
             } else {
-                response_affinity_context.capability
-                    == ProviderCapability::GeminiCachedContentsCreate
+                matches!(
+                    response_affinity_context.capability,
+                    ProviderCapability::GeminiCachedContentsCreate
+                        | ProviderCapability::GeminiInteractions
+                )
             };
             if extraction_failed
                 || bind_upstream_affinity_keys(
@@ -15141,7 +15205,12 @@ impl Lifecycle {
                         | ProviderCapability::MuseStoredResponse
                 ) {
                     "upstream SSE response ended before a terminal Responses event"
-                } else if response_affinity_context.capability.is_chat_completions_wire() {
+                } else if response_affinity_context.capability.is_interactions() {
+                    "upstream SSE response ended before interaction.completed"
+                } else if response_affinity_context
+                    .capability
+                    .is_chat_completions_wire()
+                {
                     "upstream SSE response ended before a finished choice or [DONE]"
                 } else {
                     "upstream SSE response ended before message_stop"
@@ -15835,8 +15904,8 @@ fn gemini_http_error(collected: &types::CollectedResponse) -> Option<Value> {
 
 /// The single identity that owns every known Gemini resource in `keys`.
 ///
-/// A cache must have a known owner. The owner of a file or voice may be
-/// unknown, because clients also create them outside cc-lb.
+/// A cache or an interaction must have a known owner. The owner of a file or
+/// voice may be unknown, because clients also create them outside cc-lb.
 async fn gemini_owner(
     store: Option<&dyn UpstreamAffinityStore>,
     keys: &[UpstreamAffinityKey],
@@ -15857,11 +15926,15 @@ async fn gemini_owner(
             UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE,
         )
     };
-    let is_cache =
-        |key: &&UpstreamAffinityKey| key.kind == UpstreamAffinityKind::GeminiCachedContent;
-    let caches = keys.iter().filter(is_cache).count();
+    let needs_owner = |key: &&UpstreamAffinityKey| {
+        matches!(
+            key.kind,
+            UpstreamAffinityKind::GeminiCachedContent | UpstreamAffinityKind::GeminiInteractionId
+        )
+    };
+    let required = keys.iter().filter(needs_owner).count();
     let Some(store) = store else {
-        return if caches == 0 {
+        return if required == 0 {
             Ok(None)
         } else {
             Err(unavailable())
@@ -15871,13 +15944,13 @@ async fn gemini_owner(
         .resolve_upstream_affinities(keys, now_unix_secs, ttl_secs)
         .await
         .map_err(|_| unavailable())?;
-    // The keys are distinct, so a missing binding is a missing cache.
-    let known_caches = bindings
+    // The keys are distinct, so a missing binding is a missing resource.
+    let known = bindings
         .iter()
         .map(|binding| &binding.key)
-        .filter(is_cache)
+        .filter(needs_owner)
         .count();
-    if known_caches < caches {
+    if known < required {
         return Err(failure(
             StatusCode::CONFLICT,
             UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
@@ -15895,6 +15968,21 @@ async fn gemini_owner(
         ));
     }
     Ok(owner)
+}
+
+/// A new interaction that names what no upstream can serve is invalid, as it is
+/// at Google. Google's clients retry `409`, which could never succeed here.
+fn interaction_reference_failure(failure: RequestAffinityFailure) -> RequestAffinityFailure {
+    let message = match failure.message {
+        UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE => INTERACTION_REFERENCE_UNKNOWN_MESSAGE,
+        MULTIPLE_UPSTREAMS_AFFINITY_MESSAGE => INTERACTION_REFERENCES_CONFLICT_MESSAGE,
+        _ => return failure,
+    };
+    RequestAffinityFailure {
+        status: StatusCode::BAD_REQUEST,
+        error_type: "invalid_request_error",
+        message,
+    }
 }
 
 /// Muse operations read only objects the caller created on one upstream.
@@ -15938,7 +16026,9 @@ fn complete_http_request_kind(
 ) {
     if matches!(
         capability,
-        ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiCountTokens
+        ProviderCapability::GeminiGenerateContent
+            | ProviderCapability::GeminiCountTokens
+            | ProviderCapability::GeminiInteractions
     ) && body.is_some()
         && metadata.request_kind.is_none()
     {
@@ -15995,7 +16085,8 @@ fn collect_http_session_hint_keys(
         | ProviderCapability::MuseMessages
         | ProviderCapability::MuseResponses
         | ProviderCapability::MuseChatCompletions
-        | ProviderCapability::GeminiGenerateContent => true,
+        | ProviderCapability::GeminiGenerateContent
+        | ProviderCapability::GeminiInteractions => true,
         _ => false,
     };
     if !eligible {

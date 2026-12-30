@@ -2,6 +2,8 @@
 mod codex_compaction;
 #[path = "upstream_affinity/gemini_implicit.rs"]
 mod gemini_implicit;
+#[path = "upstream_affinity/gemini_interactions.rs"]
+mod gemini_interactions;
 #[path = "upstream_affinity/gemini_resources.rs"]
 mod gemini_resources;
 #[path = "upstream_affinity/live_setup.rs"]
