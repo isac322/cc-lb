@@ -262,6 +262,7 @@ async fn renewal_row_yields_one_diagnostics_line_with_the_finalizer_seq() {
         upstream_kind: None,
         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
+        audio_returned: false,
     })
     .await
     .expect("assembler is running");

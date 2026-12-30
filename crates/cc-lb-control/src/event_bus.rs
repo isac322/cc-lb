@@ -1213,6 +1213,7 @@ mod tests {
                 funding_response_id: None,
                 upstream_kind: None,
                 protocol: None,
+                audio_returned: false,
             });
         }
 
@@ -1309,6 +1310,7 @@ mod tests {
                         funding_response_id: None,
                         upstream_kind: None,
                         protocol: None,
+                        audio_returned: false,
                     });
                 }
             }));
@@ -1512,6 +1514,7 @@ mod tests {
             funding_response_id: None,
             upstream_kind: None,
             protocol: None,
+            audio_returned: false,
         });
         assert_eq!(bus.assembler_overflow_in_flight(), 2);
 

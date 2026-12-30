@@ -87,6 +87,7 @@ async fn renewal_is_priced_only_after_terminal() {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .expect("send renewal terminal");

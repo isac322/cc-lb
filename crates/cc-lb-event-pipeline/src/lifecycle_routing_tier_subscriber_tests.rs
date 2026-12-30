@@ -111,6 +111,7 @@ fn terminated(event_id: &str) -> LifecycleEvent {
         upstream_kind: None,
         attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
+        audio_returned: false,
     }
 }
 

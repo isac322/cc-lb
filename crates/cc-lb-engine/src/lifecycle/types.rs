@@ -1030,8 +1030,6 @@ pub(super) struct ResponseAffinityContext {
     pub(super) capability: ProviderCapability,
     pub(super) usage_shape: Option<crate::provider_capability::UsageShape>,
     pub(super) precomputed_usage: Option<UsageCounts>,
-    /// The model is billed per request that returns audio, not by token.
-    pub(super) billed_per_generation: bool,
     /// Present (`Some(sent_tier)`) only when the routed upstream is `StorageUpstreamKind::OpenaiOauth`.
     pub(super) openai_oauth_sent_service_tier: Option<Option<String>>,
     pub(super) store: Option<Arc<dyn UpstreamAffinityStore>>,

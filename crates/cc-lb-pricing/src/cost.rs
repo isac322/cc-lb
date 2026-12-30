@@ -243,8 +243,6 @@ pub(crate) struct GeminiCostOptions<'a> {
     pub(crate) model_rates: Option<&'a HashMap<String, GeminiModelRates>>,
     pub(crate) regional_vertex: bool,
     pub(crate) tools: Option<&'a BTreeMap<String, u64>>,
-    /// Requests that returned audio, on models billed per request.
-    pub(crate) audio_generations: u64,
     pub(crate) modalities: Option<ModalityUsage>,
     /// Part of `input`.
     pub(crate) tool_input_tokens: u64,
@@ -606,15 +604,6 @@ pub(crate) fn virtual_cost_with_gemini_rates(
         .saturating_add(cr_i)
         .saturating_add(write_i.unwrap_or_default());
 
-    if gemini.audio_generations > 0 {
-        let Some(fee) = gemini_rates.and_then(|rates| rates.generation_micros) else {
-            record_missing_price_field(&normalized, "output_cost_per_image");
-            return Some(ComputedCostBreakdown::unknown());
-        };
-        // Like grounding, the fee is not the price of a token component.
-        let fee = fee.saturating_mul(gemini.audio_generations);
-        total = total.saturating_add(i64::try_from(fee).unwrap_or(i64::MAX));
-    }
     if let Some(tools) = gemini.tools {
         let Some(search) = gemini_search_charge(tools, gemini_rates) else {
             record_missing_price_field(&normalized, "search_context_cost_per_query");

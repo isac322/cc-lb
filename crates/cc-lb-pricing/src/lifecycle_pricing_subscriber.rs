@@ -115,6 +115,7 @@ struct Partial {
     input_history_unreported: bool,
     prefer_provider_cost_when_zero_token: bool,
     usage_seen: bool,
+    audio_returned: bool,
 }
 
 impl Partial {
@@ -198,10 +199,12 @@ fn handle_event(
         funding,
         funding_response_id,
         upstream_kind,
+        audio_returned,
         ..
     } = event
     {
         if let Some(mut partial) = partials.remove(&event_id) {
+            partial.audio_returned = audio_returned;
             if let Some(upstream_kind) = upstream_kind {
                 partial.upstream_kind = Some(upstream_kind);
             }
@@ -432,7 +435,7 @@ fn non_empty_server_side_tool_usage(
 }
 
 fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
-    if !partial.usage_seen {
+    if !partial.usage_seen && !partial.audio_returned {
         return None;
     }
     let model = partial.model.as_deref()?;
@@ -473,14 +476,14 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         prefer_provider_cost_when_zero_token: partial.prefer_provider_cost_when_zero_token,
         ..cc_lb_lifecycle::UsageSnapshot::default()
     };
-    let breakdown = crate::compute_usage_snapshot_cost_for_endpoint(
+    let mut out = crate::compute_response_cost(
         model,
         &snapshot,
         partial.usage_seen,
+        partial.audio_returned,
         pricing_context,
         partial.vertex_regional_endpoint,
     );
-    let mut out: CostBreakdown = breakdown.into();
     out.server_side_tool_usage = tool_usage;
     Some(out)
 }
@@ -827,6 +830,7 @@ mod tests {
                 upstream_kind: None,
                 attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
+                audio_returned: false,
             })
             .await
             .unwrap();
@@ -881,6 +885,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -974,6 +979,7 @@ mod tests {
             upstream_kind: None,
             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         })
         .await
         .unwrap();
@@ -1103,6 +1109,7 @@ mod tests {
                             ),
                             attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                             protocol: None,
+                            audio_returned: false,
                         },
                     );
                     let LifecycleEvent::Priced {

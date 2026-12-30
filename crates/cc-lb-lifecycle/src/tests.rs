@@ -113,6 +113,7 @@ fn request_terminated_preserves_nested_io_timings() {
         funding_response_id: None,
         upstream_kind: None,
         protocol: None,
+        audio_returned: false,
     };
 
     let json = serde_json::to_value(&event).expect("serialize terminal setup timings");
@@ -157,6 +158,7 @@ fn request_terminated_preserves_nested_io_timings() {
         funding_response_id: None,
         upstream_kind: Some("openai_oauth".to_owned()),
         protocol: None,
+        audio_returned: false,
     };
     let mut legacy_json = serde_json::to_value(&oauth_terminal).expect("serialize oauth terminal");
     assert_eq!(legacy_json["funding_attempt"], 2);
@@ -328,6 +330,7 @@ fn kind_labels_cover_every_variant() {
             upstream_kind: None,
             attempt_timings: crate::AttemptStageTimings::default(),
             protocol: None,
+            audio_returned: false,
         }
         .kind(),
         LifecycleEvent::RequestActivity {
