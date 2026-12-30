@@ -92,15 +92,16 @@ can reach it:
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-plugin-wire = "0.10"
-cc-lb-pdk-wasmtime = "0.3"
+cc-lb-plugin-wire = "0.11"
+cc-lb-pdk-wasmtime = "0.4"
 ```
 
 > **Server compatibility:** These plugins emit `cc_lb.plugin.v2` metadata and
-> require cc-lb 3.0.0 or later. `cc-lb-plugin-wire` 0.10 and
-> `cc-lb-pdk-wasmtime` 0.3 build Filter V3; Filter V4 and V5 and the `muse`
-> provider need later versions of both crates. Both also build Shape V2/V3
-> (`wire = 2` or `3`) and V2 transform hooks. cc-lb 2.x accepts only
+> require cc-lb 3.0.0 or later. `cc-lb-plugin-wire` 0.11 and
+> `cc-lb-pdk-wasmtime` 0.4 build Filter V3, V4 and V5, Shape V2/V3
+> (`wire = 2` or `3`) and V2 transform hooks for every provider, including
+> `muse`. Filter V3 plugins built with 0.10 and 0.3 keep working; Filter V4 and
+> V5 and the `muse` provider need 0.11 and 0.4. cc-lb 2.x accepts only
 > `cc_lb.plugin.v1` plugins; for those, follow the
 > [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md).
 >
@@ -708,7 +709,7 @@ Add the conformance harness as a dev-dependency:
 
 ```toml
 [dev-dependencies]
-cc-lb-plugin-conformance = "0.5"
+cc-lb-plugin-conformance = "0.6"
 ```
 
 Use `ConformanceSuite::from_wasm` when the artifact exports one hook:
