@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-30
+
 ### Breaking
 
 - If your client reads cc-lb's local rate-limit headers on OpenAI or Gemini routes, switch from the Anthropic header names to `x-ratelimit-*` for OpenAI or `x-cc-lb-ratelimit-*` for Gemini and parse reset values as durations in seconds. Anthropic retains its `anthropic-ratelimit-*` headers and timestamp resets.
@@ -903,7 +905,8 @@ Read the upgrade notes before upgrading: the migrations drop columns and tables,
 - Admin `/status` JSON response now includes a `principals` map showing active overrides with redacted configuration hashes.
 - Backward compatibility is fully preserved: zero-principal-plugin configurations remain unchanged, producing a byte-identical observe stream.
 
-[Unreleased]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.2.1...HEAD
+[Unreleased]: https://github.com/isac322/cc-lb/compare/cc-lb-v3.0.0...HEAD
+[3.0.0]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.2.1...cc-lb-v3.0.0
 [2.2.1]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.2.0...cc-lb-v2.2.1
 [2.2.0]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.1.0...cc-lb-v2.2.0
 [2.1.0]: https://github.com/isac322/cc-lb/compare/cc-lb-v2.0.2...cc-lb-v2.1.0

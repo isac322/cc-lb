@@ -25,41 +25,41 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "2.2.1"
+version = "3.0.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.100.1"
 
 [workspace.dependencies]
-cc-lb-domain = { path = "crates/cc-lb-domain", version = "2.2.1" }
-cc-lb-provider-spi = { path = "crates/cc-lb-provider-spi", version = "2.2.1" }
-cc-lb-provider-anthropic = { path = "crates/cc-lb-provider-anthropic", version = "2.2.1" }
-cc-lb-provider-openai = { path = "crates/cc-lb-provider-openai", version = "2.2.1" }
-cc-lb-provider-gemini = { path = "crates/cc-lb-provider-gemini", version = "2.2.1" }
-cc-lb-provider-vertex = { path = "crates/cc-lb-provider-vertex", version = "2.2.1" }
-cc-lb-provider-xai = { path = "crates/cc-lb-provider-xai", version = "2.2.1" }
-cc-lb-provider-muse = { path = "crates/cc-lb-provider-muse", version = "2.2.1" }
-cc-lb-providers = { path = "crates/cc-lb-providers", version = "2.2.1" }
-cc-lb-routing-trace = { path = "crates/cc-lb-routing-trace", version = "2.2.1" }
-cc-lb-runtime-sync = { path = "crates/cc-lb-runtime-sync", version = "2.2.1" }
-cc-lb-oidc = { path = "crates/cc-lb-oidc", version = "2.2.1" }
-cc-lb-credential-runtime = { path = "crates/cc-lb-credential-runtime", version = "2.2.1" }
-cc-lb-wif = { path = "crates/cc-lb-wif", version = "2.2.1" }
-cc-lb-wif-runtime = { path = "crates/cc-lb-wif-runtime", version = "2.2.1" }
-cc-lb-signers = { path = "crates/cc-lb-signers", version = "2.2.1" }
-cc-lb-vertex-auth = { path = "crates/cc-lb-vertex-auth", version = "2.2.1" }
-cc-lb-vertex-rewrite = { path = "crates/cc-lb-vertex-rewrite", version = "2.2.1" }
-cc-lb-lifecycle = { path = "crates/cc-lb-lifecycle", version = "2.2.1" }
-cc-lb-quota = { path = "crates/cc-lb-quota", version = "2.2.1" }
-cc-lb-request-log = { path = "crates/cc-lb-request-log", version = "2.2.1" }
-cc-lb-routing = { path = "crates/cc-lb-routing", version = "2.2.1" }
-cc-lb-upstream = { path = "crates/cc-lb-upstream", version = "2.2.1" }
+cc-lb-domain = { path = "crates/cc-lb-domain", version = "3.0.0" }
+cc-lb-provider-spi = { path = "crates/cc-lb-provider-spi", version = "3.0.0" }
+cc-lb-provider-anthropic = { path = "crates/cc-lb-provider-anthropic", version = "3.0.0" }
+cc-lb-provider-openai = { path = "crates/cc-lb-provider-openai", version = "3.0.0" }
+cc-lb-provider-gemini = { path = "crates/cc-lb-provider-gemini", version = "3.0.0" }
+cc-lb-provider-vertex = { path = "crates/cc-lb-provider-vertex", version = "3.0.0" }
+cc-lb-provider-xai = { path = "crates/cc-lb-provider-xai", version = "3.0.0" }
+cc-lb-provider-muse = { path = "crates/cc-lb-provider-muse", version = "3.0.0" }
+cc-lb-providers = { path = "crates/cc-lb-providers", version = "3.0.0" }
+cc-lb-routing-trace = { path = "crates/cc-lb-routing-trace", version = "3.0.0" }
+cc-lb-runtime-sync = { path = "crates/cc-lb-runtime-sync", version = "3.0.0" }
+cc-lb-oidc = { path = "crates/cc-lb-oidc", version = "3.0.0" }
+cc-lb-credential-runtime = { path = "crates/cc-lb-credential-runtime", version = "3.0.0" }
+cc-lb-wif = { path = "crates/cc-lb-wif", version = "3.0.0" }
+cc-lb-wif-runtime = { path = "crates/cc-lb-wif-runtime", version = "3.0.0" }
+cc-lb-signers = { path = "crates/cc-lb-signers", version = "3.0.0" }
+cc-lb-vertex-auth = { path = "crates/cc-lb-vertex-auth", version = "3.0.0" }
+cc-lb-vertex-rewrite = { path = "crates/cc-lb-vertex-rewrite", version = "3.0.0" }
+cc-lb-lifecycle = { path = "crates/cc-lb-lifecycle", version = "3.0.0" }
+cc-lb-quota = { path = "crates/cc-lb-quota", version = "3.0.0" }
+cc-lb-request-log = { path = "crates/cc-lb-request-log", version = "3.0.0" }
+cc-lb-routing = { path = "crates/cc-lb-routing", version = "3.0.0" }
+cc-lb-upstream = { path = "crates/cc-lb-upstream", version = "3.0.0" }
 
 # Internal, unpublished — RFC-0002 lifecycle transport.
-cc-lb-control = { path = "crates/cc-lb-control", version = "2.2.1" }
-cc-lb-proxy-telemetry = { path = "crates/cc-lb-proxy-telemetry", version = "2.2.1" }
-cc-lb-routing-eval = { path = "crates/cc-lb-routing-eval", version = "2.2.1" }
-cc-lb-event-pipeline = { path = "crates/cc-lb-event-pipeline", version = "2.2.1" }
+cc-lb-control = { path = "crates/cc-lb-control", version = "3.0.0" }
+cc-lb-proxy-telemetry = { path = "crates/cc-lb-proxy-telemetry", version = "3.0.0" }
+cc-lb-routing-eval = { path = "crates/cc-lb-routing-eval", version = "3.0.0" }
+cc-lb-event-pipeline = { path = "crates/cc-lb-event-pipeline", version = "3.0.0" }
 cc-lb-runtime-wasmtime    = { path = "crates/cc-lb-runtime-wasmtime", version = "0.4.0" }
 cc-lb-plugin-wire = { version = "0.10", path = "crates/cc-lb-plugin-wire" }
 cc-lb-pdk-wasmtime = { version = "0.3", path = "crates/cc-lb-pdk-wasmtime" }
