@@ -16,6 +16,7 @@ const MEDIA_UNITS: readonly {
   { key: 'segmented_images', label: 'Images segmented', unit: 'count' },
   { key: 'segmented_frames', label: 'Frames segmented', unit: 'count' },
   { key: 'web_search_queries', label: 'Web searches', unit: 'count' },
+  { key: 'audio_generations', label: 'Audio generated', unit: 'count' },
 ];
 
 export interface MediaUnitRow {

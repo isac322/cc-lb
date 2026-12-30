@@ -30,6 +30,9 @@ pub struct MediaUsage {
     pub segmented_frames: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_search_queries: Option<u64>,
+    /// Generations that returned audio, on models billed per request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_generations: Option<u64>,
     /// The session delegated work to a model that is billed separately and
     /// whose usage is not included here.
     #[serde(skip_serializing_if = "Option::is_none")]

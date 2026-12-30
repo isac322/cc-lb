@@ -559,7 +559,7 @@ pub(super) fn is_semantic_content_frame(
 }
 
 /// Whether a Gemini content part carries audio bytes.
-fn gemini_part_has_audio(part: &Value) -> bool {
+pub(crate) fn gemini_part_has_audio(part: &Value) -> bool {
     let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data")) else {
         return false;
     };

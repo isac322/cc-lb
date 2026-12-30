@@ -655,6 +655,7 @@ export const MediaUsageSchema = z.object({
   segmented_images: mediaUnitSchema,
   segmented_frames: mediaUnitSchema,
   web_search_queries: mediaUnitSchema,
+  audio_generations: mediaUnitSchema,
   /** The session used a separately billed model whose usage is unknown. */
   delegated: z.boolean().optional(),
 });

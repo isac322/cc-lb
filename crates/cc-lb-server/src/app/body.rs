@@ -320,6 +320,16 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
         cc_lb_pricing::with_vertex_regional_uplift(model, cost_micros)
     }
 
+    fn gemini_generation_fee_micros(
+        &self,
+        model: &str,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> i64 {
+        self.catalog
+            .gemini_generation_fee_micros(model, pricing_context)
+            .unwrap_or_default()
+    }
+
     fn gemini_search_micros(
         &self,
         model: &str,
